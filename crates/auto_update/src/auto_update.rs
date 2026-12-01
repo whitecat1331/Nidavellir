@@ -38,6 +38,12 @@ const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-upda
 /// serves `/releases/{channel}/{version}[/asset]` here.
 pub const UPDATE_FEED_BASE_URL: &str = "https://nidavellir.postabuild.com";
 
+/// Base URL for the update feed. `NIDAVELLIR_FEED_URL` overrides it for
+/// staging/local installer and update tests.
+pub fn update_feed_base_url() -> String {
+    env::var("NIDAVELLIR_FEED_URL").unwrap_or_else(|_| UPDATE_FEED_BASE_URL.to_string())
+}
+
 #[derive(Debug)]
 struct MissingDependencyError(String);
 
@@ -354,7 +360,7 @@ pub fn release_notes_url(cx: &mut App) -> Option<String> {
         Some(version) => format!("/releases/{channel}/{version}"),
         None => format!("/releases/{channel}"),
     };
-    Some(format!("{UPDATE_FEED_BASE_URL}{path}"))
+    Some(format!("{}{path}", update_feed_base_url()))
 }
 
 pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) -> Option<()> {
@@ -698,7 +704,7 @@ impl AutoUpdater {
 
         let path = format!("/releases/{}/{}/asset", release_channel.dev_name(), version,);
         let url = http_client.build_url_with_base(
-            UPDATE_FEED_BASE_URL,
+            &update_feed_base_url(),
             &path,
             AssetQuery {
                 os,

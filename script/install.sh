@@ -10,6 +10,8 @@ main() {
     arch="$(uname -m)"
     channel="${ZED_CHANNEL:-stable}"
     ZED_VERSION="${ZED_VERSION:-latest}"
+    # The self-hosted update feed; override for staging/local installer tests.
+    FEED_URL="${NIDAVELLIR_FEED_URL:-https://nidavellir.postabuild.com}"
     # Use TMPDIR if available (for environments with non-standard temp directories)
     if [ -n "${TMPDIR:-}" ] && [ -d "${TMPDIR}" ]; then
         temp="$(mktemp -d "$TMPDIR/zed-XXXXXX")"
@@ -83,7 +85,7 @@ linux() {
         cp "$ZED_BUNDLE_PATH" "$temp/zed-linux-$arch.tar.gz"
     else
         echo "Downloading Nidavellir version: $ZED_VERSION"
-        curl "https://nidavellir.postabuild.com/releases/$channel/$ZED_VERSION/download?asset=zed&arch=$arch&os=linux" > "$temp/zed-linux-$arch.tar.gz"
+        curl "$FEED_URL/releases/$channel/$ZED_VERSION/download?asset=zed&arch=$arch&os=linux" > "$temp/zed-linux-$arch.tar.gz"
     fi
 
     suffix=""
@@ -152,7 +154,7 @@ linux() {
 
 macos() {
     echo "Downloading Nidavellir version: $ZED_VERSION"
-    curl "https://nidavellir.postabuild.com/releases/$channel/$ZED_VERSION/download?asset=zed&os=macos&arch=$arch" > "$temp/Zed-$arch.dmg"
+    curl "$FEED_URL/releases/$channel/$ZED_VERSION/download?asset=zed&os=macos&arch=$arch" > "$temp/Zed-$arch.dmg"
     hdiutil attach -quiet "$temp/Zed-$arch.dmg" -mountpoint "$temp/mount"
     app="$(cd "$temp/mount/"; echo *.app)"
     echo "Installing $app"
