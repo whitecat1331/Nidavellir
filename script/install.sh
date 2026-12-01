@@ -83,7 +83,7 @@ linux() {
         cp "$ZED_BUNDLE_PATH" "$temp/zed-linux-$arch.tar.gz"
     else
         echo "Downloading Nidavellir version: $ZED_VERSION"
-        curl "https://nidavellir.postabuild.com/releases/$channel/$ZED_VERSION/asset?asset=zed&arch=$arch&os=linux" > "$temp/zed-linux-$arch.tar.gz"
+        curl "https://nidavellir.postabuild.com/releases/$channel/$ZED_VERSION/download?asset=zed&arch=$arch&os=linux" > "$temp/zed-linux-$arch.tar.gz"
     fi
 
     suffix=""
@@ -152,7 +152,7 @@ linux() {
 
 macos() {
     echo "Downloading Nidavellir version: $ZED_VERSION"
-    curl "https://nidavellir.postabuild.com/releases/$channel/$ZED_VERSION/asset?asset=zed&os=macos&arch=$arch" > "$temp/Zed-$arch.dmg"
+    curl "https://nidavellir.postabuild.com/releases/$channel/$ZED_VERSION/download?asset=zed&os=macos&arch=$arch" > "$temp/Zed-$arch.dmg"
     hdiutil attach -quiet "$temp/Zed-$arch.dmg" -mountpoint "$temp/mount"
     app="$(cd "$temp/mount/"; echo *.app)"
     echo "Installing $app"
