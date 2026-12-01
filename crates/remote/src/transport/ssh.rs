@@ -895,12 +895,9 @@ impl SshRemoteConnection {
 
         let wanted_version = cx.update(|cx| match release_channel {
             ReleaseChannel::Nightly => Ok(None),
-            ReleaseChannel::Dev => {
-                anyhow::bail!(
-                    "ZED_BUILD_REMOTE_SERVER is not set and no remote server exists at ({:?})",
-                    dst_path
-                )
-            }
+            // This fork ships the dev channel as its release channel and
+            // publishes remote-server artifacts for it, so a dev build
+            // downloads the server like a release build.
             _ => Ok(Some(AppVersion::global(cx))),
         })?;
 
