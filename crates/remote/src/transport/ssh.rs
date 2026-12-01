@@ -894,11 +894,11 @@ impl SshRemoteConnection {
         }
 
         let wanted_version = cx.update(|cx| match release_channel {
-            ReleaseChannel::Nightly => Ok(None),
+            ReleaseChannel::Nightly => anyhow::Ok(None),
             // This fork ships the dev channel as its release channel and
             // publishes remote-server artifacts for it, so a dev build
             // downloads the server like a release build.
-            _ => Ok(Some(AppVersion::global(cx))),
+            _ => anyhow::Ok(Some(AppVersion::global(cx))),
         })?;
 
         let tmp_path_compressed = remote_server_dir_relative().join(
