@@ -197,9 +197,11 @@ impl ReleaseChannel {
             .map(|channel| channel.0)
     }
 
-    /// Returns whether we want to poll for updates for this [`ReleaseChannel`]
+    /// Returns whether we want to poll for updates for this [`ReleaseChannel`].
+    /// The fork ships on the `Dev` channel and polls its self-hosted feed, so
+    /// every channel polls.
     pub fn poll_for_updates(&self) -> bool {
-        !matches!(self, ReleaseChannel::Dev)
+        true
     }
 
     /// Returns the display name for this [`ReleaseChannel`].
@@ -302,5 +304,14 @@ mod tests {
             ReleaseChannel::Stable.docs_url("settings"),
             "https://zed.dev/docs/settings"
         );
+    }
+
+    #[test]
+    fn dev_channel_polls_for_updates() {
+        // The fork ships on Dev and polls its self-hosted feed.
+        assert!(ReleaseChannel::Dev.poll_for_updates());
+        assert!(ReleaseChannel::Nightly.poll_for_updates());
+        assert!(ReleaseChannel::Preview.poll_for_updates());
+        assert!(ReleaseChannel::Stable.poll_for_updates());
     }
 }

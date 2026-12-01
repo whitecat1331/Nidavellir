@@ -34,6 +34,10 @@ use workspace::Workspace;
 
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
 
+/// The fork's self-hosted update feed (the `cloud.zed.dev` analog). Phase 4
+/// serves `/releases/{channel}/{version}[/asset]` here.
+pub const UPDATE_FEED_BASE_URL: &str = "https://nidavellir.postabuild.com";
+
 #[derive(Debug)]
 struct MissingDependencyError(String);
 
@@ -339,25 +343,18 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
 
 pub fn release_notes_url(cx: &mut App) -> Option<String> {
     let release_channel = ReleaseChannel::try_global(cx)?;
-    let url = match release_channel {
-        ReleaseChannel::Stable | ReleaseChannel::Preview => {
-            let auto_updater = AutoUpdater::get(cx)?;
-            let auto_updater = auto_updater.read(cx);
-            let mut current_version = auto_updater.current_version.clone();
-            current_version.pre = semver::Prerelease::EMPTY;
-            current_version.build = semver::BuildMetadata::EMPTY;
-            let release_channel = release_channel.dev_name();
-            let path = format!("/releases/{release_channel}/{current_version}");
-            auto_updater.client.http_client().build_url(&path)
-        }
-        ReleaseChannel::Nightly => {
-            "https://github.com/whitecat1331/Nidavellir/commits/nightly/".to_string()
-        }
-        ReleaseChannel::Dev => {
-            "https://github.com/whitecat1331/Nidavellir/commits/main/".to_string()
-        }
+    let version = AutoUpdater::get(cx).map(|auto_updater| {
+        let mut version = auto_updater.read(cx).current_version.clone();
+        version.pre = semver::Prerelease::EMPTY;
+        version.build = semver::BuildMetadata::EMPTY;
+        version.to_string()
+    });
+    let channel = release_channel.dev_name();
+    let path = match version {
+        Some(version) => format!("/releases/{channel}/{version}"),
+        None => format!("/releases/{channel}"),
     };
-    Some(url)
+    Some(format!("{UPDATE_FEED_BASE_URL}{path}"))
 }
 
 pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) -> Option<()> {
@@ -700,7 +697,8 @@ impl AutoUpdater {
         let http_client = client.http_client();
 
         let path = format!("/releases/{}/{}/asset", release_channel.dev_name(), version,);
-        let url = http_client.build_zed_cloud_url_with_query(
+        let url = http_client.build_url_with_base(
+            UPDATE_FEED_BASE_URL,
             &path,
             AssetQuery {
                 os,
