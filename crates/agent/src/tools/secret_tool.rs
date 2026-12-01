@@ -175,8 +175,7 @@ async fn run_operation(
                     ),
                 });
             }
-            let message =
-                run_masked_prompt("store", &name, environment, &event_stream, cx).await?;
+            let message = run_masked_prompt("store", &name, environment, &event_stream, cx).await?;
             record_event(cx, &name, "store", &event_stream).await?;
             Ok(SecretToolOutput::Success { message })
         }
@@ -437,9 +436,9 @@ async fn run_masked_prompt(
             .title(format!(
                 "Enter the secret for `{name}` in the terminal below (input is hidden)"
             ))
-            .content(vec![
-                acp::ToolCallContent::Terminal(acp::Terminal::new(terminal_id)),
-            ]),
+            .content(vec![acp::ToolCallContent::Terminal(acp::Terminal::new(
+                terminal_id,
+            ))]),
     );
 
     let wait_for_exit = terminal

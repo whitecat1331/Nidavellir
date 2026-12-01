@@ -269,7 +269,11 @@ mod tests {
         assert_eq!(role_for_node("merge"), "human-in-the-loop");
         assert_eq!(role_for_node("implement"), "implementer");
 
-        let framing = plan_state_framing("accept", &["plan".to_string(), "implement".to_string()], None);
+        let framing = plan_state_framing(
+            "accept",
+            &["plan".to_string(), "implement".to_string()],
+            None,
+        );
         assert!(framing.contains("Next node: `accept`"));
         assert!(framing.contains("Role to assume: agent-verifier"));
         assert!(framing.contains("plan, implement"));

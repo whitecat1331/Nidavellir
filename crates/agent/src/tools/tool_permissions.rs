@@ -636,9 +636,12 @@ pub fn authorize_file_edit(
     // Plan 1.31 Layer 2 — apply the plan gate before the path-based Allow
     // shortcut, so a mutating edit is refused while a verification gate is the
     // unadvanced ready node.
-    if let Some(ToolPermissionDecision::Deny(reason)) =
-        crate::plan_gate(tool_name, acp::ToolKind::Edit, &[path_str.to_string()], event_stream.plan_path())
-    {
+    if let Some(ToolPermissionDecision::Deny(reason)) = crate::plan_gate(
+        tool_name,
+        acp::ToolKind::Edit,
+        &[path_str.to_string()],
+        event_stream.plan_path(),
+    ) {
         return Task::ready(Err(anyhow!("{}", reason)));
     }
 

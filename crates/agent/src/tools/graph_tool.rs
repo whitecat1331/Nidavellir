@@ -4,9 +4,9 @@ use std::sync::Arc;
 use crate::{AgentTool, Thread, ToolCallEventStream, ToolInput};
 use agent_client_protocol::schema::v1 as acp;
 use anyhow::Result;
-use chrono::Utc;
 #[cfg(test)]
 use chrono::DateTime;
+use chrono::Utc;
 use gpui::{App, AppContext as _, AsyncApp, SharedString, Task, WeakEntity};
 use language_model::LanguageModelToolResultContent;
 use schemars::JsonSchema;
@@ -147,13 +147,13 @@ impl From<GraphToolOutput> for LanguageModelToolResultContent {
 }
 
 pub use plan_flow::{
-    ActiveNode, Attempt, AuthorizedGate, BackEdgeTraversal, Blocker, BurnWarning, CostBudget,
-    DoneEntry, FailureRecord, GraphState, NodeBaseline, NodeCost, advance, begin, brief_for,
-    burn_warnings, coordinate, derive_next, heartbeat, is_human_gate, next_decision_node,
-    next_ready, parse_time, prereqs, resume, retry_candidate, spent_tokens, validate_artifact,
-    BACK_EDGES, DEBUGGER_SCOPE, FAST_PATH_THRESHOLD_TOKENS, GATE_FAILURE_STREAK, GATE_NODES,
-    HUMAN_GATES, MIN_BASELINE_SAMPLES, OUTPUT_DECLINE_PERCENT, PROVISIONAL_P90_TOKENS,
-    RETRY_BUDGET, ROUTE, STALL_SECONDS,
+    ActiveNode, Attempt, AuthorizedGate, BACK_EDGES, BackEdgeTraversal, Blocker, BurnWarning,
+    CostBudget, DEBUGGER_SCOPE, DoneEntry, FAST_PATH_THRESHOLD_TOKENS, FailureRecord,
+    GATE_FAILURE_STREAK, GATE_NODES, GraphState, HUMAN_GATES, MIN_BASELINE_SAMPLES, NodeBaseline,
+    NodeCost, OUTPUT_DECLINE_PERCENT, PROVISIONAL_P90_TOKENS, RETRY_BUDGET, ROUTE, STALL_SECONDS,
+    advance, begin, brief_for, burn_warnings, coordinate, derive_next, heartbeat, is_human_gate,
+    next_decision_node, next_ready, parse_time, prereqs, resume, retry_candidate, spent_tokens,
+    validate_artifact,
 };
 
 pub struct GraphTool {
@@ -230,7 +230,9 @@ impl AgentTool for GraphTool {
                 GraphOperation::Read | GraphOperation::Coordinate
             );
             let output = cx
-                .background_spawn(async move { run_operation(input, path, Some(executor.as_str())) })
+                .background_spawn(
+                    async move { run_operation(input, path, Some(executor.as_str())) },
+                )
                 .await;
             if output.is_ok() {
                 if let Err(error) = thread.update(cx, |thread, cx| {
@@ -511,8 +513,7 @@ fn run_operation(
         }
         GraphOperation::Heartbeat => {
             let mut state = load_state(&path)?;
-            heartbeat(&mut state, Utc::now())
-                .map_err(|error| GraphToolOutput::Error { error })?;
+            heartbeat(&mut state, Utc::now()).map_err(|error| GraphToolOutput::Error { error })?;
             save_state(&path, &state)?;
             Ok(GraphToolOutput::Success {
                 message: format!("Heartbeat recorded: {}", state_json(&state)),
@@ -549,11 +550,10 @@ fn run_operation(
             })?;
             let plan_id = plan_id_from_progress_path(&path);
             let id = format!("amend-{plan_id}-{}", Utc::now().timestamp_micros());
-            let store = plan_store::PlanStore::open_default().map_err(|error| {
-                GraphToolOutput::Error {
+            let store =
+                plan_store::PlanStore::open_default().map_err(|error| GraphToolOutput::Error {
                     error: format!("failed to open plan store: {error:#}"),
-                }
-            })?;
+                })?;
             store
                 .upsert_amendment(&plan_store::AmendmentRow {
                     id,
@@ -646,7 +646,10 @@ mod tests {
     fn mint_authorization(state: &mut GraphState, node: &str) {
         coordinate(state, false, at(0));
         resume(state, "approved in test", at(1)).unwrap();
-        assert_eq!(state.authorized.as_ref().map(|a| a.node.as_str()), Some(node));
+        assert_eq!(
+            state.authorized.as_ref().map(|a| a.node.as_str()),
+            Some(node)
+        );
     }
 
     /// Set a gate authorization directly, for tests that exercise the D17 edge
@@ -679,8 +682,10 @@ mod tests {
         for node in ["plan", "promote", "claim", "fork", "implement"] {
             step(&mut state, node);
         }
-        let error =
-            advance(&mut state, "merge", SHA, false, false, None, None, None, None).unwrap_err();
+        let error = advance(
+            &mut state, "merge", SHA, false, false, None, None, None, None,
+        )
+        .unwrap_err();
         assert!(error.contains("verify"), "error was: {error}");
         assert!(error.contains("compile"), "error was: {error}");
         assert!(error.contains("accept"), "error was: {error}");
@@ -706,8 +711,10 @@ mod tests {
         .unwrap();
         step(&mut state, "compile");
         step(&mut state, "accept");
-        let error =
-            advance(&mut state, "merge", SHA, true, false, None, None, None, None).unwrap_err();
+        let error = advance(
+            &mut state, "merge", SHA, true, false, None, None, None, None,
+        )
+        .unwrap_err();
         assert!(error.contains("protected"), "error was: {error}");
     }
 
@@ -727,7 +734,10 @@ mod tests {
             step(&mut state, node);
         }
         mint_authorization(&mut state, "merge");
-        advance(&mut state, "merge", SHA, true, false, None, None, None, None).unwrap();
+        advance(
+            &mut state, "merge", SHA, true, false, None, None, None, None,
+        )
+        .unwrap();
         assert_eq!(state.current.as_deref(), Some("merge"));
     }
 
@@ -752,7 +762,10 @@ mod tests {
         step(&mut state, "compile");
         step(&mut state, "accept");
         force_authorization(&mut state, "merge");
-        advance(&mut state, "merge", SHA, false, false, None, None, None, None).unwrap();
+        advance(
+            &mut state, "merge", SHA, false, false, None, None, None, None,
+        )
+        .unwrap();
         assert_eq!(state.current.as_deref(), Some("merge"));
     }
 
@@ -781,7 +794,10 @@ mod tests {
 
         // The edge guard stays D17-advisory for successors; the coordinator is
         // what prefers the retry, so an unprotected flow may still proceed.
-        advance(&mut state, "compile", SHA, false, false, None, None, None, None).unwrap();
+        advance(
+            &mut state, "compile", SHA, false, false, None, None, None, None,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -844,13 +860,37 @@ mod tests {
         assert!(gate_covers_tool("edit_file", acp::ToolKind::Edit, &[]));
         assert!(gate_covers_tool("delete_path", acp::ToolKind::Delete, &[]));
         // A mutating kind is refused even for a tool not on any name list.
-        assert!(gate_covers_tool("some_future_tool", acp::ToolKind::Move, &[]));
-        assert!(gate_covers_tool("git", acp::ToolKind::Execute, &input("operation:commit protected:false")));
-        assert!(gate_covers_tool("git", acp::ToolKind::Execute, &input("operation:merge ref:feature")));
-        assert!(gate_covers_tool("git", acp::ToolKind::Execute, &input("operation:push")));
+        assert!(gate_covers_tool(
+            "some_future_tool",
+            acp::ToolKind::Move,
+            &[]
+        ));
+        assert!(gate_covers_tool(
+            "git",
+            acp::ToolKind::Execute,
+            &input("operation:commit protected:false")
+        ));
+        assert!(gate_covers_tool(
+            "git",
+            acp::ToolKind::Execute,
+            &input("operation:merge ref:feature")
+        ));
+        assert!(gate_covers_tool(
+            "git",
+            acp::ToolKind::Execute,
+            &input("operation:push")
+        ));
 
-        assert!(!gate_covers_tool("git", acp::ToolKind::Execute, &input("operation:status")));
-        assert!(!gate_covers_tool("git", acp::ToolKind::Execute, &input("operation:diff")));
+        assert!(!gate_covers_tool(
+            "git",
+            acp::ToolKind::Execute,
+            &input("operation:status")
+        ));
+        assert!(!gate_covers_tool(
+            "git",
+            acp::ToolKind::Execute,
+            &input("operation:diff")
+        ));
         assert!(!gate_covers_tool("read_file", acp::ToolKind::Read, &[]));
         assert!(!gate_covers_tool("terminal", acp::ToolKind::Execute, &[]));
     }
@@ -887,7 +927,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("progress.json");
         let mut state = fresh();
-        for node in ["plan", "promote", "claim", "fork", "implement", "verify", "compile"] {
+        for node in [
+            "plan",
+            "promote",
+            "claim",
+            "fork",
+            "implement",
+            "verify",
+            "compile",
+        ] {
             step(&mut state, node);
         }
         advance(
@@ -921,11 +969,21 @@ mod tests {
     #[test]
     fn accept_refuses_an_empty_artifact() {
         let mut state = fresh();
-        for node in ["plan", "promote", "claim", "fork", "implement", "verify", "compile"] {
+        for node in [
+            "plan",
+            "promote",
+            "claim",
+            "fork",
+            "implement",
+            "verify",
+            "compile",
+        ] {
             step(&mut state, node);
         }
-        let error = advance(&mut state, "accept", "", false, false, None, None, None, None)
-            .unwrap_err();
+        let error = advance(
+            &mut state, "accept", "", false, false, None, None, None, None,
+        )
+        .unwrap_err();
         assert!(error.contains("non-empty artifact"));
     }
 
@@ -1018,15 +1076,7 @@ mod tests {
             step(&mut state, node);
         }
         let error = advance(
-            &mut state,
-            "verify",
-            "report",
-            false,
-            true,
-            None,
-            None,
-            None,
-            None,
+            &mut state, "verify", "report", false, true, None, None, None, None,
         )
         .unwrap_err();
         assert!(error.contains("failure record"), "error was: {error}");
@@ -1147,8 +1197,16 @@ mod tests {
     #[test]
     fn human_gate_pauses_instead_of_dispatching() {
         let mut state = fresh();
-        for node in ["plan", "promote", "claim", "fork", "implement", "verify", "compile", "accept"]
-        {
+        for node in [
+            "plan",
+            "promote",
+            "claim",
+            "fork",
+            "implement",
+            "verify",
+            "compile",
+            "accept",
+        ] {
             step(&mut state, node);
         }
         let decision = coordinate(&mut state, false, at(0));
@@ -1161,14 +1219,25 @@ mod tests {
     #[test]
     fn coordinate_persists_a_human_gate_blocker() {
         let mut state = fresh();
-        for node in ["plan", "promote", "claim", "fork", "implement", "verify", "compile", "accept"]
-        {
+        for node in [
+            "plan",
+            "promote",
+            "claim",
+            "fork",
+            "implement",
+            "verify",
+            "compile",
+            "accept",
+        ] {
             step(&mut state, node);
         }
         let decision = coordinate(&mut state, false, at(0));
         assert_eq!(decision.action, "pause");
         assert_eq!(decision.node.as_deref(), Some("merge"));
-        let blocker = state.blocker.as_ref().expect("human gate persists a blocker");
+        let blocker = state
+            .blocker
+            .as_ref()
+            .expect("human gate persists a blocker");
         assert_eq!(blocker.edge, "human_gate");
         assert_eq!(blocker.node.as_deref(), Some("merge"));
         // A repeat coordinate keeps pausing — a gate is a decision, not a break.
@@ -1180,12 +1249,22 @@ mod tests {
     #[test]
     fn advance_refuses_human_gate_without_authorization() {
         let mut state = fresh();
-        for node in ["plan", "promote", "claim", "fork", "implement", "verify", "compile", "accept"]
-        {
+        for node in [
+            "plan",
+            "promote",
+            "claim",
+            "fork",
+            "implement",
+            "verify",
+            "compile",
+            "accept",
+        ] {
             step(&mut state, node);
         }
-        let error =
-            advance(&mut state, "merge", SHA, false, false, None, None, None, None).unwrap_err();
+        let error = advance(
+            &mut state, "merge", SHA, false, false, None, None, None, None,
+        )
+        .unwrap_err();
         assert!(error.contains("human gate"), "error was: {error}");
         assert!(error.contains("resume"), "error was: {error}");
     }
@@ -1193,17 +1272,30 @@ mod tests {
     #[test]
     fn resume_authorizes_then_advance_consumes_one_shot() {
         let mut state = fresh();
-        for node in ["plan", "promote", "claim", "fork", "implement", "verify", "compile", "accept"]
-        {
+        for node in [
+            "plan",
+            "promote",
+            "claim",
+            "fork",
+            "implement",
+            "verify",
+            "compile",
+            "accept",
+        ] {
             step(&mut state, node);
         }
         mint_authorization(&mut state, "merge");
-        advance(&mut state, "merge", SHA, false, false, None, None, None, None).unwrap();
+        advance(
+            &mut state, "merge", SHA, false, false, None, None, None, None,
+        )
+        .unwrap();
         assert_eq!(state.current.as_deref(), Some("merge"));
         assert!(state.authorized.is_none(), "the authorization is one-shot");
         // The next gate is not authorized.
-        let error =
-            advance(&mut state, "release", SHA, false, false, None, None, None, None).unwrap_err();
+        let error = advance(
+            &mut state, "release", SHA, false, false, None, None, None, None,
+        )
+        .unwrap_err();
         assert!(error.contains("human gate"), "error was: {error}");
     }
 
@@ -1214,7 +1306,10 @@ mod tests {
         coordinate(&mut state, false, at(STALL_SECONDS + 1));
         assert!(state.blocker.is_some());
         resume(&mut state, "human reviewed the stall", at(0)).unwrap();
-        assert!(state.authorized.is_none(), "a stop resume must not authorize a gate");
+        assert!(
+            state.authorized.is_none(),
+            "a stop resume must not authorize a gate"
+        );
     }
 
     #[test]
@@ -1231,19 +1326,14 @@ mod tests {
     fn begin_records_the_executor_and_the_active_window() {
         let mut state = fresh();
         begin(&mut state, "plan", "thread-7", at(0)).unwrap();
-        let active = state.active.as_ref().expect("active node should be recorded");
+        let active = state
+            .active
+            .as_ref()
+            .expect("active node should be recorded");
         assert_eq!(active.node, "plan");
         assert_eq!(active.executor, "thread-7");
         advance(
-            &mut state,
-            "plan",
-            "artifact",
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
+            &mut state, "plan", "artifact", false, false, None, None, None, None,
         )
         .unwrap();
         assert!(state.active.is_none());
@@ -1254,15 +1344,7 @@ mod tests {
         let mut state = fresh();
         begin(&mut state, "plan", "thread-7", at(0)).unwrap();
         let error = advance(
-            &mut state,
-            "promote",
-            "artifact",
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
+            &mut state, "promote", "artifact", false, false, None, None, None, None,
         )
         .unwrap_err();
         assert!(error.contains("cannot advance"), "error was: {error}");
@@ -1331,15 +1413,7 @@ mod tests {
         )
         .unwrap();
         let error = advance(
-            &mut state,
-            "verify",
-            "report",
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
+            &mut state, "verify", "report", false, false, None, None, None, None,
         )
         .unwrap_err();
         assert!(error.contains("already done"), "error was: {error}");
@@ -1577,10 +1651,12 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(state
-            .warnings
-            .iter()
-            .any(|warning| warning.kind == "no_progress_burn"));
+        assert!(
+            state
+                .warnings
+                .iter()
+                .any(|warning| warning.kind == "no_progress_burn")
+        );
     }
 
     #[test]
@@ -1617,10 +1693,12 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(!state
-            .warnings
-            .iter()
-            .any(|warning| warning.kind == "no_progress_burn"));
+        assert!(
+            !state
+                .warnings
+                .iter()
+                .any(|warning| warning.kind == "no_progress_burn")
+        );
     }
 
     #[test]
