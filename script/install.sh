@@ -27,6 +27,43 @@ set so the app's Update button points at a rebuild, not a binary download:
 EOT
 }
 
+verify_checksum() {
+    file="$1"
+    name="$2"
+    if [ -n "${ZED_SKIP_CHECKSUM:-}" ]; then
+        echo "Skipping checksum verification (ZED_SKIP_CHECKSUM is set)"
+        return 0
+    fi
+    sums="$temp/sha256sums.txt"
+    if ! curl "$FEED_URL/releases/$channel/$ZED_VERSION/sha256sums.txt" > "$sums"; then
+        echo "Failed to download checksums for $name." >&2
+        echo "Re-run with ZED_SKIP_CHECKSUM=1 to install without verification." >&2
+        return 1
+    fi
+    expected="$(awk -v published="$name" '$2 == published { print $1 }' "$sums")"
+    if [ -z "$expected" ]; then
+        echo "No checksum is published for $name." >&2
+        echo "Re-run with ZED_SKIP_CHECKSUM=1 to install without verification." >&2
+        return 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$file" | awk '{ print $1 }')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$file" | awk '{ print $1 }')"
+    else
+        echo "No sha256sum or shasum available to verify $name." >&2
+        echo "Re-run with ZED_SKIP_CHECKSUM=1 to install without verification." >&2
+        return 1
+    fi
+    if [ "$expected" != "$actual" ]; then
+        echo "Checksum mismatch for $name:" >&2
+        echo "  expected $expected" >&2
+        echo "  actual   $actual" >&2
+        return 1
+    fi
+    echo "Checksum verified: $name"
+}
+
 main() {
     platform="$(uname -s)"
     arch="$(uname -m)"
@@ -113,6 +150,7 @@ linux() {
             no_prebuilt "linux-$arch"
             return 1
         fi
+        verify_checksum "$temp/zed-linux-$arch.tar.gz" "zed-linux-$arch"
     fi
 
     suffix=""
@@ -185,6 +223,7 @@ macos() {
         no_prebuilt "macos-$arch"
         return 1
     fi
+    verify_checksum "$temp/Zed-$arch.dmg" "zed-macos-$arch"
     hdiutil attach -quiet "$temp/Zed-$arch.dmg" -mountpoint "$temp/mount"
     app="$(cd "$temp/mount/"; echo *.app)"
     echo "Installing $app"
