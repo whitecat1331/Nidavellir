@@ -1,9 +1,31 @@
 #!/usr/bin/env sh
 set -eu
 
-# Downloads a tarball from https://zed.dev/releases and unpacks it
-# into ~/.local/. If you'd prefer to do this manually, instructions are at
-# https://zed.dev/docs/linux.
+# Downloads a Nidavellir tarball from the self-hosted update feed and unpacks
+# it into ~/.local/.
+
+no_prebuilt() {
+    platform_arch="$1"
+    printf 'No prebuilt Nidavellir package could be downloaded for %s (channel: %s, version: %s).\n\n' "$platform_arch" "$channel" "$ZED_VERSION"
+    cat <<'EOT'
+If there is no prebuilt build for this platform, build Nidavellir from source:
+
+    git clone https://github.com/whitecat1331/Nidavellir.git
+    cd Nidavellir
+    ./script/linux            # Linux: install build dependencies
+    ./script/bundle-linux     # Linux: builds target/release/zed-linux-<arch>.tar.gz
+
+Then install the bundle:
+
+    ZED_BUNDLE_PATH=target/release/zed-linux-<arch>.tar.gz ./script/install.sh
+
+Use ./script/bundle-mac on macOS instead. Build with ZED_UPDATE_EXPLANATION
+set so the app's Update button points at a rebuild, not a binary download:
+
+    ZED_UPDATE_EXPLANATION="This is a source build; rebuild it to update." \
+        ./script/bundle-linux
+EOT
+}
 
 main() {
     platform="$(uname -s)"
@@ -38,7 +60,7 @@ main() {
             arch="x86_64"
             ;;
         *)
-            echo "Unsupported platform or architecture"
+            no_prebuilt "$platform-$arch"
             exit 1
             ;;
     esac
@@ -87,7 +109,10 @@ linux() {
         cp "$ZED_BUNDLE_PATH" "$temp/zed-linux-$arch.tar.gz"
     else
         echo "Downloading Nidavellir version: $ZED_VERSION"
-        curl "$FEED_URL/releases/$channel/$ZED_VERSION/download?asset=zed&arch=$arch&os=linux" > "$temp/zed-linux-$arch.tar.gz"
+        if ! curl "$FEED_URL/releases/$channel/$ZED_VERSION/download?asset=zed&arch=$arch&os=linux" > "$temp/zed-linux-$arch.tar.gz"; then
+            no_prebuilt "linux-$arch"
+            return 1
+        fi
     fi
 
     suffix=""
@@ -156,7 +181,10 @@ linux() {
 
 macos() {
     echo "Downloading Nidavellir version: $ZED_VERSION"
-    curl "$FEED_URL/releases/$channel/$ZED_VERSION/download?asset=zed&os=macos&arch=$arch" > "$temp/Zed-$arch.dmg"
+    if ! curl "$FEED_URL/releases/$channel/$ZED_VERSION/download?asset=zed&os=macos&arch=$arch" > "$temp/Zed-$arch.dmg"; then
+        no_prebuilt "macos-$arch"
+        return 1
+    fi
     hdiutil attach -quiet "$temp/Zed-$arch.dmg" -mountpoint "$temp/mount"
     app="$(cd "$temp/mount/"; echo *.app)"
     echo "Installing $app"
