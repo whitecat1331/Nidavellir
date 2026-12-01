@@ -94,20 +94,20 @@ linux() {
     appid=""
     case "$channel" in
       stable)
-        appid="dev.zed.Zed"
+        appid="dev.nidavellir.Nidavellir"
         ;;
       nightly)
-        appid="dev.zed.Zed-Nightly"
+        appid="dev.nidavellir.Nidavellir-Nightly"
         ;;
       preview)
-        appid="dev.zed.Zed-Preview"
+        appid="dev.nidavellir.Nidavellir-Preview"
         ;;
       dev)
-        appid="dev.zed.Zed-Dev"
+        appid="dev.nidavellir.Nidavellir-Dev"
         ;;
       *)
         echo "Unknown release channel: ${channel}. Using stable app ID."
-        appid="dev.zed.Zed"
+        appid="dev.nidavellir.Nidavellir"
         ;;
     esac
 

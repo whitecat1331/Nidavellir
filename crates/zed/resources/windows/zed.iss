@@ -2,10 +2,10 @@
 AppId={#AppId}
 AppName={#AppName}
 AppVerName={#AppDisplayName}
-AppPublisher=Zed Industries
-AppPublisherURL=https://www.zed.dev/
-AppSupportURL=https://www.zed.dev/
-AppUpdatesURL=https://www.zed.dev/
+AppPublisher=Nidavellir
+AppPublisherURL=https://github.com/whitecat1331/Nidavellir
+AppSupportURL=https://github.com/whitecat1331/Nidavellir
+AppUpdatesURL=https://github.com/whitecat1331/Nidavellir
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
