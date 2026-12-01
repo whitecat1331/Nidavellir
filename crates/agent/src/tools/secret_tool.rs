@@ -175,11 +175,10 @@ async fn run_operation(
                     ),
                 });
             }
-            run_masked_prompt(&name, environment, &event_stream, cx).await?;
+            let message =
+                run_masked_prompt("store", &name, environment, &event_stream, cx).await?;
             record_event(cx, &name, "store", &event_stream).await?;
-            Ok(SecretToolOutput::Success {
-                message: format!("stored {name:?}"),
-            })
+            Ok(SecretToolOutput::Success { message })
         }
         SecretOperation::Rotate => {
             let name = required_name(&input)?;
@@ -194,11 +193,10 @@ async fn run_operation(
                     error: format!("No secret named {name:?} is stored; use `store` first."),
                 });
             }
-            run_masked_prompt(&name, environment, &event_stream, cx).await?;
+            let message =
+                run_masked_prompt("rotate", &name, environment, &event_stream, cx).await?;
             record_event(cx, &name, "rotate", &event_stream).await?;
-            Ok(SecretToolOutput::Success {
-                message: format!("rotated {name:?}"),
-            })
+            Ok(SecretToolOutput::Success { message })
         }
         SecretOperation::Delete => {
             let name = required_name(&input)?;
@@ -291,6 +289,32 @@ fn validate_name(name: &str) -> Result<(), SecretToolOutput> {
 }
 
 async fn list(cx: &mut AsyncApp) -> Result<SecretToolOutput, SecretToolOutput> {
+    // Prefer the helper's true keyring enumeration. Exit 3 means this platform
+    // has no enumeration support yet; fall back to the audit-log registry.
+    let enumerated = run_secretsh(cx, &["list"])
+        .await
+        .map_err(|error| SecretToolOutput::Error { error })?;
+    match enumerated.exit_code {
+        Some(0) => {
+            let message = if enumerated.combined.is_empty() {
+                "no secrets are stored yet".to_string()
+            } else {
+                enumerated.combined
+            };
+            return Ok(SecretToolOutput::Success { message });
+        }
+        Some(3) => {}
+        _ => {
+            return Err(SecretToolOutput::Error {
+                error: if enumerated.combined.is_empty() {
+                    "the OS keyring could not be read".to_string()
+                } else {
+                    enumerated.combined
+                },
+            });
+        }
+    }
+
     let database = connect_db(cx).await?;
     let events = database
         .recent_secret_audit_events(10000)
@@ -375,20 +399,21 @@ async fn authorize_run(
         })
 }
 
-/// Spawn `secretsh store <name>` in a terminal and attach that terminal to
-/// this tool call as a `ToolCallContent::Terminal`, so the conversation renders
-/// it inline (and auto-expands it) for the human to type into. The value never
-/// enters this process.
+/// Spawn `secretsh <verb> <name>` (`verb` is `store` or `rotate`) in a terminal
+/// and attach that terminal to this tool call as a `ToolCallContent::Terminal`,
+/// so the conversation renders it inline (and auto-expands it) for the human to
+/// type into. Returns the helper's success line (length + keyed fingerprint).
 async fn run_masked_prompt(
+    verb: &str,
     name: &str,
     environment: Rc<dyn ThreadEnvironment>,
     event_stream: &ToolCallEventStream,
     cx: &mut AsyncApp,
-) -> Result<(), SecretToolOutput> {
+) -> Result<String, SecretToolOutput> {
     let extra_env: Vec<acp::EnvVariable> = Vec::new();
     let terminal = environment
         .create_terminal(
-            format!("secretsh store {name}"),
+            format!("secretsh {verb} {name}"),
             extra_env,
             None,
             None,
@@ -407,9 +432,15 @@ async fn run_masked_prompt(
     let terminal_id = terminal.id(cx).map_err(|error| SecretToolOutput::Error {
         error: format!("Failed to reference the secret prompt terminal: {error}"),
     })?;
-    event_stream.update_fields(acp::ToolCallUpdateFields::new().content(vec![
-        acp::ToolCallContent::Terminal(acp::Terminal::new(terminal_id)),
-    ]));
+    event_stream.update_fields(
+        acp::ToolCallUpdateFields::new()
+            .title(format!(
+                "Enter the secret for `{name}` in the terminal below (input is hidden)"
+            ))
+            .content(vec![
+                acp::ToolCallContent::Terminal(acp::Terminal::new(terminal_id)),
+            ]),
+    );
 
     let wait_for_exit = terminal
         .wait_for_exit(cx)
@@ -423,7 +454,7 @@ async fn run_masked_prompt(
         _ = timeout => {
             terminal.kill(cx).log_err();
             return Err(SecretToolOutput::Error {
-                error: "Timed out waiting for the secret to be entered.".into(),
+                error: "Timed out waiting for the secret to be entered. Retry and type it into the terminal card (input is hidden).".into(),
             });
         }
     }
@@ -434,11 +465,17 @@ async fn run_masked_prompt(
             error: format!("Failed to read the secret prompt result: {error}"),
         })?;
     if output.exit_status.and_then(|status| status.exit_code) == Some(0) {
-        Ok(())
+        Ok(output
+            .output
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string())
     } else {
         Err(SecretToolOutput::Error {
             error: format!(
-                "Secret entry failed: {}",
+                "Secret {verb} failed: {}",
                 output.output.trim().lines().last().unwrap_or_default()
             ),
         })
