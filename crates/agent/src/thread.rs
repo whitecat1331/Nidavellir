@@ -4516,9 +4516,12 @@ impl Thread {
             ));
         }
 
-        if let Some(ToolPermissionDecision::Deny(reason)) =
-            crate::plan_gate(tool_name.as_ref(), tool.kind(), &[], self.plan_path.as_deref())
-        {
+        if let Some(ToolPermissionDecision::Deny(reason)) = crate::plan_gate(
+            tool_name.as_ref(),
+            tool.kind(),
+            &[],
+            self.plan_path.as_deref(),
+        ) {
             return Task::ready((
                 owning_message_ix,
                 LanguageModelToolResult {
@@ -7841,8 +7844,7 @@ impl ToolCallEventStream {
                     acp::ToolKind::Other,
                     &input_values,
                     plan_path.as_deref(),
-                )
-                {
+                ) {
                     return decision;
                 }
                 decide_permission_from_settings(
