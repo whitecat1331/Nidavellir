@@ -5761,7 +5761,9 @@ mod tests {
 
         let repo_dir = tempfile::tempdir().unwrap();
         git_init_repo(repo_dir.path());
-        smol::fs::write(repo_dir.path().join("file"), "initial").await.unwrap();
+        smol::fs::write(repo_dir.path().join("file"), "initial")
+            .await
+            .unwrap();
 
         let repo = RealGitRepository::new(
             &repo_dir.path().join(".git"),
@@ -5783,12 +5785,19 @@ mod tests {
         .await
         .unwrap();
 
-        smol::fs::write(repo_dir.path().join("file"), "modified").await.unwrap();
+        smol::fs::write(repo_dir.path().join("file"), "modified")
+            .await
+            .unwrap();
         let checkpoint = repo.checkpoint().await.unwrap();
 
         let git = repo.test_git_binary();
         let pinned = git
-            .run(&["rev-parse", "--verify", "--quiet", "refs/zed/checkpoints/latest"])
+            .run(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/zed/checkpoints/latest",
+            ])
             .await
             .unwrap();
         assert_eq!(pinned, checkpoint.commit_sha.to_string());
@@ -5801,7 +5810,9 @@ mod tests {
 
         let repo_dir = tempfile::tempdir().unwrap();
         git_init_repo(repo_dir.path());
-        smol::fs::write(repo_dir.path().join("file"), "initial").await.unwrap();
+        smol::fs::write(repo_dir.path().join("file"), "initial")
+            .await
+            .unwrap();
 
         let repo = RealGitRepository::new(
             &repo_dir.path().join(".git"),
@@ -5823,20 +5834,29 @@ mod tests {
         .await
         .unwrap();
 
-        smol::fs::write(repo_dir.path().join("file"), "modified").await.unwrap();
+        smol::fs::write(repo_dir.path().join("file"), "modified")
+            .await
+            .unwrap();
         let checkpoint = repo.checkpoint().await.unwrap();
 
         repo.gc_prune_now().await.unwrap();
 
         let git = repo.test_git_binary();
         let pinned = git
-            .run(&["rev-parse", "--verify", "--quiet", "refs/zed/checkpoints/latest"])
+            .run(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/zed/checkpoints/latest",
+            ])
             .await
             .unwrap();
         assert_eq!(pinned, checkpoint.commit_sha.to_string());
 
         let checkpoint_sha = checkpoint.commit_sha.to_string();
-        git.run(&["cat-file", "-e", checkpoint_sha.as_str()]).await.unwrap();
+        git.run(&["cat-file", "-e", checkpoint_sha.as_str()])
+            .await
+            .unwrap();
     }
 
     #[gpui::test]
@@ -5877,13 +5897,23 @@ mod tests {
 
         let git = repo.test_git_binary();
         let latest = git
-            .run(&["rev-parse", "--verify", "--quiet", "refs/zed/checkpoints/latest"])
+            .run(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/zed/checkpoints/latest",
+            ])
             .await
             .unwrap();
         assert_eq!(latest, second.commit_sha.to_string());
 
         let previous = git
-            .run(&["rev-parse", "--verify", "--quiet", "refs/zed/checkpoints/latest@{1}"])
+            .run(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/zed/checkpoints/latest@{1}",
+            ])
             .await
             .unwrap();
         assert_eq!(previous, first.commit_sha.to_string());

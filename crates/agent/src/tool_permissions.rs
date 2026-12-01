@@ -514,10 +514,14 @@ pub fn plan_gate(
     // different worktree from the code under test. Editing them is not a
     // mutation of the gated repo, and at the accept node the agent must be
     // able to author the acceptance report it is about to verify with.
-    if let Some(target) = inputs.first().filter(|value| !value.starts_with("operation:")) {
-        if let (Some(target_root), Some(plan_root)) =
-            (git_toplevel(Path::new(target)), git_toplevel(Path::new(plan_path)))
-        {
+    if let Some(target) = inputs
+        .first()
+        .filter(|value| !value.starts_with("operation:"))
+    {
+        if let (Some(target_root), Some(plan_root)) = (
+            git_toplevel(Path::new(target)),
+            git_toplevel(Path::new(plan_path)),
+        ) {
             if target_root == plan_root {
                 return None;
             }
@@ -2502,7 +2506,10 @@ mod tests {
     fn plan_gate_allows_edits_in_the_plan_worktree() {
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at_verify_progress(worktree.path());
-        let target = worktree.path().join("plans").join("VERIFY_run-2026-11-17.md");
+        let target = worktree
+            .path()
+            .join("plans")
+            .join("VERIFY_run-2026-11-17.md");
         let inputs = vec![target.to_string_lossy().into_owned()];
 
         assert!(plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)).is_none());
