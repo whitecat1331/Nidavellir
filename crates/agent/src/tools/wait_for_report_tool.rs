@@ -23,11 +23,14 @@ const DEFAULT_POLL_SECONDS: u64 = 10;
 /// returns the verdict plus the report text, so the originating agent can
 /// continue without a human relaying the result.
 ///
-/// When the plan has `[agent-origin]` GUI steps it ends its headless half with a
-/// `Handoff: READY-FOR-GUI` line instead (leaving `## Status` `open`); pass
-/// `phase: "handoff"` to return as soon as that line appears, so the originating
-/// agent can drive the window. A terminal `Result`/`Status` always wins over the
-/// handoff, so the originator's final verdict supersedes it.
+/// UI-element steps are manual by default: the launched agent writes the user a
+/// click-by-click walkthrough and the user runs it. When the user has opted into
+/// agent-driven UI (a plan with `[agent-origin]` steps), the plan ends its
+/// agent-run half with a `Handoff: READY-FOR-GUI` line instead (leaving
+/// `## Status` `open`); pass `phase: "handoff"` to return as soon as that line
+/// appears, so the originating agent can drive the window. A terminal
+/// `Result`/`Status` always wins over the handoff, so the originator's final
+/// verdict supersedes it.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct WaitForReportToolInput {
     /// Path to the `VERIFY_*.md` report to wait on (absolute, or relative to a
