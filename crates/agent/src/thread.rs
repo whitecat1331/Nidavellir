@@ -4595,6 +4595,8 @@ impl Thread {
                 Err(output) => (true, output),
             };
 
+            let content = crate::redact_tool_result_content(&tool_name, output.llm_output);
+            let raw_output = crate::redact_json_value(&tool_name, output.raw_output);
             (
                 owning_message_ix,
                 LanguageModelToolResult {
@@ -4605,8 +4607,8 @@ impl Thread {
                     // it becomes the model's next message (the D3 primary
                     // boundary). Patterns cover provider keys; the in-memory
                     // LRU covers values the `secret-tool` has used this session.
-                    content: crate::redact_tool_result_content(output.llm_output),
-                    output: Some(crate::redact_json_value(output.raw_output)),
+                    content,
+                    output: Some(raw_output),
                 },
             )
         })
