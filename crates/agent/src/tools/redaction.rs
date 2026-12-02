@@ -264,7 +264,8 @@ fn redact_agent_message(agent: &mut AgentMessage) {
     }
     for result in agent.tool_results.values_mut() {
         let tool_name = result.tool_name.clone();
-        result.content = redact_tool_result_content(&tool_name, std::mem::take(&mut result.content));
+        result.content =
+            redact_tool_result_content(&tool_name, std::mem::take(&mut result.content));
         if let Some(output) = &mut result.output {
             *output = redact_json_value(&tool_name, std::mem::take(output));
         }
