@@ -52,7 +52,7 @@ fn secret_patterns() -> &'static [Regex] {
             // JSON Web Tokens: three base64url segments.
             r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b",
             // `key = value` / `key: value` assignments for secret-ish keys.
-            r#"(?i)\b(?:api[_-]?key|secret|token|password|passwd|authorization|bearer)\b\s*[:=]\s*['\"]?[^\s'\"]{6,}"#,
+            r#"(?i)\b(?:api[_-]?key|secret|token|password|passwd|authorization|bearer)\b\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9_-]{16,})"#,
             // `Bearer <token>` authorization headers.
             r"(?i)\bbearer\s+[A-Za-z0-9._-]{8,}",
         ]
@@ -97,14 +97,20 @@ impl SecretRedactor {
     }
 
     /// Redact known values (longest first, so overlapping values can't leave a
-    /// fragment) and then apply the pattern backstop.
-    pub fn redact(&self, text: &str) -> String {
+    /// fragment), without the pattern backstop.
+    pub fn redact_values_only(&self, text: &str) -> String {
         let mut redacted = redact_home_dir(text);
         let mut values: Vec<&str> = self.values.iter().map(String::as_str).collect();
         values.sort_by_key(|value| std::cmp::Reverse(value.len()));
         for value in values {
             redacted = redacted.replace(value, "<redacted>");
         }
+        redacted
+    }
+
+    /// Redact known values and then apply the pattern backstop.
+    pub fn redact(&self, text: &str) -> String {
+        let mut redacted = self.redact_values_only(text);
         for pattern in secret_patterns() {
             redacted = pattern.replace_all(&redacted, "<redacted>").into_owned();
         }
@@ -128,6 +134,17 @@ pub fn note_secret_value(value: &str) {
 /// Redact known values plus the pattern backstop.
 pub fn redact_all(text: &str) -> String {
     redactor().lock().expect("redactor poisoned").redact(text)
+}
+
+/// Redact known values plus the home directory, without the pattern backstop.
+/// Used for source-read tool results (`read_file`/`grep`/`list_directory`),
+/// where only values this process has actually seen may be scrubbed — never
+/// `secret = …` patterns, which would corrupt source.
+pub fn redact_values_only(text: &str) -> String {
+    redactor()
+        .lock()
+        .expect("redactor poisoned")
+        .redact_values_only(text)
 }
 
 /// Add the authenticated providers' in-memory API keys to the scrub set. This
@@ -156,15 +173,32 @@ pub fn note_provider_keys(cx: &App) {
     }
 }
 
+/// Source-read tools return source code, not prose: only known secret values
+/// may be scrubbed from their results, never the pattern backstop.
+fn is_source_read_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "read_file" | "grep" | "list_directory")
+}
+
+/// Redact tool-result text with the pattern backstop unless the tool is a
+/// source reader, in which case only known values are scrubbed.
+fn redact_tool_text(tool_name: &str, text: &str) -> String {
+    if is_source_read_tool(tool_name) {
+        redact_values_only(text)
+    } else {
+        redact_all(text)
+    }
+}
+
 /// Scrub a tool result's model-visible content at the insertion boundary.
 pub fn redact_tool_result_content(
+    tool_name: &str,
     content: Vec<LanguageModelToolResultContent>,
 ) -> Vec<LanguageModelToolResultContent> {
     content
         .into_iter()
         .map(|part| match part {
             LanguageModelToolResultContent::Text(text) => {
-                LanguageModelToolResultContent::Text(Arc::from(redact_all(&text)))
+                LanguageModelToolResultContent::Text(Arc::from(redact_tool_text(tool_name, &text)))
             }
             image @ LanguageModelToolResultContent::Image(_) => image,
         })
@@ -172,15 +206,20 @@ pub fn redact_tool_result_content(
 }
 
 /// Recursively scrub every string in a raw tool output, in place.
-pub fn redact_json_value(value: serde_json::Value) -> serde_json::Value {
+pub fn redact_json_value(tool_name: &str, value: serde_json::Value) -> serde_json::Value {
     match value {
-        serde_json::Value::String(text) => serde_json::Value::String(redact_all(&text)),
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(redact_json_value).collect())
+        serde_json::Value::String(text) => {
+            serde_json::Value::String(redact_tool_text(tool_name, &text))
         }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_json_value(tool_name, item))
+                .collect(),
+        ),
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.into_iter()
-                .map(|(key, value)| (key, redact_json_value(value)))
+                .map(|(key, value)| (key, redact_json_value(tool_name, value)))
                 .collect(),
         ),
         other => other,
@@ -224,9 +263,10 @@ fn redact_agent_message(agent: &mut AgentMessage) {
         }
     }
     for result in agent.tool_results.values_mut() {
-        result.content = redact_tool_result_content(std::mem::take(&mut result.content));
+        let tool_name = result.tool_name.clone();
+        result.content = redact_tool_result_content(&tool_name, std::mem::take(&mut result.content));
         if let Some(output) = &mut result.output {
-            *output = redact_json_value(std::mem::take(output));
+            *output = redact_json_value(&tool_name, std::mem::take(output));
         }
     }
 }
@@ -264,5 +304,71 @@ mod tests {
         assert!(!redacted.contains(&home));
         assert!(!redacted.contains("sk-abcdefghijklmnopqrstuvwx"));
         assert!(redacted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn assignment_pattern_spares_source_code() {
+        let input = r#"let secret = rpassword::prompt_password("Secret: ")"#;
+        assert_eq!(redact_sensitive(input), input);
+    }
+
+    #[test]
+    fn assignment_pattern_redacts_quoted_credentials() {
+        let text = "password = \"hunter2\"\nsecret = 's3cr3t-value'";
+        let redacted = redact_sensitive(text);
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("s3cr3t-value"));
+        assert!(redacted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn existing_token_patterns_still_redact() {
+        let text = concat!(
+            "key sk-abcdefghijklmnopqrstuvwx\n",
+            "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\n",
+            "Authorization: Bearer abcdefghijklmnop",
+        );
+        let redacted = redact_sensitive(text);
+        assert!(!redacted.contains("sk-abcdefghijklmnopqrstuvwx"));
+        assert!(!redacted.contains("eyJ"));
+        assert!(!redacted.contains("abcdefghijklmnop"));
+        assert!(redacted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn redact_values_only_scrubs_known_values_without_patterns() {
+        note_secret_value("hunter2");
+        let source = r#"let secret = rpassword::prompt_password("Secret: ") // hunter2"#;
+        let redacted = redact_values_only(source);
+        assert!(!redacted.contains("hunter2"));
+        assert!(redacted.contains(r#"rpassword::prompt_password("Secret: ")"#));
+        assert!(redacted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn source_read_tool_results_skip_pattern_redaction() {
+        let source = r#"let secret = rpassword::prompt_password("Secret: ")"#;
+        let read = redact_tool_result_content(
+            "read_file",
+            vec![LanguageModelToolResultContent::Text(Arc::from(source))],
+        );
+        match &read[0] {
+            LanguageModelToolResultContent::Text(text) => assert_eq!(text.as_ref(), source),
+            _ => panic!("expected text content"),
+        }
+
+        let terminal = redact_tool_result_content(
+            "terminal",
+            vec![LanguageModelToolResultContent::Text(Arc::from(
+                "password = \"hunter2\"",
+            ))],
+        );
+        match &terminal[0] {
+            LanguageModelToolResultContent::Text(text) => {
+                assert!(!text.contains("hunter2"));
+                assert!(text.contains("<redacted>"));
+            }
+            _ => panic!("expected text content"),
+        }
     }
 }
