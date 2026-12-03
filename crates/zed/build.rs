@@ -102,8 +102,9 @@ fn main() {
             let conpty_dll_target = target_dir.join("conpty.dll");
             let open_console_target = target_dir.join("OpenConsole.exe");
 
-            // TODO: Switch back to the stable channel once Microsoft finally decides to publish v1.26
-            let conpty_url = "https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg";
+            // Use the stable ConPTY package: the 1.25.260710002-preview nupkg
+            // dropped the x64/arm64 OpenConsole.exe, which broke the terminal.
+            let conpty_url = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/1.25.261109001/microsoft.windows.console.conpty.1.25.261109001.nupkg";
             let nupkg_path = out_dir.join("conpty.nupkg.zip");
             let extract_dir = out_dir.join("conpty");
 
