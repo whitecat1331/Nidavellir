@@ -67,9 +67,8 @@ verify_checksum() {
 main() {
     platform="$(uname -s)"
     arch="$(uname -m)"
-    # The fork builds a single `dev` channel (crates/zed/RELEASE_CHANNEL), so the
-    # feed has no `stable` release to install.
-    channel="${ZED_CHANNEL:-dev}"
+    # The fork builds a single `stable` channel (crates/zed/RELEASE_CHANNEL).
+    channel="${ZED_CHANNEL:-stable}"
     ZED_VERSION="${ZED_VERSION:-latest}"
     # The self-hosted update feed; override for staging/local installer tests.
     FEED_URL="${NIDAVELLIR_FEED_URL:-https://nidavellir.postabuild.com}"

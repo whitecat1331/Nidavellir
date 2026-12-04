@@ -276,7 +276,7 @@ pub fn tool_feature_flag_enabled(tool_name: &str, cx: &App) -> bool {
         CreateThreadTool::NAME | ListAgentsAndModelsTool::NAME => {
             cx.has_flag::<CreateThreadToolFeatureFlag>()
         }
-        // Dev-channel-only UI driver; off in every release/nightly build.
+        // Ships on the stable channel; off in every dev/nightly/preview build.
         WindowControlTool::NAME => crate::window_control_enabled(cx),
         _ => true,
     }

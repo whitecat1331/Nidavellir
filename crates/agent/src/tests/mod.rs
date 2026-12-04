@@ -7958,7 +7958,7 @@ async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
 /// resolved unexpectedly. The channel predicate is the single source of truth,
 /// so both registration and model-facing exposure are asserted against it.
 #[gpui::test]
-async fn test_window_control_surface_is_dev_channel_only(cx: &mut TestAppContext) {
+async fn test_window_control_surface_is_stable_channel_only(cx: &mut TestAppContext) {
     let fake = init_test(cx);
 
     let fs = FakeFs::new(cx.executor());
@@ -7997,13 +7997,13 @@ async fn test_window_control_surface_is_dev_channel_only(cx: &mut TestAppContext
     };
 
     assert!(
-        registered_on(cx, release_channel::ReleaseChannel::Dev),
-        "a dev-channel build must register the window-control tool"
+        registered_on(cx, release_channel::ReleaseChannel::Stable),
+        "a stable-channel build must register the window-control tool"
     );
     for channel in [
+        release_channel::ReleaseChannel::Dev,
         release_channel::ReleaseChannel::Nightly,
         release_channel::ReleaseChannel::Preview,
-        release_channel::ReleaseChannel::Stable,
     ] {
         assert!(
             !registered_on(cx, channel),
@@ -8019,12 +8019,12 @@ async fn test_window_control_surface_is_dev_channel_only(cx: &mut TestAppContext
             cx,
         );
         assert!(
-            !window_control_enabled(cx),
-            "the window-control surface must be disabled on a release channel"
+            window_control_enabled(cx),
+            "the window-control surface must be enabled on the stable channel"
         );
         assert!(
-            !tool_feature_flag_enabled(WindowControlTool::NAME, cx),
-            "a release build must not expose the window-control tool to the model"
+            tool_feature_flag_enabled(WindowControlTool::NAME, cx),
+            "a stable build must expose the window-control tool to the model"
         );
     });
 }

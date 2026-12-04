@@ -32,8 +32,8 @@ prompt_remove_preferences() {
 
 main() {
     platform="$(uname -s)"
-    # Default to the same channel install.sh installs, which for this fork is `dev`.
-    channel="${ZED_CHANNEL:-dev}"
+    # Default to the same channel install.sh installs, which for this fork is `stable`.
+    channel="${ZED_CHANNEL:-stable}"
 
     if [ "$platform" = "Darwin" ]; then
         platform="macos"
