@@ -15,9 +15,9 @@ use crate::{
 /// actions/focus/typing, with no synthetic mouse events and no OS foreground
 /// dependency.
 ///
-/// This is a **dev-channel-only** surface (see
-/// `agent::window_control_enabled`); on a release build the tool is never
-/// exposed to the model.
+/// This is a **stable-channel-only** surface (see
+/// `agent::window_control_enabled`); on a `Dev`/`Nightly`/`Preview` build the
+/// tool is never exposed to the model.
 ///
 /// ### When to use
 /// - To drive or inspect the Zed window in place of the pixel-based panel
@@ -128,7 +128,7 @@ impl AgentTool for WindowControlTool {
 
             // The two root-add operations mutate workspace membership, so they
             // are settings-permission-gated; the read/control operations stay
-            // dev-channel gated only.
+            // stable-channel gated only.
             if matches!(
                 request.operation,
                 WindowControlOperation::AddWorktreeRoot | WindowControlOperation::AddProjectRoot

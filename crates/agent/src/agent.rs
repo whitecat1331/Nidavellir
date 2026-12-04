@@ -3987,7 +3987,7 @@ impl ThreadEnvironment for NativeThreadEnvironment {
                 return Task::ready(Err(anyhow!(
                     "No window-control host is registered. This usually means the \
                      agent panel hasn't been initialized in this workspace, or this \
-                     is not a dev-channel build."
+                     build does not enable window control."
                 )));
             }
             Err(err) => return Task::ready(Err(err)),
