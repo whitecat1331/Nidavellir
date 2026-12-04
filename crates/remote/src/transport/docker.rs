@@ -275,14 +275,11 @@ impl DockerExecConnection {
         }
 
         let wanted_version = cx.update(|cx| match release_channel {
-            ReleaseChannel::Nightly => Ok(None),
-            ReleaseChannel::Dev => {
-                anyhow::bail!(
-                    "ZED_BUILD_REMOTE_SERVER is not set and no remote server exists at ({:?})",
-                    dst_path
-                )
-            }
-            _ => Ok(Some(AppVersion::global(cx))),
+            ReleaseChannel::Nightly => anyhow::Ok(None),
+            // This fork ships the dev channel as its release channel and
+            // publishes remote-server artifacts for it, so a dev build
+            // downloads the server like a release build.
+            _ => anyhow::Ok(Some(AppVersion::global(cx))),
         })?;
 
         let tmp_path_gz = paths::remote_server_dir_relative().join(

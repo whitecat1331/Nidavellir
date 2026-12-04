@@ -273,6 +273,17 @@ impl HttpClientWithUrl {
         format!("{}{}", self.base_url(), path)
     }
 
+    /// Builds a URL against an explicit base, with query params.
+    pub fn build_url_with_base(
+        &self,
+        base: &str,
+        path: &str,
+        query: impl Serialize,
+    ) -> Result<Url> {
+        let query = serde_urlencoded::to_string(&query)?;
+        Ok(Url::parse(&format!("{}{}?{}", base, path, query))?)
+    }
+
     /// Builds a Zed API URL using the given path.
     pub fn build_zed_api_url(&self, path: &str, query: &[(&str, &str)]) -> Result<Url> {
         let base_url = self.base_url();
