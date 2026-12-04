@@ -1,0 +1,56 @@
+name: Nidavellir release
+
+# Release + CD pipeline for the Nidavellir fork.
+#
+# Security model (public repo, self-hosted runners on the Proxmox build VMs):
+# these runners are tailnet-connected (MinIO, the Linode feed) and must never
+# run untrusted code. There is deliberately no `pull_request` trigger here, and
+# no non-main branch in `push`, so a fork's PR can never execute on them. The
+# only ways in are a push to `main` (the release branch) and a manual
+# workflow_dispatch.
+#
+# Phase 3 adds the build + publish job; that job will additionally carry a
+# job-level guard:
+#
+#   if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+#
+# so a manual dispatch can smoke-test the runners but never publish a release.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    name: Runner smoke (${{ matrix.label }})
+    runs-on: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [linux-build, windows-build]
+    steps:
+      - name: Identify runner (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: echo "runner=${RUNNER_NAME} os=${RUNNER_OS} arch=${RUNNER_ARCH} label=${{ matrix.label }}"
+
+      - name: Toolchain (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          /home/ubuntu/.cargo/bin/rustc --version
+          /home/ubuntu/.cargo/bin/cargo --version
+          ldd --version | head -1
+
+      - name: Identify runner (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: echo runner=%RUNNER_NAME% os=%RUNNER_OS% arch=%RUNNER_ARCH% label=${{ matrix.label }}
+
+      - name: Toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          C:\Users\builder\.cargo\bin\rustc.exe --version
+          C:\Users\builder\.cargo\bin\cargo.exe --version
