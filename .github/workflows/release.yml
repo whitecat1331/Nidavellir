@@ -9,22 +9,37 @@ name: Nidavellir release
 # only ways in are a push to `main` (the release branch) and a manual
 # workflow_dispatch.
 #
-# Phase 3 adds the build + publish job; that job will additionally carry a
-# job-level guard:
+# Each job also carries a defense-in-depth guard: it runs only for a manual
+# dispatch or a push to `main`, never for any event a future edit might add
+# (e.g. pull_request).
 #
-#   if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-#
-# so a manual dispatch can smoke-test the runners but never publish a release.
+# Versioning (rolling — refined in Phase 4): ZED_RELEASE_CHANNEL=stable is
+# injected at build time (build.rs honors it); RELEASE_VERSION comes from the
+# crate version. Phase 4 replaces RELEASE_VERSION with a git-derived monotonic
+# counter; until then the crate version is the stamp.
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: write
+
+env:
+  CARGO_TERM_COLOR: always
+  ZED_RELEASE_CHANNEL: stable
+
+concurrency:
+  group: nidavellir-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   smoke:
     name: Runner smoke (${{ matrix.label }})
     runs-on: ${{ matrix.label }}
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     strategy:
       fail-fast: false
       matrix:
@@ -56,3 +71,97 @@ jobs:
         run: |
           C:\Users\builder\.cargo\bin\rustc.exe --version
           C:\Users\builder\.cargo\bin\cargo.exe --version
+
+  build-linux:
+    name: Build Linux
+    runs-on: linux-build
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Bundle Linux
+        shell: bash
+        run: script/bundle-linux
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            target/release/zed-linux-*.tar.gz
+            target/zed-remote-server-linux-*.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows
+    runs-on: windows-build
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Compute version
+        shell: powershell
+        run: |
+          $line = Get-Content crates/zed/Cargo.toml | Where-Object { $_ -match '^version\s*=' } | Select-Object -First 1
+          $version = ($line -split '"')[1]
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          Write-Host "version $version"
+
+      - name: Bundle Windows
+        shell: powershell
+        env:
+          CI: 'true'
+          RELEASE_VERSION: ${{ env.VERSION }}
+          ZED_WORKSPACE: ${{ github.workspace }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\script\bundle-windows.ps1"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: target/Nidavellir-*.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    runs-on: linux-build
+    needs: [build-linux, build-windows]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Compute version
+        shell: bash
+        run: |
+          VERSION="$(script/get-crate-version zed)"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "version ${VERSION}"
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release-artifacts
+
+      - name: Publish to MinIO + feed
+        shell: bash
+        env:
+          NIDAVELLIR_MINIO_ACCESS_KEY: ${{ secrets.NIDAVELLIR_MINIO_ACCESS_KEY }}
+          NIDAVELLIR_MINIO_SECRET_KEY: ${{ secrets.NIDAVELLIR_MINIO_SECRET_KEY }}
+          NIDAVELLIR_MINIO_CA: ${{ secrets.NIDAVELLIR_MINIO_CA }}
+          NIDAVELLIR_MINIO_ENDPOINT: minio.tailfadeec.ts.net:9000
+          NIDAVELLIR_MINIO_BUCKET: nidavellir-releases
+          NIDAVELLIR_LINODE_DEPLOY_KEY: ${{ secrets.NIDAVELLIR_LINODE_DEPLOY_KEY }}
+          NIDAVELLIR_LINODE_HOST: ${{ secrets.NIDAVELLIR_LINODE_HOST }}
+          NIDAVELLIR_LINODE_USER: ${{ secrets.NIDAVELLIR_LINODE_USER }}
+          NIDAVELLIR_FEED_ROOT: /opt/nidavellir-feed/feed-data
+          NIDAVELLIR_RELEASE_VERSION: ${{ env.VERSION }}
+          NIDAVELLIR_RELEASE_CHANNEL: stable
+        run: |
+          python3 -m venv /tmp/nidavellir-publish-venv
+          /tmp/nidavellir-publish-venv/bin/pip install --quiet minio
+          /tmp/nidavellir-publish-venv/bin/python script/publish-release.py
