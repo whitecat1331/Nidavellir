@@ -44,10 +44,10 @@ pub static RELEASE_CHANNEL: LazyLock<ReleaseChannel> =
 #[cfg(target_os = "windows")]
 pub fn app_identifier() -> &'static str {
     match *RELEASE_CHANNEL {
-        ReleaseChannel::Dev => "Zed-Editor-Dev",
-        ReleaseChannel::Nightly => "Zed-Editor-Nightly",
-        ReleaseChannel::Preview => "Zed-Editor-Preview",
-        ReleaseChannel::Stable => "Zed-Editor-Stable",
+        ReleaseChannel::Dev => "Nidavellir-Dev",
+        ReleaseChannel::Nightly => "Nidavellir-Nightly",
+        ReleaseChannel::Preview => "Nidavellir-Preview",
+        ReleaseChannel::Stable => "Nidavellir-Stable",
     }
 }
 
@@ -197,18 +197,20 @@ impl ReleaseChannel {
             .map(|channel| channel.0)
     }
 
-    /// Returns whether we want to poll for updates for this [`ReleaseChannel`]
+    /// Returns whether we want to poll for updates for this [`ReleaseChannel`].
+    /// The fork ships on the `Dev` channel and polls its self-hosted feed, so
+    /// every channel polls.
     pub fn poll_for_updates(&self) -> bool {
-        !matches!(self, ReleaseChannel::Dev)
+        true
     }
 
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
         match self {
-            ReleaseChannel::Dev => "Zed Dev",
-            ReleaseChannel::Nightly => "Zed Nightly",
-            ReleaseChannel::Preview => "Zed Preview",
-            ReleaseChannel::Stable => "Zed",
+            ReleaseChannel::Dev => "Nidavellir Dev",
+            ReleaseChannel::Nightly => "Nidavellir Nightly",
+            ReleaseChannel::Preview => "Nidavellir Preview",
+            ReleaseChannel::Stable => "Nidavellir",
         }
     }
 
@@ -227,10 +229,10 @@ impl ReleaseChannel {
     /// This also has to match the bundle identifier for Zed on macOS.
     pub fn app_id(&self) -> &'static str {
         match self {
-            ReleaseChannel::Dev => "dev.zed.Zed-Dev",
-            ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
-            ReleaseChannel::Preview => "dev.zed.Zed-Preview",
-            ReleaseChannel::Stable => "dev.zed.Zed",
+            ReleaseChannel::Dev => "dev.nidavellir.Nidavellir-Dev",
+            ReleaseChannel::Nightly => "dev.nidavellir.Nidavellir-Nightly",
+            ReleaseChannel::Preview => "dev.nidavellir.Nidavellir-Preview",
+            ReleaseChannel::Stable => "dev.nidavellir.Nidavellir",
         }
     }
 
@@ -302,5 +304,14 @@ mod tests {
             ReleaseChannel::Stable.docs_url("settings"),
             "https://zed.dev/docs/settings"
         );
+    }
+
+    #[test]
+    fn dev_channel_polls_for_updates() {
+        // The fork ships on Dev and polls its self-hosted feed.
+        assert!(ReleaseChannel::Dev.poll_for_updates());
+        assert!(ReleaseChannel::Nightly.poll_for_updates());
+        assert!(ReleaseChannel::Preview.poll_for_updates());
+        assert!(ReleaseChannel::Stable.poll_for_updates());
     }
 }

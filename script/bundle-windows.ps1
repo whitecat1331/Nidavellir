@@ -76,23 +76,9 @@ function CheckEnvironmentVariables {
         }
     }
 
-    # On PRs from forks the signing secrets are not populated,
-    # so skip code signing instead of failing, like bundle-mac does.
-    $signingVars = @(
-        'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET',
-        'ACCOUNT_NAME', 'CERT_PROFILE_NAME', 'ENDPOINT',
-        'FILE_DIGEST', 'TIMESTAMP_DIGEST', 'TIMESTAMP_SERVER'
-    )
-
-    $missingVars = @($signingVars | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
-    if ($missingVars.Count -eq 0) {
-        $script:canCodeSign = $true
-    } else {
-        Write-Host "====== WARNING ======"
-        Write-Host "One or more of the following variables are missing: $($missingVars -join ', ')"
-        Write-Host "This bundle will not be code signed"
-        Write-Host "====== WARNING ======"
-    }
+    # The Nidavellir fork ships an unsigned Windows installer (no free
+    # Authenticode certificate), so upstream's Azure Trusted Signing is not used.
+    Write-Host "Code signing disabled for the Nidavellir fork (unsigned installer)."
 }
 
 function PrepareForBundle {
@@ -233,9 +219,10 @@ function DownloadAMDGpuServices {
 }
 
 function DownloadConpty {
-    # TODO: Switch back to the stable channel once Microsoft finally decides to publish v1.26
-    $url = "https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg"
-    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg"
+    # Use the stable ConPTY package: the 1.25.260710002-preview nupkg dropped the
+    # x64/arm64 OpenConsole.exe, which broke the integrated terminal.
+    $url = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/1.25.261109001/microsoft.windows.console.conpty.1.25.261109001.nupkg"
+    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
     Invoke-WebRequest -Uri $url -OutFile $zipPath
     Expand-Archive -Path $zipPath -DestinationPath ".\conpty" -Force
 }
@@ -265,60 +252,60 @@ function BuildInstaller {
     $issFilePath = "$innoDir\zed.iss"
     switch ($channel) {
         "stable" {
-            $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
+            $appId = "{{7ADB4795-63F6-4990-B133-A49CFE1E585E}"
             $appIconName = "app-icon"
-            $appName = "Zed"
-            $appDisplayName = "Zed"
-            $appSetupName = "Zed-$Architecture"
+            $appName = "Nidavellir"
+            $appDisplayName = "Nidavellir"
+            $appSetupName = "Nidavellir-$Architecture"
             # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Stable-Instance-Mutex"
+            $appMutex = "Nidavellir-Stable-Instance-Mutex"
             $appExeName = "Zed"
-            $regValueName = "Zed"
-            $appUserId = "ZedIndustries.Zed"
-            $appShellNameShort = "Z&ed"
-            $appAppxFullName = "ZedIndustries.Zed_1.0.0.0_neutral__japxn1gcva8rg"
+            $regValueName = "Nidavellir"
+            $appUserId = "Nidavellir.Nidavellir"
+            $appShellNameShort = "N&idavellir"
+            $appAppxFullName = "Nidavellir.Nidavellir_1.0.0.0_neutral__japxn1gcva8rg"
         }
         "preview" {
-            $appId = "{{F70E4811-D0E2-4D88-AC99-D63752799F95}"
+            $appId = "{{EE73D038-38DC-4485-8E41-595D806B47A0}"
             $appIconName = "app-icon-preview"
-            $appName = "Zed Preview"
-            $appDisplayName = "Zed Preview"
-            $appSetupName = "Zed-$Architecture"
+            $appName = "Nidavellir Preview"
+            $appDisplayName = "Nidavellir Preview"
+            $appSetupName = "Nidavellir-$Architecture"
             # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Preview-Instance-Mutex"
+            $appMutex = "Nidavellir-Preview-Instance-Mutex"
             $appExeName = "Zed"
-            $regValueName = "ZedPreview"
-            $appUserId = "ZedIndustries.Zed.Preview"
-            $appShellNameShort = "Z&ed Preview"
-            $appAppxFullName = "ZedIndustries.Zed.Preview_1.0.0.0_neutral__japxn1gcva8rg"
+            $regValueName = "NidavellirPreview"
+            $appUserId = "Nidavellir.Nidavellir.Preview"
+            $appShellNameShort = "N&idavellir Preview"
+            $appAppxFullName = "Nidavellir.Nidavellir.Preview_1.0.0.0_neutral__japxn1gcva8rg"
         }
         "nightly" {
-            $appId = "{{1BDB21D3-14E7-433C-843C-9C97382B2FE0}"
+            $appId = "{{09FF59ED-DFF7-4E4F-BBB4-915D4723BBB5}"
             $appIconName = "app-icon-nightly"
-            $appName = "Zed Nightly"
-            $appDisplayName = "Zed Nightly"
-            $appSetupName = "Zed-$Architecture"
+            $appName = "Nidavellir Nightly"
+            $appDisplayName = "Nidavellir Nightly"
+            $appSetupName = "Nidavellir-$Architecture"
             # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Nightly-Instance-Mutex"
+            $appMutex = "Nidavellir-Nightly-Instance-Mutex"
             $appExeName = "Zed"
-            $regValueName = "ZedNightly"
-            $appUserId = "ZedIndustries.Zed.Nightly"
-            $appShellNameShort = "Z&ed Editor Nightly"
-            $appAppxFullName = "ZedIndustries.Zed.Nightly_1.0.0.0_neutral__japxn1gcva8rg"
+            $regValueName = "NidavellirNightly"
+            $appUserId = "Nidavellir.Nidavellir.Nightly"
+            $appShellNameShort = "N&idavellir Editor Nightly"
+            $appAppxFullName = "Nidavellir.Nidavellir.Nightly_1.0.0.0_neutral__japxn1gcva8rg"
         }
         "dev" {
-            $appId = "{{8357632E-24A4-4F32-BA97-E575B4D1FE5D}"
+            $appId = "{{15947B72-FF9E-41C8-8BEA-BBDE8259B0F5}"
             $appIconName = "app-icon-dev"
-            $appName = "Zed Dev"
-            $appDisplayName = "Zed Dev"
-            $appSetupName = "Zed-$Architecture"
+            $appName = "Nidavellir Dev"
+            $appDisplayName = "Nidavellir Dev"
+            $appSetupName = "Nidavellir-$Architecture"
             # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Dev-Instance-Mutex"
+            $appMutex = "Nidavellir-Dev-Instance-Mutex"
             $appExeName = "Zed"
-            $regValueName = "ZedDev"
-            $appUserId = "ZedIndustries.Zed.Dev"
-            $appShellNameShort = "Z&ed Dev"
-            $appAppxFullName = "ZedIndustries.Zed.Dev_1.0.0.0_neutral__japxn1gcva8rg"
+            $regValueName = "NidavellirDev"
+            $appUserId = "Nidavellir.Nidavellir.Dev"
+            $appShellNameShort = "N&idavellir Dev"
+            $appAppxFullName = "Nidavellir.Nidavellir.Dev_1.0.0.0_neutral__japxn1gcva8rg"
         }
         default {
             Write-Error "can't bundle installer for $channel."

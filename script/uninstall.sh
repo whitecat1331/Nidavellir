@@ -32,7 +32,8 @@ prompt_remove_preferences() {
 
 main() {
     platform="$(uname -s)"
-    channel="${ZED_CHANNEL:-stable}"
+    # Default to the same channel install.sh installs, which for this fork is `dev`.
+    channel="${ZED_CHANNEL:-dev}"
 
     if [ "$platform" = "Darwin" ]; then
         platform="macos"
@@ -58,24 +59,24 @@ linux() {
     db_suffix="stable"
     case "$channel" in
       stable)
-        appid="dev.zed.Zed"
+        appid="dev.nidavellir.Nidavellir"
         db_suffix="stable"
         ;;
       nightly)
-        appid="dev.zed.Zed-Nightly"
+        appid="dev.nidavellir.Nidavellir-Nightly"
         db_suffix="nightly"
         ;;
       preview)
-        appid="dev.zed.Zed-Preview"
+        appid="dev.nidavellir.Nidavellir-Preview"
         db_suffix="preview"
         ;;
       dev)
-        appid="dev.zed.Zed-Dev"
+        appid="dev.nidavellir.Nidavellir-Dev"
         db_suffix="dev"
         ;;
       *)
         echo "Unknown release channel: ${channel}. Using stable app ID."
-        appid="dev.zed.Zed"
+        appid="dev.nidavellir.Nidavellir"
         db_suffix="stable"
         ;;
     esac
@@ -105,24 +106,24 @@ linux() {
 }
 
 macos() {
-    app="Zed.app"
+    app="Nidavellir.app"
     db_suffix="stable"
-    app_id="dev.zed.Zed"
+    app_id="dev.nidavellir.Nidavellir"
     case "$channel" in
       nightly)
-        app="Zed Nightly.app"
+        app="Nidavellir Nightly.app"
         db_suffix="nightly"
-        app_id="dev.zed.Zed-Nightly"
+        app_id="dev.nidavellir.Nidavellir-Nightly"
         ;;
       preview)
-        app="Zed Preview.app"
+        app="Nidavellir Preview.app"
         db_suffix="preview"
-        app_id="dev.zed.Zed-Preview"
+        app_id="dev.nidavellir.Nidavellir-Preview"
         ;;
       dev)
-        app="Zed Dev.app"
+        app="Nidavellir Dev.app"
         db_suffix="dev"
-        app_id="dev.zed.Zed-Dev"
+        app_id="dev.nidavellir.Nidavellir-Dev"
         ;;
     esac
 
