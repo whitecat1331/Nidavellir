@@ -39,6 +39,8 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          cd /home/ubuntu/zed
+          /home/ubuntu/.cargo/bin/rustup show active-toolchain
           /home/ubuntu/.cargo/bin/rustc --version
           /home/ubuntu/.cargo/bin/cargo --version
           ldd --version | head -1
