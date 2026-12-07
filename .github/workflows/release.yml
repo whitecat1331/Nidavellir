@@ -121,6 +121,7 @@ jobs:
           CI: 'true'
           RELEASE_VERSION: ${{ env.VERSION }}
           ZED_WORKSPACE: ${{ github.workspace }}
+          VSDEVCMD_PATH: 'C:\BuildTools\Common7\Tools\Launch-VsDevShell.ps1'
         run: |
           & "$env:GITHUB_WORKSPACE\script\bundle-windows.ps1"
 
