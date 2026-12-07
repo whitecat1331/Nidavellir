@@ -82,7 +82,9 @@ jobs:
 
       - name: Bundle Linux
         shell: bash
-        run: script/bundle-linux
+        run: |
+          source /home/ubuntu/.cargo/env
+          script/bundle-linux
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -108,6 +110,10 @@ jobs:
           $version = ($line -split '"')[1]
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
           Write-Host "version $version"
+
+      - name: Add cargo to PATH
+        shell: powershell
+        run: Add-Content -Path $env:GITHUB_PATH -Value "C:\Users\builder\.cargo\bin"
 
       - name: Bundle Windows
         shell: powershell
@@ -137,6 +143,7 @@ jobs:
       - name: Compute version
         shell: bash
         run: |
+          source /home/ubuntu/.cargo/env
           VERSION="$(script/get-crate-version zed)"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "version ${VERSION}"
