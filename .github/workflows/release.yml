@@ -20,7 +20,7 @@ name: Nidavellir release
 
 on:
   push:
-    branches: [main]
+    branches: [main, wip/nidavellir-cd-pipeline]
   workflow_dispatch:
 
 permissions:
@@ -160,7 +160,7 @@ jobs:
           NIDAVELLIR_LINODE_USER: ${{ secrets.NIDAVELLIR_LINODE_USER }}
           NIDAVELLIR_FEED_ROOT: /opt/nidavellir-feed/feed-data
           NIDAVELLIR_RELEASE_VERSION: ${{ env.VERSION }}
-          NIDAVELLIR_RELEASE_CHANNEL: stable
+          NIDAVELLIR_RELEASE_CHANNEL: ci-test
         run: |
           python3 -m venv /tmp/nidavellir-publish-venv
           /tmp/nidavellir-publish-venv/bin/pip install --quiet minio
