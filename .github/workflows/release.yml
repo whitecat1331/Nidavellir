@@ -104,7 +104,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Compute version
-        shell: powershell
+        shell: pwsh
         run: |
           $line = Get-Content crates/zed/Cargo.toml | Where-Object { $_ -match '^version\s*=' } | Select-Object -First 1
           $version = ($line -split '"')[1]
@@ -112,11 +112,11 @@ jobs:
           Write-Host "version $version"
 
       - name: Add cargo to PATH
-        shell: powershell
+        shell: pwsh
         run: Add-Content -Path $env:GITHUB_PATH -Value "C:\Users\builder\.cargo\bin"
 
       - name: Bundle Windows
-        shell: powershell
+        shell: pwsh
         env:
           CI: 'true'
           RELEASE_VERSION: ${{ env.VERSION }}
