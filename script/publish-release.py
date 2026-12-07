@@ -24,6 +24,7 @@ Expected inputs (env):
 
 from __future__ import annotations
 
+import certifi
 import hashlib
 import os
 import subprocess
@@ -83,17 +84,23 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
 
-        ca_file = None
+        # minio-py's `cert_check` is a bool, not a CA path: its PoolManager
+        # trusts only `SSL_CERT_FILE` (falling back to certifi). Bake the
+        # private MinIO CA into a combined bundle and point SSL_CERT_FILE at
+        # it so the client still verifies the server cert (verify-full)
+        # against minio-ca instead of the system store.
         if CA_PEM:
-            ca_file = tmp_path / "minio_ca.crt"
-            ca_file.write_text(CA_PEM, encoding="utf-8")
+            bundle = tmp_path / "ca_bundle.crt"
+            bundle.write_bytes(
+                CA_PEM.encode("utf-8") + b"\n" + Path(certifi.where()).read_bytes()
+            )
+            os.environ["SSL_CERT_FILE"] = str(bundle)
 
         client = Minio(
             ENDPOINT,
             access_key=ACCESS_KEY,
             secret_key=SECRET_KEY,
             secure=True,
-            cert_check=str(ca_file) if ca_file else None,
         )
 
         sums_lines: list[str] = []
