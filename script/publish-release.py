@@ -52,7 +52,14 @@ ASSETS = {
     "zed-windows-x86_64": "Nidavellir-*.exe",
 }
 
-SSH_OPTIONS = ["-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes"]
+SSH_OPTIONS = [
+    "-o",
+    "IdentitiesOnly=yes",
+    "-o",
+    "StrictHostKeyChecking=accept-new",
+    "-o",
+    "BatchMode=yes",
+]
 
 
 def find_artifact(glob_pattern: str) -> Path:
