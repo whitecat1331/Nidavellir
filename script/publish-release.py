@@ -60,6 +60,8 @@ SSH_OPTIONS = [
     "StrictHostKeyChecking=accept-new",
     "-o",
     "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=15",
 ]
 
 
