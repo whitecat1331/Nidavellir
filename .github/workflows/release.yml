@@ -20,7 +20,7 @@ name: Nidavellir release
 
 on:
   push:
-    branches: [main, wip/nidavellir-cd-pipeline]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -39,7 +39,7 @@ jobs:
   smoke:
     name: Runner smoke (${{ matrix.label }})
     runs-on: ${{ matrix.label }}
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +75,7 @@ jobs:
   build-linux:
     name: Build Linux
     runs-on: linux-build
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -98,7 +98,7 @@ jobs:
   build-windows:
     name: Build Windows
     runs-on: windows-build
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -136,7 +136,7 @@ jobs:
     name: Publish
     runs-on: linux-build
     needs: [build-linux, build-windows]
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -168,7 +168,7 @@ jobs:
           NIDAVELLIR_LINODE_USER: ${{ secrets.NIDAVELLIR_LINODE_USER }}
           NIDAVELLIR_FEED_ROOT: /opt/nidavellir-feed/feed-data
           NIDAVELLIR_RELEASE_VERSION: ${{ env.VERSION }}
-          NIDAVELLIR_RELEASE_CHANNEL: ci-test
+          NIDAVELLIR_RELEASE_CHANNEL: stable
         run: |
           python3 -m venv /tmp/nidavellir-publish-venv
           /tmp/nidavellir-publish-venv/bin/pip install --quiet minio
