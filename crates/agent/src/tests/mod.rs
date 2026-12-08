@@ -4722,7 +4722,7 @@ async fn test_refusal(cx: &mut TestAppContext) {
 
                 Hello
 
-                ## Assistant
+                ## Serenity
 
                 Hey!
             "}
@@ -4788,7 +4788,7 @@ async fn test_truncate_first_message(cx: &mut TestAppContext) {
 
                 Hello
 
-                ## Assistant
+                ## Serenity
 
                 Hey!
             "}
@@ -4850,7 +4850,7 @@ async fn test_truncate_first_message(cx: &mut TestAppContext) {
 
                 Hi
 
-                ## Assistant
+                ## Serenity
 
                 Ahoy!
             "}
@@ -5210,7 +5210,7 @@ async fn test_truncate_second_message(cx: &mut TestAppContext) {
 
                     Message 1
 
-                    ## Assistant
+                    ## Serenity
 
                     Message 1 response
                 "}
@@ -5260,7 +5260,7 @@ async fn test_truncate_second_message(cx: &mut TestAppContext) {
 
                 Message 1
 
-                ## Assistant
+                ## Serenity
 
                 Message 1 response
 
@@ -5268,7 +5268,7 @@ async fn test_truncate_second_message(cx: &mut TestAppContext) {
 
                 Message 2
 
-                ## Assistant
+                ## Serenity
 
                 Message 2 response
             "}
@@ -5671,7 +5671,7 @@ async fn test_agent_connection(cx: &mut TestAppContext) {
 
                 abc
 
-                ## Assistant
+                ## Serenity
 
                 def
 
@@ -5832,7 +5832,7 @@ async fn test_send_no_retry_on_success(cx: &mut TestAppContext) {
 
                 Hello!
 
-                ## Assistant
+                ## Serenity
 
                 Hey!
             "}
@@ -5902,13 +5902,13 @@ async fn test_send_retry_on_error(cx: &mut TestAppContext) {
 
                 Hello!
 
-                ## Assistant
+                ## Serenity
 
                 Hey,
 
                 [resume]
 
-                ## Assistant
+                ## Serenity
 
                 there!
             "}
@@ -7087,7 +7087,7 @@ async fn test_subagent_tool_call_end_to_end(cx: &mut TestAppContext) {
 
             subagent task prompt
 
-            ## Assistant
+            ## Serenity
 
             subagent task response
 
@@ -7107,7 +7107,7 @@ async fn test_subagent_tool_call_end_to_end(cx: &mut TestAppContext) {
 
             Prompt
 
-            ## Assistant
+            ## Serenity
 
             spawning subagent
 
@@ -7116,7 +7116,7 @@ async fn test_subagent_tool_call_end_to_end(cx: &mut TestAppContext) {
 
             subagent task response
 
-            ## Assistant
+            ## Serenity
 
             Response
 
@@ -7236,7 +7236,7 @@ async fn test_subagent_tool_output_does_not_include_thinking(cx: &mut TestAppCon
 
             subagent task prompt
 
-            ## Assistant
+            ## Serenity
 
             subagent task response 1
 
@@ -7262,7 +7262,7 @@ async fn test_subagent_tool_output_does_not_include_thinking(cx: &mut TestAppCon
 
             Prompt
 
-            ## Assistant
+            ## Serenity
 
             spawning subagent
 
@@ -7273,7 +7273,7 @@ async fn test_subagent_tool_output_does_not_include_thinking(cx: &mut TestAppCon
 
             subagent task response 2
 
-            ## Assistant
+            ## Serenity
 
             Response
 
@@ -7390,7 +7390,7 @@ async fn test_subagent_tool_call_cancellation_during_task_prompt(cx: &mut TestAp
 
                 Prompt
 
-                ## Assistant
+                ## Serenity
 
                 spawning subagent
 
@@ -7593,7 +7593,7 @@ async fn test_subagent_tool_resume_session(cx: &mut TestAppContext) {
 
             do the first task
 
-            ## Assistant
+            ## Serenity
 
             first task response
 
@@ -7601,7 +7601,7 @@ async fn test_subagent_tool_resume_session(cx: &mut TestAppContext) {
 
             do the follow-up task
 
-            ## Assistant
+            ## Serenity
 
             follow-up task response
 
@@ -7958,7 +7958,7 @@ async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
 /// resolved unexpectedly. The channel predicate is the single source of truth,
 /// so both registration and model-facing exposure are asserted against it.
 #[gpui::test]
-async fn test_window_control_surface_is_dev_channel_only(cx: &mut TestAppContext) {
+async fn test_window_control_surface_is_stable_channel_only(cx: &mut TestAppContext) {
     let fake = init_test(cx);
 
     let fs = FakeFs::new(cx.executor());
@@ -7997,13 +7997,13 @@ async fn test_window_control_surface_is_dev_channel_only(cx: &mut TestAppContext
     };
 
     assert!(
-        registered_on(cx, release_channel::ReleaseChannel::Dev),
-        "a dev-channel build must register the window-control tool"
+        registered_on(cx, release_channel::ReleaseChannel::Stable),
+        "a stable-channel build must register the window-control tool"
     );
     for channel in [
+        release_channel::ReleaseChannel::Dev,
         release_channel::ReleaseChannel::Nightly,
         release_channel::ReleaseChannel::Preview,
-        release_channel::ReleaseChannel::Stable,
     ] {
         assert!(
             !registered_on(cx, channel),
@@ -8019,12 +8019,12 @@ async fn test_window_control_surface_is_dev_channel_only(cx: &mut TestAppContext
             cx,
         );
         assert!(
-            !window_control_enabled(cx),
-            "the window-control surface must be disabled on a release channel"
+            window_control_enabled(cx),
+            "the window-control surface must be enabled on the stable channel"
         );
         assert!(
-            !tool_feature_flag_enabled(WindowControlTool::NAME, cx),
-            "a release build must not expose the window-control tool to the model"
+            tool_feature_flag_enabled(WindowControlTool::NAME, cx),
+            "a stable build must expose the window-control tool to the model"
         );
     });
 }

@@ -35,7 +35,7 @@ A revived DAP debugger that the agent drives directly: set breakpoints, step, in
 - **Thread search** — search and read past agent threads to re-establish context across sessions and projects
 - **Cross-agent coordination** — `wait_for_report` blocks on a launched build's verification report so one agent can hand off to another
 - **Ask-user** — the agent can pause and elicit a decision from you
-- **Window control** — the agent can drive the UI directly (dev-channel only)
+- **Window control** — the agent can drive the UI directly (enabled on the `stable` channel)
 
 ### Browser, network, and containers
 
@@ -56,11 +56,36 @@ A revived DAP debugger that the agent drives directly: set breakpoints, step, in
 - MCP context-server registry with per-tool enablement
 - OS-level sandboxing for terminal and tool execution
 
+## How development ships
+
+Every change — a one-line fix or a whole feature — moves through a fixed
+pipeline, and the agent assumes a different **role** at each stage. It drives
+the loop automatically and stops only for a human at the irreversible steps:
+
+`plan → promote → claim → fork → implement → verify → compile → accept → merge → release → complete`
+
+| Stage | Role | Gate |
+|---|---|---|
+| Plan | Planner | The idea is a written plan with acceptance criteria |
+| Promote · Claim · Fork | Coordinator | Registered workstream; isolated branch forked from `feature` |
+| Implement | Implementer | Scoped, atomic commits — each green on its own |
+| Verify | Verifier | Clippy + tests + repo checks, on the remote build VM |
+| Compile | Compiler | The build succeeds and copies back |
+| Accept | Tester | The change is exercised end-to-end, the way a user would use it |
+| Merge | Merger | **Human gate** — approval before merging into `feature` |
+| Release | Releaser | **Human gate** — approval before shipping |
+| Complete | Closer | **Human gate** — approval before the plan is filed done |
+
+Nothing merges before it's verified and accepted; nothing ships without a human
+approving the irreversible moves.
+
 ## Branches and builds
 
-- `main` — mirror of upstream Zed
-- `dev` — the fork's integration branch, where fork-specific work lives
-- `feature` and `wip/*` — development branches
+- `main` — the fork's release branch (the CD pipeline builds + publishes on push)
+- `dev` — the fork's pushed integration branch
+- `feature` — local-only integration line (never pushed)
+- `wip/*` — per-thread development branches, forked from `feature`
+- `upstream/main` — the `zed-industries/zed` mirror (cherry-pick source, not a build target)
 
 Building works the same as upstream:
 

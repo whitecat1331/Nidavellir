@@ -13,10 +13,10 @@
 //! `crate::tools::redaction` (`redact_sensitive`), shared with every other
 //! output boundary.
 //!
-//! Everything here is **dev-channel only**: [`window_control_enabled`] gates
+//! Everything here is **stable-channel only**: [`window_control_enabled`] gates
 //! both installing the host and exposing the `window_control` tool, so the
-//! surface is never shipped in a real release (`Preview`/`Stable`) or
-//! `Nightly` build.
+//! surface ships with Nidavellir's release channel and stays out of
+//! `Dev`/`Nightly`/`Preview` builds.
 
 use anyhow::Result;
 use gpui::{App, AsyncApp, Task};
@@ -54,7 +54,7 @@ pub enum WindowControlOperation {
     Snapshot,
     /// Capture the window (or a single node's bounds) as a PNG.
     ///
-    /// Dev-channel only and permission-gated (`confirm` by default): pixels
+    /// Stable-channel only and permission-gated (`confirm` by default): pixels
     /// cannot be redacted, so consent is the only control. `target` defaults to
     /// `window`; a node ref (`#id` / `role[name="…"]`) or `node` crops to that
     /// node's bounds.
@@ -241,10 +241,10 @@ pub trait WindowControlHost {
 
 /// Whether a build on `channel` exposes the agent window-control surface.
 ///
-/// Deliberately dev-only: any non-`Dev` channel gets nothing, so the surface
-/// cannot leak into a shipped release.
+/// Nidavellir ships on the `Stable` channel, so the surface is gated to that
+/// channel and stays out of `Dev`/`Nightly`/`Preview` builds.
 pub fn window_control_enabled_for(channel: release_channel::ReleaseChannel) -> bool {
-    matches!(channel, release_channel::ReleaseChannel::Dev)
+    matches!(channel, release_channel::ReleaseChannel::Stable)
 }
 
 /// Whether the running app exposes the agent window-control surface.
@@ -252,7 +252,7 @@ pub fn window_control_enabled_for(channel: release_channel::ReleaseChannel) -> b
 /// Reads the app's release-channel global (the same value `release_channel::init`
 /// installs at startup), falling back to the compiled-in channel. Taking `cx`
 /// keeps the gate a single, testable decision: a test can
-/// `release_channel::init_test(.., Stable, cx)` and assert the surface is gone.
+/// `release_channel::init_test(.., Dev, cx)` and assert the surface is gone.
 pub fn window_control_enabled(cx: &App) -> bool {
     let channel = release_channel::ReleaseChannel::try_global(cx)
         .unwrap_or(*release_channel::RELEASE_CHANNEL);
@@ -293,11 +293,11 @@ mod tests {
     use release_channel::ReleaseChannel;
 
     #[test]
-    fn window_control_is_dev_channel_only() {
-        assert!(window_control_enabled_for(ReleaseChannel::Dev));
+    fn window_control_is_stable_channel_only() {
+        assert!(window_control_enabled_for(ReleaseChannel::Stable));
+        assert!(!window_control_enabled_for(ReleaseChannel::Dev));
         assert!(!window_control_enabled_for(ReleaseChannel::Nightly));
         assert!(!window_control_enabled_for(ReleaseChannel::Preview));
-        assert!(!window_control_enabled_for(ReleaseChannel::Stable));
     }
 
     #[test]

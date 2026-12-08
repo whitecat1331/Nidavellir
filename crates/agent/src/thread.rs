@@ -907,7 +907,7 @@ pub trait ThreadEnvironment {
     }
 
     /// Drives the Zed UI by command through the host UI, if the environment
-    /// provides one (dev-channel builds only).
+    /// provides one (stable-channel builds only).
     fn window_control(
         &self,
         request: crate::WindowControlRequest,
@@ -2492,9 +2492,9 @@ impl Thread {
         // to the model is gated by `CreateThreadToolFeatureFlag` in
         // `Thread::enabled_tools`.
         self.add_tool(CreateThreadTool::new(environment.clone()));
-        // Dev-channel-only UI driver. Installing the host and exposing this tool
-        // are gated by the same channel predicate, so a release build has
-        // neither.
+        // Stable-channel UI driver. Installing the host and exposing this tool
+        // are gated by the same channel predicate, so a dev/nightly/preview
+        // build has neither.
         if crate::window_control_enabled(cx) {
             self.add_tool(WindowControlTool::new(environment.clone()));
         }
@@ -5148,7 +5148,7 @@ impl Thread {
                     tool_name.as_ref()
                 };
 
-                // The dev-channel window-control tool is added outside any
+                // The stable-channel window-control tool is added outside any
                 // profile's allowlist (a user's custom profiles can't know about
                 // it), so expose it independently of the profile. The channel
                 // gate is applied by `tool_feature_flag_enabled` below.
@@ -5579,7 +5579,7 @@ impl Thread {
         let mut markdown = messages_to_markdown(&self.messages);
 
         if let Some(message) = self.pending_message.as_ref() {
-            markdown.push_str("\n## Assistant\n\n");
+            markdown.push_str("\n## Serenity\n\n");
             markdown.push_str(&message.to_markdown());
         }
 
@@ -6848,7 +6848,7 @@ pub(crate) fn messages_to_markdown(messages: &[Arc<Message>]) -> String {
         }
         match &**message {
             Message::User(_) => markdown.push_str("## User\n\n"),
-            Message::Agent(_) => markdown.push_str("## Assistant\n\n"),
+            Message::Agent(_) => markdown.push_str("## Serenity\n\n"),
             Message::Resume | Message::Compaction(_) => {}
         }
         markdown.push_str(&message.to_markdown());
