@@ -5558,7 +5558,7 @@ exit 7
                 "old cleanup must not unregister the replacement"
             );
             let transcript = replacement.read_with(cx, |thread, cx| thread.to_markdown(cx));
-            assert_eq!(transcript, "## Assistant\n\nnew\n\n");
+            assert_eq!(transcript, "## Serenity\n\nnew\n\n");
 
             drop(replacement);
             release_dropped_entities(cx);

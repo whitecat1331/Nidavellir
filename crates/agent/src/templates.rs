@@ -195,7 +195,7 @@ pub fn rea_framing() -> &'static str {
 /// back rather than explore, narrate, or re-derive the parent's context.
 pub fn subagent_framing() -> &'static str {
     "## Sub-agent\n\n\
-     You are a sub-agent spawned by the Zed coding agent to complete one \
+     You are a sub-agent spawned by Serenity to complete one \
      specific task. The user message contains that task and any context you \
      need. Do exactly that task and report the result concisely. Your final \
      message is all the parent agent receives, so make it a direct answer or \
@@ -298,7 +298,7 @@ mod tests {
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
-        assert!(rendered.contains("You are the Zed coding agent"));
+        assert!(rendered.contains("You are Serenity"));
         assert!(rendered.contains("Today's Date: 2026-01-01"));
         assert!(rendered.contains("## Fixing Diagnostics"));
         assert!(rendered.contains("test-model"));

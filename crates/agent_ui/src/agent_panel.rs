@@ -6158,7 +6158,7 @@ impl AgentPanel {
         });
         selectors.push(WindowControlSelector {
             id: "agent_panel.toggle_focus".into(),
-            label: "Toggle agent panel".into(),
+            label: "Toggle Serenity".into(),
             visible: true,
             focused: false,
             text: None,
@@ -7140,7 +7140,7 @@ impl Panel for AgentPanel {
     }
 
     fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
-        Some("Agent Panel")
+        Some("Serenity")
     }
 
     fn toggle_action(&self) -> Box<dyn Action> {
@@ -7888,7 +7888,7 @@ impl AgentPanel {
         let focus_handle = self.focus_handle(cx);
 
         ProjectEmptyState::new(
-            "Agent Panel",
+            "Serenity",
             focus_handle.clone(),
             KeyBinding::for_action_in(&workspace::Open::default(), &focus_handle, cx),
         )

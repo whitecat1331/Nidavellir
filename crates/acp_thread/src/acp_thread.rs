@@ -385,7 +385,7 @@ pub struct AssistantMessage {
 impl AssistantMessage {
     pub fn to_markdown(&self, cx: &App) -> String {
         format!(
-            "## Assistant\n\n{}\n\n",
+            "## Serenity\n\n{}\n\n",
             self.chunks
                 .iter()
                 .map(|chunk| chunk.to_markdown(cx))
@@ -8599,7 +8599,7 @@ mod tests {
         thread.read_with(cx, |thread, cx| {
             assert_eq!(
                 thread.to_markdown(cx),
-                format!("## Assistant\n\n{whole}\n\n")
+                format!("## Serenity\n\n{whole}\n\n")
             );
         });
 
@@ -12047,7 +12047,7 @@ mod tests {
 
             Hello from Zed!
 
-            ## Assistant
+            ## Serenity
 
             <thinking>
             Thinking hard!
@@ -15163,7 +15163,7 @@ mod tests {
 
                     Lorem
 
-                    ## Assistant
+                    ## Serenity
 
                     LOREM
 
@@ -15184,7 +15184,7 @@ mod tests {
 
                     Lorem
 
-                    ## Assistant
+                    ## Serenity
 
                     LOREM
 
@@ -15192,7 +15192,7 @@ mod tests {
 
                     ipsum
 
-                    ## Assistant
+                    ## Serenity
 
                     IPSUM
 
@@ -15221,7 +15221,7 @@ mod tests {
 
                     Lorem
 
-                    ## Assistant
+                    ## Serenity
 
                     LOREM
 
@@ -15229,7 +15229,7 @@ mod tests {
 
                     ipsum
 
-                    ## Assistant
+                    ## Serenity
 
                     IPSUM
 
@@ -15237,7 +15237,7 @@ mod tests {
 
                     dolor
 
-                    ## Assistant
+                    ## Serenity
 
                     DOLOR
 
@@ -15270,7 +15270,7 @@ mod tests {
 
                     Lorem
 
-                    ## Assistant
+                    ## Serenity
 
                     LOREM
 
@@ -15606,7 +15606,7 @@ mod tests {
 
                     hello
 
-                    ## Assistant
+                    ## Serenity
 
                     HELLO
 
@@ -15628,7 +15628,7 @@ mod tests {
 
                     hello
 
-                    ## Assistant
+                    ## Serenity
 
                     HELLO
 
@@ -21522,9 +21522,9 @@ mod tests {
                     thread.to_markdown(cx),
                     concat!(
                         "## User\n\nfirst\n\n",
-                        "## Assistant\n\nfirst reply\n\n",
+                        "## Serenity\n\nfirst reply\n\n",
                         "## User\n\nsecond\n\n",
-                        "## Assistant\n\nsecond reply\n\n",
+                        "## Serenity\n\nsecond reply\n\n",
                     )
                 );
                 assert!(!thread.had_error());
