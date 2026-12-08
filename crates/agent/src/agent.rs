@@ -8185,7 +8185,7 @@ mod internal_tests {
 
                     What does [@b.md]({uri}) mean?
 
-                    ## Assistant
+                    ## Serenity
 
                     Lorem.
 
@@ -8243,7 +8243,7 @@ mod internal_tests {
 
                     What does [@b.md]({uri}) mean?
 
-                    ## Assistant
+                    ## Serenity
 
                     Lorem.
 
@@ -8870,7 +8870,7 @@ mod internal_tests {
 
                     hello
 
-                    ## Assistant
+                    ## Serenity
 
                     world
 
@@ -8878,7 +8878,7 @@ mod internal_tests {
 
                     still there?
 
-                    ## Assistant
+                    ## Serenity
 
                     yes
 

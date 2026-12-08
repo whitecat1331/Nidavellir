@@ -5579,7 +5579,7 @@ impl Thread {
         let mut markdown = messages_to_markdown(&self.messages);
 
         if let Some(message) = self.pending_message.as_ref() {
-            markdown.push_str("\n## Assistant\n\n");
+            markdown.push_str("\n## Serenity\n\n");
             markdown.push_str(&message.to_markdown());
         }
 
@@ -6848,7 +6848,7 @@ pub(crate) fn messages_to_markdown(messages: &[Arc<Message>]) -> String {
         }
         match &**message {
             Message::User(_) => markdown.push_str("## User\n\n"),
-            Message::Agent(_) => markdown.push_str("## Assistant\n\n"),
+            Message::Agent(_) => markdown.push_str("## Serenity\n\n"),
             Message::Resume | Message::Compaction(_) => {}
         }
         markdown.push_str(&message.to_markdown());
