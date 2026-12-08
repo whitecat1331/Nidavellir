@@ -11763,7 +11763,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 entries[1].to_markdown(cx),
-                "## Assistant\n\nNew Response\n\n"
+                "## Serenity\n\nNew Response\n\n"
             );
 
             let entry_view_state = view
@@ -12123,7 +12123,7 @@ pub(crate) mod tests {
 
                         Message 1
 
-                        ## Assistant
+                        ## Serenity
 
                         Message 1 resp
 
@@ -12157,7 +12157,7 @@ pub(crate) mod tests {
 
                         Message 1
 
-                        ## Assistant
+                        ## Serenity
 
                         Message 1 response
 
@@ -12190,7 +12190,7 @@ pub(crate) mod tests {
 
                         Message 1
 
-                        ## Assistant
+                        ## Serenity
 
                         Message 1 response
 
@@ -12198,7 +12198,7 @@ pub(crate) mod tests {
 
                         Message 2
 
-                        ## Assistant
+                        ## Serenity
 
                         Message 2 response
 
