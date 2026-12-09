@@ -299,8 +299,8 @@ pub struct Blocker {
     pub node: Option<String>,
 }
 
-/// A one-shot authorization for a human gate: minted by `resume` when a human
-/// approves a blocked gate, and consumed by `advance`.
+/// A one-shot authorization for a human gate, recorded out-of-band by the
+/// human (never by the agent's `graph resume`) and consumed by `advance`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorizedGate {
     pub node: String,
@@ -848,7 +848,7 @@ pub fn coordinate(state: &mut GraphState, ask: bool, now: DateTime<Utc>) -> Deci
         state.blocker = Some(Blocker {
             edge: "human_gate".to_string(),
             reason: format!(
-                "{node} is a human gate — automatic traversal halts until a human authorizes it via `resume`"
+                "{node} is a human gate — automatic traversal halts until a human authorizes it out-of-band"
             ),
             spent_tokens: spent,
             last_failure: None,
@@ -859,7 +859,7 @@ pub fn coordinate(state: &mut GraphState, ask: bool, now: DateTime<Utc>) -> Deci
             Some(node.to_string()),
             Some("human_gate"),
             format!(
-                "{node} is a human gate — automatic traversal halts; authorize it via `resume`"
+                "{node} is a human gate — automatic traversal halts; authorize it out-of-band"
             ),
         );
     }
@@ -934,13 +934,23 @@ pub fn heartbeat(state: &mut GraphState, now: DateTime<Utc>) -> Result<(), Strin
 pub fn resume(
     state: &mut GraphState,
     artifact: &str,
-    now: DateTime<Utc>,
+    _now: DateTime<Utc>,
 ) -> Result<String, String> {
     if artifact.trim().is_empty() {
         return Err(
             "resuming a stopped plan needs a non-empty artifact naming the human decision"
                 .to_string(),
         );
+    }
+    // A human gate is authorized out-of-band — the human records the approval
+    // directly in the plan state — never by the agent's `graph resume`, so the
+    // agent cannot mint the one-shot token it would then consume (Phase 10).
+    if state
+        .blocker
+        .as_ref()
+        .is_some_and(|blocker| blocker.edge == "human_gate")
+    {
+        return Err("human gates are authorized out-of-band, not via `graph resume`".to_string());
     }
     let Some(blocker) = state.blocker.take() else {
         return Err("the plan is not blocked".to_string());
@@ -957,21 +967,6 @@ pub fn resume(
         None => String::new(),
     };
 
-    // A human gate's resume is the human's authorization: mint a one-shot token
-    // that `advance` consumes, so the gate cannot be auto-advanced.
-    if blocker.edge == "human_gate" {
-        let node = blocker.node.unwrap_or_default();
-        state.authorized = Some(AuthorizedGate {
-            node: node.clone(),
-            artifact: artifact.to_string(),
-            at: now.to_rfc3339(),
-        });
-        return Ok(format!(
-            "authorized {node} ({artifact}); a single `advance {node}` may now proceed — {reset}next: {}",
-            state.next.join(", ")
-        ));
-    }
-
     Ok(format!(
         "resumed after {:?} — spent {} tokens; {reset}next: {}",
         blocker.edge,
@@ -980,8 +975,8 @@ pub fn resume(
     ))
 }
 
-/// Refuse to complete a human gate that has not been authorized by a prior
-/// `resume`; consume the one-shot authorization on success.
+/// Refuse to complete a human gate that has not been authorized out-of-band
+/// by the human; consume the one-shot authorization on success.
 fn authorize_human_gate(state: &mut GraphState, node: &str) -> Result<(), String> {
     if !HUMAN_GATES.contains(&node) {
         return Ok(());
@@ -989,11 +984,11 @@ fn authorize_human_gate(state: &mut GraphState, node: &str) -> Result<(), String
     match state.authorized.take() {
         Some(authorized) if authorized.node.as_str() == node => Ok(()),
         Some(authorized) => Err(format!(
-            "{node} is a human gate but {other} was authorized — authorize {node} via `resume` first",
+            "{node} is a human gate but {other} was authorized — authorize {node} out-of-band first",
             other = authorized.node
         )),
         None => Err(format!(
-            "{node} is a human gate — `coordinate` pauses there; the human must authorize it via `resume` before `advance`"
+            "{node} is a human gate — `coordinate` pauses there; the human must authorize it out-of-band before `advance`"
         )),
     }
 }
@@ -1175,7 +1170,7 @@ pub fn advance(
     }
 
     // A human gate is the one transition the coordinator pauses at; `advance`
-    // must not complete it unless a prior `resume` authorized it (one-shot).
+    // must not complete it unless the human authorized it out-of-band (one-shot).
     authorize_human_gate(state, node)?;
 
     state.active = None;
@@ -1272,7 +1267,7 @@ pub fn advance_with_reality(
     verify_gates(node, reality)?;
     // Layer B: a work node must be begun before it is advanced, by the same
     // executor, and its byproduct must postdate the begin window — closing the
-    // one-pass backfill. Human gates are authorized via `resume`, not `begin`.
+    // one-pass backfill. Human gates are authorized out-of-band, not `begin`.
     if !is_human_gate(node) {
         let active = state
             .active

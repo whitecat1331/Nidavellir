@@ -298,7 +298,7 @@ pub fn plan_state_banner(path: Option<&str>) -> Option<String> {
     let next = next_decision_node(&state)?;
     let status = if let Some(blocker) = &state.blocker {
         if blocker.edge == "human_gate" {
-            Some("a human gate is waiting for authorization — pause and ask, then `graph resume`")
+            Some("a human gate is waiting for authorization — pause and ask; the human records it out-of-band")
         } else {
             Some("blocked — `graph resume` with the human's decision")
         }
@@ -745,15 +745,17 @@ mod tests {
             + chrono::Duration::seconds(seconds)
     }
 
-    /// Drive the human-gate pause → resume → authorize sequence a test needs
-    /// before advancing `merge`/`release`/`complete`.
+    /// Record the human's out-of-band authorization for a gate (Phase 10):
+    /// clear the human-gate blocker and set the one-shot token directly, as the
+    /// human would by editing the plan state — `resume` no longer mints it.
     fn mint_authorization(state: &mut GraphState, node: &str) {
         coordinate(state, false, at(0));
-        resume(state, "approved in test", at(1)).unwrap();
-        assert_eq!(
-            state.authorized.as_ref().map(|a| a.node.as_str()),
-            Some(node)
-        );
+        state.blocker = None;
+        state.authorized = Some(AuthorizedGate {
+            node: node.to_string(),
+            artifact: "approved by human".to_string(),
+            at: at(1).to_rfc3339(),
+        });
     }
 
     /// Set a gate authorization directly, for tests that exercise the D17 edge
@@ -1370,21 +1372,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("human gate"), "error was: {error}");
-        assert!(error.contains("resume"), "error was: {error}");
+        assert!(error.contains("out-of-band"), "error was: {error}");
     }
 
     #[test]
-    fn resume_authorizes_then_advance_consumes_one_shot() {
+    fn advance_consumes_human_authorization_once() {
         let mut state = fresh();
         for node in [
-            "plan",
-            "promote",
-            "claim",
-            "fork",
-            "implement",
-            "verify",
-            "compile",
-            "accept",
+            "plan", "promote", "claim", "fork", "implement", "verify", "compile", "accept",
         ] {
             step(&mut state, node);
         }
@@ -1401,6 +1396,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("human gate"), "error was: {error}");
+    }
+
+    #[test]
+    fn resume_does_not_mint_human_gate_authorization() {
+        let mut state = fresh();
+        for node in [
+            "plan", "promote", "claim", "fork", "implement", "verify", "compile", "accept",
+        ] {
+            step(&mut state, node);
+        }
+        // `coordinate` persists a human-gate blocker; `resume` must not mint a token.
+        coordinate(&mut state, false, at(0));
+        let error = resume(&mut state, "approved in test", at(1)).unwrap_err();
+        assert!(error.contains("out-of-band"), "error was: {error}");
+        assert!(state.authorized.is_none());
     }
 
     #[test]
