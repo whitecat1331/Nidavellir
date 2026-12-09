@@ -491,6 +491,74 @@ fn git_toplevel(path: &Path) -> Option<&Path> {
     }
 }
 
+/// The branch a worktree's `HEAD` points at, read directly from `.git/HEAD`
+/// (never shelled out, so it is safe on the foreground thread and in tests).
+/// Handles the worktree case where `.git` is a `gitdir:` pointer file.
+fn git_head_branch(toplevel: &Path) -> Option<String> {
+    let dotgit = toplevel.join(".git");
+    let head_path = if dotgit.is_dir() {
+        dotgit.join("HEAD")
+    } else {
+        let text = std::fs::read_to_string(&dotgit).ok()?;
+        let gitdir = text.strip_prefix("gitdir:")?.trim();
+        let gitdir = if Path::new(gitdir).is_absolute() {
+            std::path::PathBuf::from(gitdir)
+        } else {
+            toplevel.join(gitdir)
+        };
+        gitdir.join("HEAD")
+    };
+    let text = std::fs::read_to_string(head_path).ok()?;
+    text.trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(str::to_string)
+}
+
+/// Whether a repo-relative path falls inside a claim's declared scope, matching
+/// the ledger's `file_in_scope`: an exact `files` entry, a `paths` prefix, or a
+/// `crates/<name>/` prefix.
+fn in_claim_scope(relative: &str, scope: &crate::ClaimScope) -> bool {
+    if scope.files.iter().any(|file| file == relative) {
+        return true;
+    }
+    if scope
+        .paths
+        .iter()
+        .any(|path| relative == path || relative.starts_with(&format!("{path}/")))
+    {
+        return true;
+    }
+    scope
+        .crates
+        .iter()
+        .any(|crate_name| relative.starts_with(&format!("crates/{crate_name}/")))
+}
+
+/// Phase 7 — the branch + claim-scoped half of the gate. At `implement`, a
+/// gated-repo edit must be on the claim's own `wip/<slug>` branch and inside its
+/// declared scope; otherwise it is refused.
+fn branch_scope_denial(plan_path: &str, target: &str) -> Option<ToolPermissionDecision> {
+    let claim = crate::active_claim(Path::new(plan_path))?;
+    let claim_branch = claim.branch.as_deref()?;
+    let toplevel = git_toplevel(Path::new(target))?;
+    let head = git_head_branch(toplevel)?;
+    if head != claim_branch {
+        return Some(ToolPermissionDecision::Deny(format!(
+            "The dev-flow graph says this change belongs on `{claim_branch}` but `{target}` \
+             is checked out on `{head}`; edit on the claim's branch instead."
+        )));
+    }
+    let relative = Path::new(target).strip_prefix(toplevel).ok()?;
+    let relative = relative.to_string_lossy();
+    if !in_claim_scope(&relative, &claim.scope) {
+        return Some(ToolPermissionDecision::Deny(format!(
+            "`{relative}` is outside the claim's declared scope; narrow the edit or re-declare \
+             the scope before touching it."
+        )));
+    }
+    None
+}
+
 /// Plan 1.31 Layer 2, extended by Layer D — the tool-permission gate. While a
 /// thread is executing a plan and the ready node is not `implement`, a mutating
 /// tool in the gated repo is denied: the only node whose work permits touching
@@ -529,12 +597,23 @@ pub fn plan_gate(
         }
     }
     let next = crate::next_plan_node(plan_path)?;
-    (next != "implement").then(|| {
-        ToolPermissionDecision::Deny(format!(
+    if next != "implement" {
+        return Some(ToolPermissionDecision::Deny(format!(
             "The dev-flow graph says the next step is `{next}`. Record it with `graph advance` \
              (or advance `implement` first to start editing) before changing files or git state."
-        ))
-    })
+        )));
+    }
+    // Phase 7: at `implement`, a gated-repo edit must be on the claim's own
+    // branch and within its declared scope.
+    if let Some(target) = inputs
+        .first()
+        .filter(|value| !value.starts_with("operation:"))
+    {
+        if let Some(denial) = branch_scope_denial(plan_path, target) {
+            return Some(denial);
+        }
+    }
+    None
 }
 
 /// Normalizes a path by collapsing `.` and `..` segments without touching the filesystem.
@@ -2582,6 +2661,122 @@ mod tests {
         std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
         let plan_path = ready_at(plan_worktree.path(), &["plan", "promote", "claim", "fork"]);
         let target = code_worktree.path().join("src").join("main.rs");
+        let inputs = vec![target.to_string_lossy().into_owned()];
+
+        assert!(plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)).is_none());
+    }
+
+    fn ready_at_implement_with_claim(worktree: &Path, claim_id: &str) -> String {
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        let plan_dir = worktree.join("plans");
+        std::fs::create_dir_all(&plan_dir).unwrap();
+        let plan = plan_dir.join("progress.json");
+        let done_json = ["plan", "promote", "claim", "fork"]
+            .iter()
+            .map(|node| {
+                let artifact = if *node == "claim" { claim_id } else { "x" };
+                format!(r#"{{"node": "{node}", "artifact": "{artifact}", "at": ""}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let state = format!(
+            r#"{{"plan": "GATE_FIXTURE", "repo": "zed", "done": [{}], "current": "", "next": ["implement"], "blocker": null}}"#,
+            done_json
+        );
+        std::fs::write(&plan, state).unwrap();
+        plan.to_string_lossy().into_owned()
+    }
+
+    fn write_claim_ledger(worktree: &Path, id: &str, branch: &str, scope_json: &str) {
+        let ledger = format!(
+            r#"{{"version": 1, "claims": [{{"id": "{id}", "status": "active", "branch": "{branch}", "scope": {scope_json}}}]}}"#
+        );
+        std::fs::write(worktree.join("WORKSTREAMS.json"), ledger).unwrap();
+    }
+
+    fn code_worktree_on(branch: &str) -> tempfile::TempDir {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(worktree.path().join(".git")).unwrap();
+        std::fs::write(
+            worktree.path().join(".git").join("HEAD"),
+            format!("ref: refs/heads/{branch}"),
+        )
+        .unwrap();
+        worktree
+    }
+
+    #[test]
+    fn edit_refused_on_feature() {
+        let plan_worktree = tempfile::tempdir().unwrap();
+        write_claim_ledger(plan_worktree.path(), "claim-a", "wip/foo", r#"{"crates":["agent"]}"#);
+        let plan_path = ready_at_implement_with_claim(plan_worktree.path(), "claim-a");
+        let code_worktree = code_worktree_on("feature");
+        let target = code_worktree
+            .path()
+            .join("crates")
+            .join("agent")
+            .join("src")
+            .join("a.rs");
+        let inputs = vec![target.to_string_lossy().into_owned()];
+
+        assert!(matches!(
+            plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)),
+            Some(ToolPermissionDecision::Deny(_))
+        ));
+    }
+
+    #[test]
+    fn edit_refused_on_foreign_wip_branch() {
+        let plan_worktree = tempfile::tempdir().unwrap();
+        write_claim_ledger(plan_worktree.path(), "claim-a", "wip/foo", r#"{"crates":["agent"]}"#);
+        let plan_path = ready_at_implement_with_claim(plan_worktree.path(), "claim-a");
+        let code_worktree = code_worktree_on("wip/other");
+        let target = code_worktree
+            .path()
+            .join("crates")
+            .join("agent")
+            .join("src")
+            .join("a.rs");
+        let inputs = vec![target.to_string_lossy().into_owned()];
+
+        assert!(matches!(
+            plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)),
+            Some(ToolPermissionDecision::Deny(_))
+        ));
+    }
+
+    #[test]
+    fn edit_refused_outside_claim() {
+        let plan_worktree = tempfile::tempdir().unwrap();
+        write_claim_ledger(plan_worktree.path(), "claim-a", "wip/foo", r#"{"crates":["agent"]}"#);
+        let plan_path = ready_at_implement_with_claim(plan_worktree.path(), "claim-a");
+        let code_worktree = code_worktree_on("wip/foo");
+        let target = code_worktree
+            .path()
+            .join("crates")
+            .join("project")
+            .join("src")
+            .join("x.rs");
+        let inputs = vec![target.to_string_lossy().into_owned()];
+
+        assert!(matches!(
+            plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)),
+            Some(ToolPermissionDecision::Deny(_))
+        ));
+    }
+
+    #[test]
+    fn edit_allowed_on_own_wip_branch_within_claim() {
+        let plan_worktree = tempfile::tempdir().unwrap();
+        write_claim_ledger(plan_worktree.path(), "claim-a", "wip/foo", r#"{"crates":["agent"]}"#);
+        let plan_path = ready_at_implement_with_claim(plan_worktree.path(), "claim-a");
+        let code_worktree = code_worktree_on("wip/foo");
+        let target = code_worktree
+            .path()
+            .join("crates")
+            .join("agent")
+            .join("src")
+            .join("a.rs");
         let inputs = vec![target.to_string_lossy().into_owned()];
 
         assert!(plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)).is_none());

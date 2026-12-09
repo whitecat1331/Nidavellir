@@ -450,13 +450,27 @@ struct WorkstreamsFile {
     claims: Vec<ClaimRecord>,
 }
 
+/// The declared scope of a workstream claim, mirroring the ledger's
+/// `crates`/`paths`/`files` shape (thread-coordinator).
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct ClaimScope {
+    #[serde(default)]
+    pub crates: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
 #[derive(Deserialize)]
-struct ClaimRecord {
-    id: String,
+pub struct ClaimRecord {
+    pub id: String,
     #[serde(default)]
-    status: String,
+    pub status: String,
     #[serde(default)]
-    branch: Option<String>,
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub scope: ClaimScope,
 }
 
 fn load_claims(progress_path: &Path) -> Option<Vec<ClaimRecord>> {
@@ -470,6 +484,23 @@ fn load_claims(progress_path: &Path) -> Option<Vec<ClaimRecord>> {
         }
     }
     None
+}
+
+/// The active claim a plan's `claim` node names — its branch and declared scope
+/// — resolved from the workstream ledger. `None` when the plan is unreadable,
+/// the `claim` node is absent, or no active claim matches its artifact (the
+/// claim id).
+pub fn active_claim(progress_path: &Path) -> Option<ClaimRecord> {
+    let state = load_state(progress_path).ok()?;
+    let claim_id = state
+        .done
+        .iter()
+        .find(|entry| entry.node == "claim")?
+        .artifact
+        .clone();
+    load_claims(progress_path)?
+        .into_iter()
+        .find(|claim| claim.id == claim_id && claim.status == "active")
 }
 
 /// Resolve the Layer A setup byproducts for an `advance`: the plan file (a
