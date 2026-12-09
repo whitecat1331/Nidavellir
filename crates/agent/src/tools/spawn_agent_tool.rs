@@ -203,9 +203,12 @@ impl AgentTool for SpawnAgentTool {
                         "model cannot be changed when resuming a subagent session"
                     )),
                     (Some(session_id), None) => self.environment.resume_subagent(session_id, cx),
-                    (None, model) => self
-                        .environment
-                        .create_subagent(label, model.map(AgentModelId::from), tools, cx),
+                    (None, model) => self.environment.create_subagent(
+                        label,
+                        model.map(AgentModelId::from),
+                        tools,
+                        cx,
+                    ),
                 };
                 let subagent = subagent.map_err(|err| SpawnAgentToolOutput::Error {
                     session_id: None,
