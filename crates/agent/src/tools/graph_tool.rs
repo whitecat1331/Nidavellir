@@ -147,13 +147,13 @@ impl From<GraphToolOutput> for LanguageModelToolResultContent {
 }
 
 pub use plan_flow::{
-    ActiveNode, Attempt, AuthorizedGate, BACK_EDGES, BackEdgeTraversal, Blocker, BurnWarning,
-    CostBudget, DEBUGGER_SCOPE, DoneEntry, FAST_PATH_THRESHOLD_TOKENS, FailureRecord,
+    ActiveNode, ArtifactReality, Attempt, AuthorizedGate, BACK_EDGES, BackEdgeTraversal, Blocker,
+    BurnWarning, CostBudget, DEBUGGER_SCOPE, DoneEntry, FAST_PATH_THRESHOLD_TOKENS, FailureRecord,
     GATE_FAILURE_STREAK, GATE_NODES, GraphState, HUMAN_GATES, MIN_BASELINE_SAMPLES, NodeBaseline,
     NodeCost, OUTPUT_DECLINE_PERCENT, PROVISIONAL_P90_TOKENS, RETRY_BUDGET, ROUTE, STALL_SECONDS,
-    ArtifactReality, advance, advance_with_reality, begin, brief_for, burn_warnings, coordinate,
-    derive_next, heartbeat, is_human_gate, next_decision_node, next_ready, parse_time, prereqs,
-    resume, retry_candidate, spent_tokens, validate_artifact, verify_gates, verify_setup,
+    advance, advance_with_reality, begin, brief_for, burn_warnings, coordinate, derive_next,
+    heartbeat, is_human_gate, next_decision_node, next_ready, parse_time, prereqs, resume,
+    retry_candidate, spent_tokens, validate_artifact, verify_gates, verify_setup,
 };
 
 pub struct GraphTool {
@@ -2218,8 +2218,17 @@ mod tests {
         advanced_through_implement(&mut state);
         begin_node(&mut state, "verify", 0);
         let error = advance_with_reality(
-            &mut state, "verify", "report", false, false, None, None, Some(EXECUTOR), None,
-            &gate_reality(false, true, true), None,
+            &mut state,
+            "verify",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &gate_reality(false, true, true),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("verify log"), "error was: {error}");
@@ -2232,8 +2241,17 @@ mod tests {
         step(&mut state, "verify");
         begin_node(&mut state, "compile", 0);
         let error = advance_with_reality(
-            &mut state, "compile", SHA, false, false, None, None, Some(EXECUTOR), None,
-            &gate_reality(true, false, true), None,
+            &mut state,
+            "compile",
+            SHA,
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &gate_reality(true, false, true),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("built binary"), "error was: {error}");
@@ -2247,8 +2265,17 @@ mod tests {
         step(&mut state, "compile");
         begin_node(&mut state, "accept", 0);
         let error = advance_with_reality(
-            &mut state, "accept", "report", false, false, None, None, Some(EXECUTOR), None,
-            &gate_reality(true, true, false), None,
+            &mut state,
+            "accept",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &gate_reality(true, true, false),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("accept report"), "error was: {error}");
@@ -2260,8 +2287,17 @@ mod tests {
         advanced_through_implement(&mut state);
         begin_node(&mut state, "verify", 0);
         advance_with_reality(
-            &mut state, "verify", "report", false, false, None, None, Some(EXECUTOR), None,
-            &gate_reality(true, true, true), None,
+            &mut state,
+            "verify",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &gate_reality(true, true, true),
+            None,
         )
         .unwrap();
         assert_eq!(state.current.as_deref(), Some("verify"));
