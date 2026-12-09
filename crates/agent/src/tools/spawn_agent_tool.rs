@@ -68,6 +68,11 @@ pub struct SpawnAgentToolInput {
     /// Omit to preserve default behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Restrict the subagent to these tools (by name). When set, the subagent
+    /// may only invoke the listed tools; anything else is refused. Omit for an
+    /// unrestricted subagent (plan 1.33 Phase 6 role-scoped allowlist).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
 }
 
 fn deserialize_session_id<'de, D>(deserializer: D) -> Result<Option<acp::SessionId>, D::Error>
@@ -190,6 +195,7 @@ impl AgentTool for SpawnAgentTool {
                 message,
                 session_id,
                 model,
+                tools,
             } = input;
             let (subagent, mut session_info) = cx.update(|cx| {
                 let subagent = match (session_id, model) {
@@ -197,10 +203,9 @@ impl AgentTool for SpawnAgentTool {
                         "model cannot be changed when resuming a subagent session"
                     )),
                     (Some(session_id), None) => self.environment.resume_subagent(session_id, cx),
-                    (None, model) => {
-                        self.environment
-                            .create_subagent(label, model.map(AgentModelId::from), cx)
-                    }
+                    (None, model) => self
+                        .environment
+                        .create_subagent(label, model.map(AgentModelId::from), tools, cx),
                 };
                 let subagent = subagent.map_err(|err| SpawnAgentToolOutput::Error {
                     session_id: None,

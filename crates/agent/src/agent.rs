@@ -3666,6 +3666,7 @@ impl NativeThreadEnvironment {
         &self,
         label: String,
         model: Option<AgentModelId>,
+        tools: Option<Vec<String>>,
         cx: &mut App,
     ) -> Result<Rc<dyn SubagentHandle>> {
         let model = if let Some(model_id) = model {
@@ -3698,6 +3699,7 @@ impl NativeThreadEnvironment {
         let subagent_thread: Entity<Thread> = cx.new(|cx| {
             let mut thread = Thread::new_subagent(&parent_thread_entity, model.as_ref(), cx);
             thread.set_title(label.into(), cx);
+            thread.set_tool_allowlist(tools);
             thread
         });
 
@@ -3894,9 +3896,10 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         &self,
         label: String,
         model: Option<AgentModelId>,
+        tools: Option<Vec<String>>,
         cx: &mut App,
     ) -> Result<Rc<dyn SubagentHandle>> {
-        self.create_subagent_thread(label, model, cx)
+        self.create_subagent_thread(label, model, tools, cx)
     }
 
     fn resume_subagent(
