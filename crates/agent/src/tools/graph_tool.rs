@@ -1982,8 +1982,17 @@ mod tests {
         advanced_through_setup(&mut state);
         begin_node(&mut state, "implement", 0);
         let error = advance_with_reality(
-            &mut state, "implement", "artifact", false, false, None, None, Some(EXECUTOR), None,
-            &setup_reality(false, true, true), None,
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &setup_reality(false, true, true),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("plan file"), "error was: {error}");
@@ -1995,8 +2004,17 @@ mod tests {
         advanced_through_setup(&mut state);
         begin_node(&mut state, "implement", 0);
         let error = advance_with_reality(
-            &mut state, "implement", "artifact", false, false, None, None, Some(EXECUTOR), None,
-            &setup_reality(true, false, true), None,
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &setup_reality(true, false, true),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("claim"), "error was: {error}");
@@ -2008,8 +2026,17 @@ mod tests {
         advanced_through_setup(&mut state);
         begin_node(&mut state, "implement", 0);
         let error = advance_with_reality(
-            &mut state, "implement", "artifact", false, false, None, None, Some(EXECUTOR), None,
-            &setup_reality(true, true, false), None,
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &setup_reality(true, true, false),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("fork"), "error was: {error}");
@@ -2021,8 +2048,17 @@ mod tests {
         advanced_through_setup(&mut state);
         begin_node(&mut state, "implement", 0);
         advance_with_reality(
-            &mut state, "implement", "artifact", false, false, None, None, Some(EXECUTOR), None,
-            &setup_reality(true, true, true), None,
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &setup_reality(true, true, true),
+            None,
         )
         .unwrap();
         assert_eq!(state.current.as_deref(), Some("implement"));
@@ -2064,8 +2100,17 @@ mod tests {
     fn advance_without_begin_is_refused() {
         let mut state = fresh();
         let error = advance_with_reality(
-            &mut state, "plan", "artifact", false, false, None, None, Some(EXECUTOR), None,
-            &setup_reality(true, true, true), None,
+            &mut state,
+            "plan",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &setup_reality(true, true, true),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("begin"), "error was: {error}");
@@ -2076,8 +2121,17 @@ mod tests {
         let mut state = fresh();
         begin_node(&mut state, "plan", 0);
         let error = advance_with_reality(
-            &mut state, "plan", "artifact", false, false, None, None, Some("other"), None,
-            &setup_reality(true, true, true), None,
+            &mut state,
+            "plan",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some("other"),
+            None,
+            &setup_reality(true, true, true),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("executor"), "error was: {error}");
@@ -2088,8 +2142,17 @@ mod tests {
         let mut state = fresh();
         begin_node(&mut state, "plan", 10);
         let error = advance_with_reality(
-            &mut state, "plan", "artifact", false, false, None, None, Some(EXECUTOR), None,
-            &setup_reality(true, true, true), Some(at(5)),
+            &mut state,
+            "plan",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &setup_reality(true, true, true),
+            Some(at(5)),
         )
         .unwrap_err();
         assert!(error.contains("predates"), "error was: {error}");
@@ -2100,8 +2163,17 @@ mod tests {
         let mut state = fresh();
         begin_node(&mut state, "plan", 0);
         advance_with_reality(
-            &mut state, "plan", "artifact", false, false, None, None, Some(EXECUTOR), None,
-            &setup_reality(true, true, true), Some(at(5)),
+            &mut state,
+            "plan",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &setup_reality(true, true, true),
+            Some(at(5)),
         )
         .unwrap();
         assert_eq!(state.current.as_deref(), Some("plan"));
