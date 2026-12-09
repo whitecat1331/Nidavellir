@@ -147,13 +147,13 @@ impl From<GraphToolOutput> for LanguageModelToolResultContent {
 }
 
 pub use plan_flow::{
-    ActiveNode, Attempt, AuthorizedGate, BACK_EDGES, BackEdgeTraversal, Blocker, BurnWarning,
-    CostBudget, DEBUGGER_SCOPE, DoneEntry, FAST_PATH_THRESHOLD_TOKENS, FailureRecord,
+    ActiveNode, ArtifactReality, Attempt, AuthorizedGate, BACK_EDGES, BackEdgeTraversal, Blocker,
+    BurnWarning, CostBudget, DEBUGGER_SCOPE, DoneEntry, FAST_PATH_THRESHOLD_TOKENS, FailureRecord,
     GATE_FAILURE_STREAK, GATE_NODES, GraphState, HUMAN_GATES, MIN_BASELINE_SAMPLES, NodeBaseline,
     NodeCost, OUTPUT_DECLINE_PERCENT, PROVISIONAL_P90_TOKENS, RETRY_BUDGET, ROUTE, STALL_SECONDS,
-    advance, begin, brief_for, burn_warnings, coordinate, derive_next, heartbeat, is_human_gate,
-    next_decision_node, next_ready, parse_time, prereqs, resume, retry_candidate, spent_tokens,
-    validate_artifact,
+    advance, advance_with_reality, begin, brief_for, burn_warnings, coordinate, derive_next,
+    heartbeat, is_human_gate, next_decision_node, next_ready, parse_time, prereqs, resume,
+    retry_candidate, spent_tokens, validate_artifact, verify_gates, verify_setup,
 };
 
 pub struct GraphTool {
@@ -298,7 +298,9 @@ pub fn plan_state_banner(path: Option<&str>) -> Option<String> {
     let next = next_decision_node(&state)?;
     let status = if let Some(blocker) = &state.blocker {
         if blocker.edge == "human_gate" {
-            Some("a human gate is waiting for authorization — pause and ask, then `graph resume`")
+            Some(
+                "a human gate is waiting for authorization — pause and ask; the human records it out-of-band",
+            )
         } else {
             Some("blocked — `graph resume` with the human's decision")
         }
@@ -428,6 +430,158 @@ fn plan_id_from_progress_path(path: &Path) -> String {
     stem.to_ascii_lowercase().replace('_', "-")
 }
 
+/// The plan file a `progress.json` belongs to: the same directory, with the
+/// `.progress.json` suffix swapped for `.md`.
+fn plan_file_path(progress_path: &Path) -> PathBuf {
+    let name = progress_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".progress.json").unwrap_or(name);
+    progress_path.with_file_name(format!("{stem}.md"))
+}
+
+/// The workstream ledger's claims, found by walking up from `progress_path` to
+/// the harness root that holds `WORKSTREAMS.json`. `None` when it is absent or
+/// unparseable — a setup byproduct that cannot be proven is treated as missing.
+#[derive(Deserialize)]
+struct WorkstreamsFile {
+    #[serde(default)]
+    claims: Vec<ClaimRecord>,
+}
+
+/// The declared scope of a workstream claim, mirroring the ledger's
+/// `crates`/`paths`/`files` shape (thread-coordinator).
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct ClaimScope {
+    #[serde(default)]
+    pub crates: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ClaimRecord {
+    pub id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub scope: ClaimScope,
+}
+
+fn load_claims(progress_path: &Path) -> Option<Vec<ClaimRecord>> {
+    for ancestor in progress_path.ancestors() {
+        let candidate = ancestor.join("WORKSTREAMS.json");
+        if candidate.is_file() {
+            let text = std::fs::read_to_string(candidate).ok()?;
+            return serde_json::from_str::<WorkstreamsFile>(&text)
+                .ok()
+                .map(|file| file.claims);
+        }
+    }
+    None
+}
+
+/// The active claim a plan's `claim` node names — its branch and declared scope
+/// — resolved from the workstream ledger. `None` when the plan is unreadable,
+/// the `claim` node is absent, or no active claim matches its artifact (the
+/// claim id).
+pub fn active_claim(progress_path: &Path) -> Option<ClaimRecord> {
+    let state = load_state(progress_path).ok()?;
+    let claim_id = state
+        .done
+        .iter()
+        .find(|entry| entry.node == "claim")?
+        .artifact
+        .clone();
+    load_claims(progress_path)?
+        .into_iter()
+        .find(|claim| claim.id == claim_id && claim.status == "active")
+}
+
+/// Resolve the Layer A setup byproducts for an `advance`: the plan file (a
+/// sibling `.md`), the claim (an active `WORKSTREAMS.json` entry named by the
+/// `claim` node's artifact), and the fork (that claim's registered branch
+/// matching the `fork` node's artifact).
+fn compute_artifact_reality(
+    progress_path: &Path,
+    state: &GraphState,
+    node: &str,
+    artifact: &str,
+) -> ArtifactReality {
+    let plan_file_exists = plan_file_path(progress_path).is_file();
+    let claim_id = state
+        .done
+        .iter()
+        .find(|entry| entry.node == "claim")
+        .map(|entry| entry.artifact.as_str());
+    let fork_branch = state
+        .done
+        .iter()
+        .find(|entry| entry.node == "fork")
+        .map(|entry| entry.artifact.as_str());
+    let matched = claim_id.and_then(|id| {
+        load_claims(progress_path).and_then(|claims| {
+            claims
+                .into_iter()
+                .find(|claim| claim.id.as_str() == id && claim.status == "active")
+        })
+    });
+    let (claim_exists, fork_exists) = match matched {
+        Some(claim) => (
+            true,
+            fork_branch.is_some_and(|branch| claim.branch.as_deref() == Some(branch)),
+        ),
+        None => (false, false),
+    };
+    // Gate byproducts are path-shaped for `verify`/`accept` (a log / report on
+    // disk). `compile`'s binary-slot reality is deferred to Phase 4's external
+    // writers; its sha shape is already checked by the edge guard.
+    let file_byproduct = !artifact.is_empty() && std::fs::metadata(artifact).is_ok();
+    let compile_artifact_exists = node != "compile" || !artifact.is_empty();
+    // Phase 9: `verify` must cite the VM's own result — a log carrying the gate
+    // exit marker — not an agent-chosen path. Phase 4/9: `accept` must cite a
+    // structured verdict written by a non-author identity (a JSON verdict with
+    // a `provenance` field).
+    let verify_vm_written = node == "verify"
+        && std::fs::read_to_string(artifact).is_ok_and(|content| content.contains("VERIFY_EXIT 0"));
+    let accept_provenance = if node == "accept" {
+        std::fs::read_to_string(artifact)
+            .ok()
+            .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+            .and_then(|value| {
+                value
+                    .get("provenance")
+                    .and_then(|provenance| provenance.as_str())
+                    .map(str::to_string)
+            })
+    } else {
+        None
+    };
+    ArtifactReality {
+        plan_file_exists,
+        claim_exists,
+        fork_exists,
+        verify_log_exists: file_byproduct,
+        verify_vm_written,
+        compile_artifact_exists,
+        accept_report_exists: file_byproduct,
+        accept_provenance,
+    }
+}
+
+/// Best-effort timestamp for a path-shaped artifact: the file's mtime. Sha
+/// artifacts (compile/merge/release) return `None` — their reality is checked
+/// by the commit itself, not by a file's mtime.
+fn artifact_timestamp(artifact: &str) -> Option<chrono::DateTime<Utc>> {
+    let modified = std::fs::metadata(artifact).ok()?.modified().ok()?;
+    Some(chrono::DateTime::<Utc>::from(modified))
+}
+
 fn run_operation(
     input: GraphToolInput,
     path: PathBuf,
@@ -479,7 +633,9 @@ fn run_operation(
             })?;
             let artifact = input.artifact.unwrap_or_default();
             let mut state = load_state(&path)?;
-            advance(
+            let reality = compute_artifact_reality(&path, &state, &node, &artifact);
+            let artifact_at = artifact_timestamp(&artifact);
+            advance_with_reality(
                 &mut state,
                 &node,
                 &artifact,
@@ -489,6 +645,8 @@ fn run_operation(
                 input.cost,
                 executor,
                 input.baseline.as_ref(),
+                &reality,
+                artifact_at,
             )
             .map_err(|error| GraphToolOutput::Error { error })?;
             save_state(&path, &state)?;
@@ -641,15 +799,17 @@ mod tests {
             + chrono::Duration::seconds(seconds)
     }
 
-    /// Drive the human-gate pause → resume → authorize sequence a test needs
-    /// before advancing `merge`/`release`/`complete`.
+    /// Record the human's out-of-band authorization for a gate (Phase 10):
+    /// clear the human-gate blocker and set the one-shot token directly, as the
+    /// human would by editing the plan state — `resume` no longer mints it.
     fn mint_authorization(state: &mut GraphState, node: &str) {
         coordinate(state, false, at(0));
-        resume(state, "approved in test", at(1)).unwrap();
-        assert_eq!(
-            state.authorized.as_ref().map(|a| a.node.as_str()),
-            Some(node)
-        );
+        state.blocker = None;
+        state.authorized = Some(AuthorizedGate {
+            node: node.to_string(),
+            artifact: "approved by human".to_string(),
+            at: at(1).to_rfc3339(),
+        });
     }
 
     /// Set a gate authorization directly, for tests that exercise the D17 edge
@@ -1266,11 +1426,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("human gate"), "error was: {error}");
-        assert!(error.contains("resume"), "error was: {error}");
+        assert!(error.contains("out-of-band"), "error was: {error}");
     }
 
     #[test]
-    fn resume_authorizes_then_advance_consumes_one_shot() {
+    fn advance_consumes_human_authorization_once() {
         let mut state = fresh();
         for node in [
             "plan",
@@ -1297,6 +1457,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("human gate"), "error was: {error}");
+    }
+
+    #[test]
+    fn resume_does_not_mint_human_gate_authorization() {
+        let mut state = fresh();
+        for node in [
+            "plan",
+            "promote",
+            "claim",
+            "fork",
+            "implement",
+            "verify",
+            "compile",
+            "accept",
+        ] {
+            step(&mut state, node);
+        }
+        // `coordinate` persists a human-gate blocker; `resume` must not mint a token.
+        coordinate(&mut state, false, at(0));
+        let error = resume(&mut state, "approved in test", at(1)).unwrap_err();
+        assert!(error.contains("out-of-band"), "error was: {error}");
+        assert!(state.authorized.is_none());
     }
 
     #[test]
@@ -1859,5 +2041,457 @@ mod tests {
         assert_eq!(plan_evidence.node, "plan");
         assert_eq!(plan_evidence.artifact_sha.as_deref(), Some("artifact"));
         assert_eq!(plan_evidence.gate_exit_code, Some(0));
+    }
+
+    const EXECUTOR: &str = "executor";
+
+    fn artifact_reality(
+        plan_file_exists: bool,
+        claim_exists: bool,
+        fork_exists: bool,
+    ) -> ArtifactReality {
+        ArtifactReality {
+            plan_file_exists,
+            claim_exists,
+            fork_exists,
+            ..ArtifactReality::default()
+        }
+    }
+
+    fn advanced_through_setup(state: &mut GraphState) {
+        for node in ["plan", "promote", "claim", "fork"] {
+            step(state, node);
+        }
+    }
+
+    fn begin_node(state: &mut GraphState, node: &str, at_seconds: i64) {
+        begin(state, node, EXECUTOR, at(at_seconds)).unwrap();
+    }
+
+    #[test]
+    fn implement_refused_without_plan_file() {
+        let mut state = fresh();
+        advanced_through_setup(&mut state);
+        begin_node(&mut state, "implement", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &artifact_reality(false, true, true),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("plan file"), "error was: {error}");
+    }
+
+    #[test]
+    fn implement_refused_without_claim() {
+        let mut state = fresh();
+        advanced_through_setup(&mut state);
+        begin_node(&mut state, "implement", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &artifact_reality(true, false, true),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("claim"), "error was: {error}");
+    }
+
+    #[test]
+    fn implement_refused_without_fork() {
+        let mut state = fresh();
+        advanced_through_setup(&mut state);
+        begin_node(&mut state, "implement", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &artifact_reality(true, true, false),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("fork"), "error was: {error}");
+    }
+
+    #[test]
+    fn implement_advances_when_setup_is_real() {
+        let mut state = fresh();
+        advanced_through_setup(&mut state);
+        begin_node(&mut state, "implement", 0);
+        advance_with_reality(
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &artifact_reality(true, true, true),
+            None,
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("implement"));
+    }
+
+    #[test]
+    fn setup_reality_resolves_plan_claim_and_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let plans = dir.path().join("plans").join("in-progress-plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        let progress = plans.join("PLAN.progress.json");
+        std::fs::write(plans.join("PLAN.md"), "plan").unwrap();
+        std::fs::write(
+            dir.path().join("WORKSTREAMS.json"),
+            r#"{"version":1,"claims":[{"id":"claim-1","status":"active","branch":"wip/slug"}]}"#,
+        )
+        .unwrap();
+
+        let mut state = fresh();
+        state.done = ["plan", "promote", "claim", "fork"]
+            .into_iter()
+            .map(done_entry)
+            .collect();
+        for entry in &mut state.done {
+            match entry.node.as_str() {
+                "claim" => entry.artifact = "claim-1".to_string(),
+                "fork" => entry.artifact = "wip/slug".to_string(),
+                _ => {}
+            }
+        }
+
+        let reality = compute_artifact_reality(&progress, &state, "implement", "artifact");
+        assert!(reality.plan_file_exists);
+        assert!(reality.claim_exists);
+        assert!(reality.fork_exists);
+    }
+
+    #[test]
+    fn advance_without_begin_is_refused() {
+        let mut state = fresh();
+        let error = advance_with_reality(
+            &mut state,
+            "plan",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &artifact_reality(true, true, true),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("begin"), "error was: {error}");
+    }
+
+    #[test]
+    fn advance_by_different_executor_is_refused() {
+        let mut state = fresh();
+        begin_node(&mut state, "plan", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "plan",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some("other"),
+            None,
+            &artifact_reality(true, true, true),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("executor"), "error was: {error}");
+    }
+
+    #[test]
+    fn stale_artifact_is_refused() {
+        let mut state = fresh();
+        begin_node(&mut state, "plan", 10);
+        let error = advance_with_reality(
+            &mut state,
+            "plan",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &artifact_reality(true, true, true),
+            Some(at(5)),
+        )
+        .unwrap_err();
+        assert!(error.contains("predates"), "error was: {error}");
+    }
+
+    #[test]
+    fn advance_after_begin_succeeds() {
+        let mut state = fresh();
+        begin_node(&mut state, "plan", 0);
+        advance_with_reality(
+            &mut state,
+            "plan",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &artifact_reality(true, true, true),
+            Some(at(5)),
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("plan"));
+    }
+
+    fn advanced_through_implement(state: &mut GraphState) {
+        for node in ["plan", "promote", "claim", "fork", "implement"] {
+            step(state, node);
+        }
+    }
+
+    fn gate_reality(
+        verify_log_exists: bool,
+        compile_artifact_exists: bool,
+        accept_report_exists: bool,
+    ) -> ArtifactReality {
+        ArtifactReality {
+            verify_log_exists,
+            compile_artifact_exists,
+            accept_report_exists,
+            ..ArtifactReality::default()
+        }
+    }
+
+    fn notary_reality(verify_vm_written: bool, accept_provenance: Option<&str>) -> ArtifactReality {
+        ArtifactReality {
+            verify_log_exists: true,
+            verify_vm_written,
+            compile_artifact_exists: true,
+            accept_report_exists: true,
+            accept_provenance: accept_provenance.map(str::to_string),
+            ..ArtifactReality::default()
+        }
+    }
+
+    #[test]
+    fn verify_refused_without_log() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        begin_node(&mut state, "verify", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "verify",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &gate_reality(false, true, true),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("verify log"), "error was: {error}");
+    }
+
+    #[test]
+    fn compile_refused_without_binary() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        step(&mut state, "verify");
+        begin_node(&mut state, "compile", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "compile",
+            SHA,
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &gate_reality(true, false, true),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("built binary"), "error was: {error}");
+    }
+
+    #[test]
+    fn accept_refused_without_report() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        step(&mut state, "verify");
+        step(&mut state, "compile");
+        begin_node(&mut state, "accept", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "accept",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &gate_reality(true, true, false),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("accept report"), "error was: {error}");
+    }
+
+    #[test]
+    fn gates_advance_with_real_byproducts() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        begin_node(&mut state, "verify", 0);
+        advance_with_reality(
+            &mut state,
+            "verify",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &ArtifactReality {
+                verify_vm_written: true,
+                ..gate_reality(true, true, true)
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("verify"));
+    }
+
+    #[test]
+    fn verify_refused_without_vm_written_result() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        begin_node(&mut state, "verify", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "verify",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &ArtifactReality {
+                verify_log_exists: true,
+                ..ArtifactReality::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("VM-written"), "error was: {error}");
+    }
+
+    #[test]
+    fn accept_refused_without_structured_verdict() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        step(&mut state, "verify");
+        step(&mut state, "compile");
+        begin_node(&mut state, "accept", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "accept",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &ArtifactReality {
+                accept_report_exists: true,
+                ..ArtifactReality::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("provenance"), "error was: {error}");
+    }
+
+    #[test]
+    fn accept_refused_with_author_provenance() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        step(&mut state, "verify");
+        step(&mut state, "compile");
+        begin_node(&mut state, "accept", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "accept",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &notary_reality(true, Some(EXECUTOR)),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("self-certified"), "error was: {error}");
+    }
+
+    #[test]
+    fn accept_advances_with_subagent_provenance() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        step(&mut state, "verify");
+        step(&mut state, "compile");
+        begin_node(&mut state, "accept", 0);
+        advance_with_reality(
+            &mut state,
+            "accept",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &notary_reality(true, Some("verifier")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("accept"));
     }
 }

@@ -299,8 +299,8 @@ pub struct Blocker {
     pub node: Option<String>,
 }
 
-/// A one-shot authorization for a human gate: minted by `resume` when a human
-/// approves a blocked gate, and consumed by `advance`.
+/// A one-shot authorization for a human gate, recorded out-of-band by the
+/// human (never by the agent's `graph resume`) and consumed by `advance`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorizedGate {
     pub node: String,
@@ -848,7 +848,7 @@ pub fn coordinate(state: &mut GraphState, ask: bool, now: DateTime<Utc>) -> Deci
         state.blocker = Some(Blocker {
             edge: "human_gate".to_string(),
             reason: format!(
-                "{node} is a human gate — automatic traversal halts until a human authorizes it via `resume`"
+                "{node} is a human gate — automatic traversal halts until a human authorizes it out-of-band"
             ),
             spent_tokens: spent,
             last_failure: None,
@@ -858,9 +858,7 @@ pub fn coordinate(state: &mut GraphState, ask: bool, now: DateTime<Utc>) -> Deci
             state,
             Some(node.to_string()),
             Some("human_gate"),
-            format!(
-                "{node} is a human gate — automatic traversal halts; authorize it via `resume`"
-            ),
+            format!("{node} is a human gate — automatic traversal halts; authorize it out-of-band"),
         );
     }
 
@@ -934,13 +932,23 @@ pub fn heartbeat(state: &mut GraphState, now: DateTime<Utc>) -> Result<(), Strin
 pub fn resume(
     state: &mut GraphState,
     artifact: &str,
-    now: DateTime<Utc>,
+    _now: DateTime<Utc>,
 ) -> Result<String, String> {
     if artifact.trim().is_empty() {
         return Err(
             "resuming a stopped plan needs a non-empty artifact naming the human decision"
                 .to_string(),
         );
+    }
+    // A human gate is authorized out-of-band — the human records the approval
+    // directly in the plan state — never by the agent's `graph resume`, so the
+    // agent cannot mint the one-shot token it would then consume (Phase 10).
+    if state
+        .blocker
+        .as_ref()
+        .is_some_and(|blocker| blocker.edge == "human_gate")
+    {
+        return Err("human gates are authorized out-of-band, not via `graph resume`".to_string());
     }
     let Some(blocker) = state.blocker.take() else {
         return Err("the plan is not blocked".to_string());
@@ -957,21 +965,6 @@ pub fn resume(
         None => String::new(),
     };
 
-    // A human gate's resume is the human's authorization: mint a one-shot token
-    // that `advance` consumes, so the gate cannot be auto-advanced.
-    if blocker.edge == "human_gate" {
-        let node = blocker.node.unwrap_or_default();
-        state.authorized = Some(AuthorizedGate {
-            node: node.clone(),
-            artifact: artifact.to_string(),
-            at: now.to_rfc3339(),
-        });
-        return Ok(format!(
-            "authorized {node} ({artifact}); a single `advance {node}` may now proceed — {reset}next: {}",
-            state.next.join(", ")
-        ));
-    }
-
     Ok(format!(
         "resumed after {:?} — spent {} tokens; {reset}next: {}",
         blocker.edge,
@@ -980,8 +973,8 @@ pub fn resume(
     ))
 }
 
-/// Refuse to complete a human gate that has not been authorized by a prior
-/// `resume`; consume the one-shot authorization on success.
+/// Refuse to complete a human gate that has not been authorized out-of-band
+/// by the human; consume the one-shot authorization on success.
 fn authorize_human_gate(state: &mut GraphState, node: &str) -> Result<(), String> {
     if !HUMAN_GATES.contains(&node) {
         return Ok(());
@@ -989,11 +982,11 @@ fn authorize_human_gate(state: &mut GraphState, node: &str) -> Result<(), String
     match state.authorized.take() {
         Some(authorized) if authorized.node.as_str() == node => Ok(()),
         Some(authorized) => Err(format!(
-            "{node} is a human gate but {other} was authorized — authorize {node} via `resume` first",
+            "{node} is a human gate but {other} was authorized — authorize {node} out-of-band first",
             other = authorized.node
         )),
         None => Err(format!(
-            "{node} is a human gate — `coordinate` pauses there; the human must authorize it via `resume` before `advance`"
+            "{node} is a human gate — `coordinate` pauses there; the human must authorize it out-of-band before `advance`"
         )),
     }
 }
@@ -1175,7 +1168,7 @@ pub fn advance(
     }
 
     // A human gate is the one transition the coordinator pauses at; `advance`
-    // must not complete it unless a prior `resume` authorized it (one-shot).
+    // must not complete it unless the human authorized it out-of-band (one-shot).
     authorize_human_gate(state, node)?;
 
     state.active = None;
@@ -1183,6 +1176,145 @@ pub fn advance(
     state.current = Some(node.to_string());
     state.next = derive_next(state);
     Ok(())
+}
+
+/// Resolved byproducts the caller supplies so a node's artifact can be verified
+/// against reality rather than a typed string. `plan_flow` is pure — it cannot
+/// touch the filesystem, git, or the workstream ledger — so the caller resolves
+/// these facts and passes them in.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ArtifactReality {
+    /// The plan file exists in the plans tree (`plan`/`promote`).
+    pub plan_file_exists: bool,
+    /// The claim exists in the workstream ledger (`claim`).
+    pub claim_exists: bool,
+    /// The fork branch is registered in the claim (`fork`).
+    pub fork_exists: bool,
+    /// The `verify` gate log exists with a passing exit code.
+    pub verify_log_exists: bool,
+    /// The verify result was written by the remote compiler VM (Phase 9), not
+    /// an agent-chosen path.
+    pub verify_vm_written: bool,
+    /// The `compile` binary exists at the slot.
+    pub compile_artifact_exists: bool,
+    /// The `accept` report exists with a recorded result.
+    pub accept_report_exists: bool,
+    /// Who wrote the accept verdict (Phase 4/9). `None` means the verdict is
+    /// absent or not a structured verdict carrying a provenance.
+    pub accept_provenance: Option<String>,
+}
+
+/// Layer A: refuse the transition into `implement` unless the setup nodes'
+/// byproducts are real. A non-empty artifact string no longer proves a setup
+/// node actually happened — the byproduct must exist on disk / in the ledger.
+pub fn verify_setup(reality: &ArtifactReality) -> Result<(), String> {
+    let mut missing: Vec<&str> = Vec::new();
+    if !reality.plan_file_exists {
+        missing.push("plan file");
+    }
+    if !reality.claim_exists {
+        missing.push("claim");
+    }
+    if !reality.fork_exists {
+        missing.push("fork");
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "implement refused — setup byproducts missing: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// Layer C (author side) + notary side: refuse a gate node whose byproduct
+/// does not exist, was not written by the right identity, or (for `accept`)
+/// self-certifies. A shape-valid artifact no longer proves the gate ran.
+pub fn verify_gates(
+    node: &str,
+    reality: &ArtifactReality,
+    executor: Option<&str>,
+) -> Result<(), String> {
+    let missing = match node {
+        "verify" if !reality.verify_log_exists => Some("a passing verify log"),
+        "verify" if !reality.verify_vm_written => Some("the VM-written verify result"),
+        "compile" if !reality.compile_artifact_exists => Some("a built binary"),
+        "accept" if !reality.accept_report_exists => Some("a recorded accept report"),
+        "accept" if reality.accept_provenance.is_none() => {
+            Some("a structured verdict with a provenance")
+        }
+        "accept" if reality.accept_provenance.as_deref() == executor => {
+            Some("a non-author provenance (accept cannot be self-certified)")
+        }
+        _ => None,
+    };
+    match missing {
+        Some(byproduct) => Err(format!("{node} requires {byproduct}")),
+        None => Ok(()),
+    }
+}
+
+/// The reality-gated entry point for `advance`. Before delegating to the shape
+/// guard it verifies the node's byproducts are real (Layer A setup, Layer C
+/// gates) and that the node was `begin`d by the same executor with a byproduct
+/// that postdates the begin window (Layer B). The shape guard stays the single
+/// source of truth for route ordering and artifact shape.
+#[allow(clippy::too_many_arguments)]
+pub fn advance_with_reality(
+    state: &mut GraphState,
+    node: &str,
+    artifact: &str,
+    protected: bool,
+    failed: bool,
+    failure: Option<FailureRecord>,
+    cost: Option<NodeCost>,
+    executor: Option<&str>,
+    baseline: Option<&NodeBaseline>,
+    reality: &ArtifactReality,
+    artifact_at: Option<DateTime<Utc>>,
+) -> Result<(), String> {
+    // Layer A: the transition into `implement` needs real setup byproducts.
+    if node == "implement" {
+        verify_setup(reality)?;
+    }
+    // Layer C (author side): a gate node needs a real byproduct, not a shape.
+    verify_gates(node, reality, executor)?;
+    // Layer B: a work node must be begun before it is advanced, by the same
+    // executor, and its byproduct must postdate the begin window — closing the
+    // one-pass backfill. Human gates are authorized out-of-band, not `begin`.
+    if !is_human_gate(node) {
+        let active = state
+            .active
+            .as_ref()
+            .ok_or_else(|| format!("{node} requires `begin` before `advance`"))?;
+        if active.node != node {
+            return Err(format!(
+                "{node} cannot advance while {} is active ({})",
+                active.node, active.executor
+            ));
+        }
+        if let Some(executor) = executor {
+            if executor != active.executor.as_str() {
+                return Err(format!(
+                    "{node} was begun by {} but advanced by {executor}",
+                    active.executor
+                ));
+            }
+        }
+        if let Some(artifact_at) = artifact_at {
+            if let Some(started_at) = parse_time(&active.started_at) {
+                if artifact_at < started_at {
+                    return Err(format!(
+                        "{node}'s byproduct predates its begin window ({artifact_at} < {started_at})"
+                    ));
+                }
+            }
+        }
+    }
+    advance(
+        state, node, artifact, protected, failed, failure, cost, executor, baseline,
+    )
 }
 
 /// Read a plan's `progress.json`. The error text is the caller-facing message.
