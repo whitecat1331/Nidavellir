@@ -543,13 +543,35 @@ fn compute_artifact_reality(
     // writers; its sha shape is already checked by the edge guard.
     let file_byproduct = !artifact.is_empty() && std::fs::metadata(artifact).is_ok();
     let compile_artifact_exists = node != "compile" || !artifact.is_empty();
+    // Phase 9: `verify` must cite the VM's own result — a log carrying the gate
+    // exit marker — not an agent-chosen path. Phase 4/9: `accept` must cite a
+    // structured verdict written by a non-author identity (a JSON verdict with
+    // a `provenance` field).
+    let verify_vm_written = node == "verify"
+        && std::fs::read_to_string(artifact)
+            .is_ok_and(|content| content.contains("VERIFY_EXIT 0"));
+    let accept_provenance = if node == "accept" {
+        std::fs::read_to_string(artifact)
+            .ok()
+            .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+            .and_then(|value| {
+                value
+                    .get("provenance")
+                    .and_then(|provenance| provenance.as_str())
+                    .map(str::to_string)
+            })
+    } else {
+        None
+    };
     ArtifactReality {
         plan_file_exists,
         claim_exists,
         fork_exists,
         verify_log_exists: file_byproduct,
+        verify_vm_written,
         compile_artifact_exists,
         accept_report_exists: file_byproduct,
+        accept_provenance,
     }
 }
 
@@ -2269,6 +2291,17 @@ mod tests {
         }
     }
 
+    fn notary_reality(verify_vm_written: bool, accept_provenance: Option<&str>) -> ArtifactReality {
+        ArtifactReality {
+            verify_log_exists: true,
+            verify_vm_written,
+            compile_artifact_exists: true,
+            accept_report_exists: true,
+            accept_provenance: accept_provenance.map(str::to_string),
+            ..ArtifactReality::default()
+        }
+    }
+
     #[test]
     fn verify_refused_without_log() {
         let mut state = fresh();
@@ -2353,10 +2386,113 @@ mod tests {
             None,
             Some(EXECUTOR),
             None,
-            &gate_reality(true, true, true),
+            &ArtifactReality {
+                verify_vm_written: true,
+                ..gate_reality(true, true, true)
+            },
             None,
         )
         .unwrap();
         assert_eq!(state.current.as_deref(), Some("verify"));
+    }
+
+    #[test]
+    fn verify_refused_without_vm_written_result() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        begin_node(&mut state, "verify", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "verify",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &ArtifactReality {
+                verify_log_exists: true,
+                ..ArtifactReality::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("VM-written"), "error was: {error}");
+    }
+
+    #[test]
+    fn accept_refused_without_structured_verdict() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        step(&mut state, "verify");
+        step(&mut state, "compile");
+        begin_node(&mut state, "accept", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "accept",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &ArtifactReality {
+                accept_report_exists: true,
+                ..ArtifactReality::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("provenance"), "error was: {error}");
+    }
+
+    #[test]
+    fn accept_refused_with_author_provenance() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        step(&mut state, "verify");
+        step(&mut state, "compile");
+        begin_node(&mut state, "accept", 0);
+        let error = advance_with_reality(
+            &mut state,
+            "accept",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &notary_reality(true, Some(EXECUTOR)),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("self-certified"), "error was: {error}");
+    }
+
+    #[test]
+    fn accept_advances_with_subagent_provenance() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        step(&mut state, "verify");
+        step(&mut state, "compile");
+        begin_node(&mut state, "accept", 0);
+        advance_with_reality(
+            &mut state,
+            "accept",
+            "report",
+            false,
+            false,
+            None,
+            None,
+            Some(EXECUTOR),
+            None,
+            &notary_reality(true, Some("verifier")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("accept"));
     }
 }

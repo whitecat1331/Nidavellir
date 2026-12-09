@@ -1182,7 +1182,7 @@ pub fn advance(
 /// against reality rather than a typed string. `plan_flow` is pure — it cannot
 /// touch the filesystem, git, or the workstream ledger — so the caller resolves
 /// these facts and passes them in.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ArtifactReality {
     /// The plan file exists in the plans tree (`plan`/`promote`).
     pub plan_file_exists: bool,
@@ -1192,10 +1192,16 @@ pub struct ArtifactReality {
     pub fork_exists: bool,
     /// The `verify` gate log exists with a passing exit code.
     pub verify_log_exists: bool,
+    /// The verify result was written by the remote compiler VM (Phase 9), not
+    /// an agent-chosen path.
+    pub verify_vm_written: bool,
     /// The `compile` binary exists at the slot.
     pub compile_artifact_exists: bool,
     /// The `accept` report exists with a recorded result.
     pub accept_report_exists: bool,
+    /// Who wrote the accept verdict (Phase 4/9). `None` means the verdict is
+    /// absent or not a structured verdict carrying a provenance.
+    pub accept_provenance: Option<String>,
 }
 
 /// Layer A: refuse the transition into `implement` unless the setup nodes'
@@ -1222,14 +1228,25 @@ pub fn verify_setup(reality: &ArtifactReality) -> Result<(), String> {
     }
 }
 
-/// Layer C (author side): refuse a gate node whose byproduct does not exist. A
-/// shape-valid artifact (a non-empty string, a hex sha) no longer proves the
-/// gate ran — the byproduct must be real.
-pub fn verify_gates(node: &str, reality: &ArtifactReality) -> Result<(), String> {
+/// Layer C (author side) + notary side: refuse a gate node whose byproduct
+/// does not exist, was not written by the right identity, or (for `accept`)
+/// self-certifies. A shape-valid artifact no longer proves the gate ran.
+pub fn verify_gates(
+    node: &str,
+    reality: &ArtifactReality,
+    executor: Option<&str>,
+) -> Result<(), String> {
     let missing = match node {
         "verify" if !reality.verify_log_exists => Some("a passing verify log"),
+        "verify" if !reality.verify_vm_written => Some("the VM-written verify result"),
         "compile" if !reality.compile_artifact_exists => Some("a built binary"),
         "accept" if !reality.accept_report_exists => Some("a recorded accept report"),
+        "accept" if reality.accept_provenance.is_none() => {
+            Some("a structured verdict with a provenance")
+        }
+        "accept" if reality.accept_provenance.as_deref() == executor => {
+            Some("a non-author provenance (accept cannot be self-certified)")
+        }
         _ => None,
     };
     match missing {
@@ -1262,7 +1279,7 @@ pub fn advance_with_reality(
         verify_setup(reality)?;
     }
     // Layer C (author side): a gate node needs a real byproduct, not a shape.
-    verify_gates(node, reality)?;
+    verify_gates(node, reality, executor)?;
     // Layer B: a work node must be begun before it is advanced, by the same
     // executor, and its byproduct must postdate the begin window — closing the
     // one-pass backfill. Human gates are authorized out-of-band, not `begin`.
