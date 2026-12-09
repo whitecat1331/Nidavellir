@@ -837,6 +837,7 @@ impl AutoUpdater {
                     ReleaseChannel::try_global(cx).unwrap_or(ReleaseChannel::Stable),
                 )
             });
+        #[cfg(not(test))]
         let previous_version = installed_version.clone();
 
         Self::check_dependencies()?;
