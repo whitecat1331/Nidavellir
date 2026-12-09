@@ -151,9 +151,9 @@ pub use plan_flow::{
     CostBudget, DEBUGGER_SCOPE, DoneEntry, FAST_PATH_THRESHOLD_TOKENS, FailureRecord,
     GATE_FAILURE_STREAK, GATE_NODES, GraphState, HUMAN_GATES, MIN_BASELINE_SAMPLES, NodeBaseline,
     NodeCost, OUTPUT_DECLINE_PERCENT, PROVISIONAL_P90_TOKENS, RETRY_BUDGET, ROUTE, STALL_SECONDS,
-    SetupReality, advance, advance_with_reality, begin, brief_for, burn_warnings, coordinate,
+    ArtifactReality, advance, advance_with_reality, begin, brief_for, burn_warnings, coordinate,
     derive_next, heartbeat, is_human_gate, next_decision_node, next_ready, parse_time, prereqs,
-    resume, retry_candidate, spent_tokens, validate_artifact, verify_setup,
+    resume, retry_candidate, spent_tokens, validate_artifact, verify_gates, verify_setup,
 };
 
 pub struct GraphTool {
@@ -474,7 +474,12 @@ fn load_claims(progress_path: &Path) -> Option<Vec<ClaimRecord>> {
 /// sibling `.md`), the claim (an active `WORKSTREAMS.json` entry named by the
 /// `claim` node's artifact), and the fork (that claim's registered branch
 /// matching the `fork` node's artifact).
-fn compute_setup_reality(progress_path: &Path, state: &GraphState) -> SetupReality {
+fn compute_artifact_reality(
+    progress_path: &Path,
+    state: &GraphState,
+    node: &str,
+    artifact: &str,
+) -> ArtifactReality {
     let plan_file_exists = plan_file_path(progress_path).is_file();
     let claim_id = state
         .done
@@ -500,10 +505,18 @@ fn compute_setup_reality(progress_path: &Path, state: &GraphState) -> SetupReali
         ),
         None => (false, false),
     };
-    SetupReality {
+    // Gate byproducts are path-shaped for `verify`/`accept` (a log / report on
+    // disk). `compile`'s binary-slot reality is deferred to Phase 4's external
+    // writers; its sha shape is already checked by the edge guard.
+    let file_byproduct = !artifact.is_empty() && std::fs::metadata(artifact).is_ok();
+    let compile_artifact_exists = node != "compile" || !artifact.is_empty();
+    ArtifactReality {
         plan_file_exists,
         claim_exists,
         fork_exists,
+        verify_log_exists: file_byproduct,
+        compile_artifact_exists,
+        accept_report_exists: file_byproduct,
     }
 }
 
@@ -566,7 +579,7 @@ fn run_operation(
             })?;
             let artifact = input.artifact.unwrap_or_default();
             let mut state = load_state(&path)?;
-            let reality = compute_setup_reality(&path, &state);
+            let reality = compute_artifact_reality(&path, &state, &node, &artifact);
             let artifact_at = artifact_timestamp(&artifact);
             advance_with_reality(
                 &mut state,
@@ -1954,15 +1967,16 @@ mod tests {
 
     const EXECUTOR: &str = "executor";
 
-    fn setup_reality(
+    fn artifact_reality(
         plan_file_exists: bool,
         claim_exists: bool,
         fork_exists: bool,
-    ) -> SetupReality {
-        SetupReality {
+    ) -> ArtifactReality {
+        ArtifactReality {
             plan_file_exists,
             claim_exists,
             fork_exists,
+            ..ArtifactReality::default()
         }
     }
 
@@ -1991,7 +2005,7 @@ mod tests {
             None,
             Some(EXECUTOR),
             None,
-            &setup_reality(false, true, true),
+            &artifact_reality(false, true, true),
             None,
         )
         .unwrap_err();
@@ -2013,7 +2027,7 @@ mod tests {
             None,
             Some(EXECUTOR),
             None,
-            &setup_reality(true, false, true),
+            &artifact_reality(true, false, true),
             None,
         )
         .unwrap_err();
@@ -2035,7 +2049,7 @@ mod tests {
             None,
             Some(EXECUTOR),
             None,
-            &setup_reality(true, true, false),
+            &artifact_reality(true, true, false),
             None,
         )
         .unwrap_err();
@@ -2057,7 +2071,7 @@ mod tests {
             None,
             Some(EXECUTOR),
             None,
-            &setup_reality(true, true, true),
+            &artifact_reality(true, true, true),
             None,
         )
         .unwrap();
@@ -2090,7 +2104,7 @@ mod tests {
             }
         }
 
-        let reality = compute_setup_reality(&progress, &state);
+        let reality = compute_artifact_reality(&progress, &state, "implement", "artifact");
         assert!(reality.plan_file_exists);
         assert!(reality.claim_exists);
         assert!(reality.fork_exists);
@@ -2109,7 +2123,7 @@ mod tests {
             None,
             Some(EXECUTOR),
             None,
-            &setup_reality(true, true, true),
+            &artifact_reality(true, true, true),
             None,
         )
         .unwrap_err();
@@ -2130,7 +2144,7 @@ mod tests {
             None,
             Some("other"),
             None,
-            &setup_reality(true, true, true),
+            &artifact_reality(true, true, true),
             None,
         )
         .unwrap_err();
@@ -2151,7 +2165,7 @@ mod tests {
             None,
             Some(EXECUTOR),
             None,
-            &setup_reality(true, true, true),
+            &artifact_reality(true, true, true),
             Some(at(5)),
         )
         .unwrap_err();
@@ -2172,10 +2186,84 @@ mod tests {
             None,
             Some(EXECUTOR),
             None,
-            &setup_reality(true, true, true),
+            &artifact_reality(true, true, true),
             Some(at(5)),
         )
         .unwrap();
         assert_eq!(state.current.as_deref(), Some("plan"));
+    }
+
+    fn advanced_through_implement(state: &mut GraphState) {
+        for node in ["plan", "promote", "claim", "fork", "implement"] {
+            step(state, node);
+        }
+    }
+
+    fn gate_reality(
+        verify_log_exists: bool,
+        compile_artifact_exists: bool,
+        accept_report_exists: bool,
+    ) -> ArtifactReality {
+        ArtifactReality {
+            verify_log_exists,
+            compile_artifact_exists,
+            accept_report_exists,
+            ..ArtifactReality::default()
+        }
+    }
+
+    #[test]
+    fn verify_refused_without_log() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        begin_node(&mut state, "verify", 0);
+        let error = advance_with_reality(
+            &mut state, "verify", "report", false, false, None, None, Some(EXECUTOR), None,
+            &gate_reality(false, true, true), None,
+        )
+        .unwrap_err();
+        assert!(error.contains("verify log"), "error was: {error}");
+    }
+
+    #[test]
+    fn compile_refused_without_binary() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        step(&mut state, "verify");
+        begin_node(&mut state, "compile", 0);
+        let error = advance_with_reality(
+            &mut state, "compile", SHA, false, false, None, None, Some(EXECUTOR), None,
+            &gate_reality(true, false, true), None,
+        )
+        .unwrap_err();
+        assert!(error.contains("built binary"), "error was: {error}");
+    }
+
+    #[test]
+    fn accept_refused_without_report() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        step(&mut state, "verify");
+        step(&mut state, "compile");
+        begin_node(&mut state, "accept", 0);
+        let error = advance_with_reality(
+            &mut state, "accept", "report", false, false, None, None, Some(EXECUTOR), None,
+            &gate_reality(true, true, false), None,
+        )
+        .unwrap_err();
+        assert!(error.contains("accept report"), "error was: {error}");
+    }
+
+    #[test]
+    fn gates_advance_with_real_byproducts() {
+        let mut state = fresh();
+        advanced_through_implement(&mut state);
+        begin_node(&mut state, "verify", 0);
+        advance_with_reality(
+            &mut state, "verify", "report", false, false, None, None, Some(EXECUTOR), None,
+            &gate_reality(true, true, true), None,
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("verify"));
     }
 }

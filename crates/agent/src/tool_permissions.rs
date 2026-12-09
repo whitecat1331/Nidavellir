@@ -491,10 +491,11 @@ fn git_toplevel(path: &Path) -> Option<&Path> {
     }
 }
 
-/// Plan 1.31, Layer 2 — the tool-permission gate. While a thread is executing a
-/// plan and the ready node is an unadvanced gate (`verify`/`compile`/`accept`), a
-/// mutating tool is denied until `graph advance` records that node. Returns
-/// `Some(Deny(..))` to block and `None` to fall through to the normal rule.
+/// Plan 1.31 Layer 2, extended by Layer D — the tool-permission gate. While a
+/// thread is executing a plan and the ready node is not `implement`, a mutating
+/// tool in the gated repo is denied: the only node whose work permits touching
+/// source is `implement`. Returns `Some(Deny(..))` to block and `None` to fall
+/// through to the normal rule.
 ///
 /// Kill switch (D3): `ZED_PLAN_GATE=off` disables the gate.
 pub fn plan_gate(
@@ -528,10 +529,10 @@ pub fn plan_gate(
         }
     }
     let next = crate::next_plan_node(plan_path)?;
-    matches!(next.as_str(), "verify" | "compile" | "accept").then(|| {
+    (next != "implement").then(|| {
         ToolPermissionDecision::Deny(format!(
             "The dev-flow graph says the next step is `{next}`. Record it with `graph advance` \
-             (or advance `implement` first for a fix) before changing files or git state."
+             (or advance `implement` first to start editing) before changing files or git state."
         ))
     })
 }
@@ -2540,5 +2541,49 @@ mod tests {
             plan_gate("git", acp::ToolKind::Execute, &inputs, Some(&plan_path)),
             Some(ToolPermissionDecision::Deny(_))
         ));
+    }
+
+    fn ready_at(worktree: &Path, done: &[&str]) -> String {
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        let plan_dir = worktree.join("plans");
+        std::fs::create_dir_all(&plan_dir).unwrap();
+        let plan = plan_dir.join("progress.json");
+        let done_json: Vec<String> = done
+            .iter()
+            .map(|node| format!(r#"{{"node": "{node}", "artifact": "x", "at": ""}}"#))
+            .collect();
+        let state = format!(
+            r#"{{"plan": "GATE_FIXTURE", "repo": "zed", "done": [{}], "current": "", "next": [], "blocker": null}}"#,
+            done_json.join(",")
+        );
+        std::fs::write(&plan, state).unwrap();
+        plan.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn edit_refused_before_implement() {
+        let plan_worktree = tempfile::tempdir().unwrap();
+        let code_worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
+        let plan_path = ready_at(plan_worktree.path(), &[]);
+        let target = code_worktree.path().join("src").join("main.rs");
+        let inputs = vec![target.to_string_lossy().into_owned()];
+
+        assert!(matches!(
+            plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)),
+            Some(ToolPermissionDecision::Deny(_))
+        ));
+    }
+
+    #[test]
+    fn edit_allowed_at_implement() {
+        let plan_worktree = tempfile::tempdir().unwrap();
+        let code_worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
+        let plan_path = ready_at(plan_worktree.path(), &["plan", "promote", "claim", "fork"]);
+        let target = code_worktree.path().join("src").join("main.rs");
+        let inputs = vec![target.to_string_lossy().into_owned()];
+
+        assert!(plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)).is_none());
     }
 }

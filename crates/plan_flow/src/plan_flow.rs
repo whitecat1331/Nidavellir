@@ -1185,24 +1185,30 @@ pub fn advance(
     Ok(())
 }
 
-/// Resolved setup byproducts the caller supplies so the transition into
-/// `implement` can be verified against reality rather than a typed string.
-/// `plan_flow` is pure — it cannot touch the filesystem, git, or the workstream
-/// ledger — so the caller resolves these three facts and passes them in.
+/// Resolved byproducts the caller supplies so a node's artifact can be verified
+/// against reality rather than a typed string. `plan_flow` is pure — it cannot
+/// touch the filesystem, git, or the workstream ledger — so the caller resolves
+/// these facts and passes them in.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct SetupReality {
+pub struct ArtifactReality {
     /// The plan file exists in the plans tree (`plan`/`promote`).
     pub plan_file_exists: bool,
     /// The claim exists in the workstream ledger (`claim`).
     pub claim_exists: bool,
     /// The fork branch is registered in the claim (`fork`).
     pub fork_exists: bool,
+    /// The `verify` gate log exists with a passing exit code.
+    pub verify_log_exists: bool,
+    /// The `compile` binary exists at the slot.
+    pub compile_artifact_exists: bool,
+    /// The `accept` report exists with a recorded result.
+    pub accept_report_exists: bool,
 }
 
 /// Layer A: refuse the transition into `implement` unless the setup nodes'
 /// byproducts are real. A non-empty artifact string no longer proves a setup
 /// node actually happened — the byproduct must exist on disk / in the ledger.
-pub fn verify_setup(reality: &SetupReality) -> Result<(), String> {
+pub fn verify_setup(reality: &ArtifactReality) -> Result<(), String> {
     let mut missing: Vec<&str> = Vec::new();
     if !reality.plan_file_exists {
         missing.push("plan file");
@@ -1223,11 +1229,27 @@ pub fn verify_setup(reality: &SetupReality) -> Result<(), String> {
     }
 }
 
+/// Layer C (author side): refuse a gate node whose byproduct does not exist. A
+/// shape-valid artifact (a non-empty string, a hex sha) no longer proves the
+/// gate ran — the byproduct must be real.
+pub fn verify_gates(node: &str, reality: &ArtifactReality) -> Result<(), String> {
+    let missing = match node {
+        "verify" if !reality.verify_log_exists => Some("a passing verify log"),
+        "compile" if !reality.compile_artifact_exists => Some("a built binary"),
+        "accept" if !reality.accept_report_exists => Some("a recorded accept report"),
+        _ => None,
+    };
+    match missing {
+        Some(byproduct) => Err(format!("{node} requires {byproduct}")),
+        None => Ok(()),
+    }
+}
+
 /// The reality-gated entry point for `advance`. Before delegating to the shape
-/// guard it verifies `implement`'s setup byproducts are real (Layer A) and that
-/// the node was `begin`d by the same executor with a byproduct that postdates
-/// the begin window (Layer B). The shape guard stays the single source of truth
-/// for route ordering and artifact shape.
+/// guard it verifies the node's byproducts are real (Layer A setup, Layer C
+/// gates) and that the node was `begin`d by the same executor with a byproduct
+/// that postdates the begin window (Layer B). The shape guard stays the single
+/// source of truth for route ordering and artifact shape.
 #[allow(clippy::too_many_arguments)]
 pub fn advance_with_reality(
     state: &mut GraphState,
@@ -1239,13 +1261,15 @@ pub fn advance_with_reality(
     cost: Option<NodeCost>,
     executor: Option<&str>,
     baseline: Option<&NodeBaseline>,
-    reality: &SetupReality,
+    reality: &ArtifactReality,
     artifact_at: Option<DateTime<Utc>>,
 ) -> Result<(), String> {
     // Layer A: the transition into `implement` needs real setup byproducts.
     if node == "implement" {
         verify_setup(reality)?;
     }
+    // Layer C (author side): a gate node needs a real byproduct, not a shape.
+    verify_gates(node, reality)?;
     // Layer B: a work node must be begun before it is advanced, by the same
     // executor, and its byproduct must postdate the begin window — closing the
     // one-pass backfill. Human gates are authorized via `resume`, not `begin`.
