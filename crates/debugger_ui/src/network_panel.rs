@@ -293,8 +293,11 @@ impl NetworkPanel {
         self.control = snapshot.control;
         self.requests = snapshot.requests;
         let visible = self.visible_requests(cx).len();
-        if visible != self.list_state.item_count() {
-            self.list_state.reset(visible);
+        let old_count = self.list_state.item_count();
+        if visible > old_count {
+            self.list_state.splice(old_count..old_count, visible - old_count);
+        } else if visible < old_count {
+            self.list_state.splice(visible..old_count, 0);
         }
         log::info!(
             "[network-panel] apply: session={} driven_by={} requests={} visible={} list_items={}",
