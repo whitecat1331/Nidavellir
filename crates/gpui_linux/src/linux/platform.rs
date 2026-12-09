@@ -793,9 +793,7 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
     fn add_recent_document(&self, _path: &Path) {}
 }
 
-async fn get_keyring(
-    keyring: &Arc<OnceCell<Arc<oo7::Keyring>>>,
-) -> Result<Arc<oo7::Keyring>> {
+async fn get_keyring(keyring: &Arc<OnceCell<Arc<oo7::Keyring>>>) -> Result<Arc<oo7::Keyring>> {
     let keyring = keyring
         .get_or_try_init(|| async {
             oo7::Keyring::new()
