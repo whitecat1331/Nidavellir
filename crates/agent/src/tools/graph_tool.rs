@@ -548,8 +548,7 @@ fn compute_artifact_reality(
     // structured verdict written by a non-author identity (a JSON verdict with
     // a `provenance` field).
     let verify_vm_written = node == "verify"
-        && std::fs::read_to_string(artifact)
-            .is_ok_and(|content| content.contains("VERIFY_EXIT 0"));
+        && std::fs::read_to_string(artifact).is_ok_and(|content| content.contains("VERIFY_EXIT 0"));
     let accept_provenance = if node == "accept" {
         std::fs::read_to_string(artifact)
             .ok()
