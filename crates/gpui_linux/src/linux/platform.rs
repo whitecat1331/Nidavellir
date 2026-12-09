@@ -4,6 +4,8 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+
+use smol::lock::OnceCell;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use std::{
     ffi::OsString,
@@ -133,6 +135,7 @@ pub(crate) struct LinuxCommon {
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
     pub(crate) menus: Vec<OwnedMenu>,
+    keyring: Arc<OnceCell<Arc<oo7::Keyring>>>,
     app_name: Option<String>,
     system_notifications: crate::linux::system_notifications::SystemNotificationState,
     #[cfg_attr(
@@ -175,6 +178,7 @@ impl LinuxCommon {
             callbacks,
             signal,
             menus: Vec::new(),
+            keyring: Arc::new(OnceCell::new()),
             app_name: None,
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
             ),
@@ -693,8 +697,9 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         let url = url.to_string();
         let username = username.to_string();
         let password = password.to_vec();
+        let keyring = self.inner.with_common(|common| common.keyring.clone());
         self.background_executor().spawn(async move {
-            let keyring = oo7::Keyring::new().await?;
+            let keyring = get_keyring(&keyring).await?;
             keyring.unlock().await?;
             keyring
                 .create_item(
@@ -710,8 +715,9 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
 
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         let url = url.to_string();
+        let keyring = self.inner.with_common(|common| common.keyring.clone());
         self.background_executor().spawn(async move {
-            let keyring = oo7::Keyring::new().await?;
+            let keyring = get_keyring(&keyring).await?;
             keyring.unlock().await?;
 
             let items = keyring.search_items(&vec![("url", &url)]).await?;
@@ -738,8 +744,9 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
 
     fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
         let url = url.to_string();
+        let keyring = self.inner.with_common(|common| common.keyring.clone());
         self.background_executor().spawn(async move {
-            let keyring = oo7::Keyring::new().await?;
+            let keyring = get_keyring(&keyring).await?;
             keyring.unlock().await?;
 
             let items = keyring.search_items(&vec![("url", &url)]).await?;
@@ -784,6 +791,20 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
     }
 
     fn add_recent_document(&self, _path: &Path) {}
+}
+
+async fn get_keyring(
+    keyring: &Arc<OnceCell<Arc<oo7::Keyring>>>,
+) -> Result<Arc<oo7::Keyring>> {
+    let keyring = keyring
+        .get_or_try_init(|| async {
+            oo7::Keyring::new()
+                .await
+                .map(Arc::new)
+                .context("failed to initialize keyring")
+        })
+        .await?;
+    Ok(Arc::clone(keyring))
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
