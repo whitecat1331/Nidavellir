@@ -151,9 +151,9 @@ pub use plan_flow::{
     CostBudget, DEBUGGER_SCOPE, DoneEntry, FAST_PATH_THRESHOLD_TOKENS, FailureRecord,
     GATE_FAILURE_STREAK, GATE_NODES, GraphState, HUMAN_GATES, MIN_BASELINE_SAMPLES, NodeBaseline,
     NodeCost, OUTPUT_DECLINE_PERCENT, PROVISIONAL_P90_TOKENS, RETRY_BUDGET, ROUTE, STALL_SECONDS,
-    advance, begin, brief_for, burn_warnings, coordinate, derive_next, heartbeat, is_human_gate,
-    next_decision_node, next_ready, parse_time, prereqs, resume, retry_candidate, spent_tokens,
-    validate_artifact,
+    SetupReality, advance, advance_with_reality, begin, brief_for, burn_warnings, coordinate,
+    derive_next, heartbeat, is_human_gate, next_decision_node, next_ready, parse_time, prereqs,
+    resume, retry_candidate, spent_tokens, validate_artifact, verify_setup,
 };
 
 pub struct GraphTool {
@@ -428,6 +428,85 @@ fn plan_id_from_progress_path(path: &Path) -> String {
     stem.to_ascii_lowercase().replace('_', "-")
 }
 
+/// The plan file a `progress.json` belongs to: the same directory, with the
+/// `.progress.json` suffix swapped for `.md`.
+fn plan_file_path(progress_path: &Path) -> PathBuf {
+    let name = progress_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".progress.json").unwrap_or(name);
+    progress_path.with_file_name(format!("{stem}.md"))
+}
+
+/// The workstream ledger's claims, found by walking up from `progress_path` to
+/// the harness root that holds `WORKSTREAMS.json`. `None` when it is absent or
+/// unparseable — a setup byproduct that cannot be proven is treated as missing.
+#[derive(Deserialize)]
+struct WorkstreamsFile {
+    #[serde(default)]
+    claims: Vec<ClaimRecord>,
+}
+
+#[derive(Deserialize)]
+struct ClaimRecord {
+    id: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+fn load_claims(progress_path: &Path) -> Option<Vec<ClaimRecord>> {
+    for ancestor in progress_path.ancestors() {
+        let candidate = ancestor.join("WORKSTREAMS.json");
+        if candidate.is_file() {
+            let text = std::fs::read_to_string(candidate).ok()?;
+            return serde_json::from_str::<WorkstreamsFile>(&text)
+                .ok()
+                .map(|file| file.claims);
+        }
+    }
+    None
+}
+
+/// Resolve the Layer A setup byproducts for an `advance`: the plan file (a
+/// sibling `.md`), the claim (an active `WORKSTREAMS.json` entry named by the
+/// `claim` node's artifact), and the fork (that claim's registered branch
+/// matching the `fork` node's artifact).
+fn compute_setup_reality(progress_path: &Path, state: &GraphState) -> SetupReality {
+    let plan_file_exists = plan_file_path(progress_path).is_file();
+    let claim_id = state
+        .done
+        .iter()
+        .find(|entry| entry.node == "claim")
+        .map(|entry| entry.artifact.as_str());
+    let fork_branch = state
+        .done
+        .iter()
+        .find(|entry| entry.node == "fork")
+        .map(|entry| entry.artifact.as_str());
+    let matched = claim_id.and_then(|id| {
+        load_claims(progress_path).and_then(|claims| {
+            claims
+                .into_iter()
+                .find(|claim| claim.id.as_str() == id && claim.status == "active")
+        })
+    });
+    let (claim_exists, fork_exists) = match matched {
+        Some(claim) => (
+            true,
+            fork_branch.is_some_and(|branch| claim.branch.as_deref() == Some(branch)),
+        ),
+        None => (false, false),
+    };
+    SetupReality {
+        plan_file_exists,
+        claim_exists,
+        fork_exists,
+    }
+}
+
 fn run_operation(
     input: GraphToolInput,
     path: PathBuf,
@@ -479,7 +558,8 @@ fn run_operation(
             })?;
             let artifact = input.artifact.unwrap_or_default();
             let mut state = load_state(&path)?;
-            advance(
+            let reality = compute_setup_reality(&path, &state);
+            advance_with_reality(
                 &mut state,
                 &node,
                 &artifact,
@@ -489,6 +569,7 @@ fn run_operation(
                 input.cost,
                 executor,
                 input.baseline.as_ref(),
+                &reality,
             )
             .map_err(|error| GraphToolOutput::Error { error })?;
             save_state(&path, &state)?;
@@ -1859,5 +1940,135 @@ mod tests {
         assert_eq!(plan_evidence.node, "plan");
         assert_eq!(plan_evidence.artifact_sha.as_deref(), Some("artifact"));
         assert_eq!(plan_evidence.gate_exit_code, Some(0));
+    }
+
+    fn setup_reality(
+        plan_file_exists: bool,
+        claim_exists: bool,
+        fork_exists: bool,
+    ) -> SetupReality {
+        SetupReality {
+            plan_file_exists,
+            claim_exists,
+            fork_exists,
+        }
+    }
+
+    fn advanced_through_setup(state: &mut GraphState) {
+        for node in ["plan", "promote", "claim", "fork"] {
+            step(state, node);
+        }
+    }
+
+    #[test]
+    fn implement_refused_without_plan_file() {
+        let mut state = fresh();
+        advanced_through_setup(&mut state);
+        let error = advance_with_reality(
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            &setup_reality(false, true, true),
+        )
+        .unwrap_err();
+        assert!(error.contains("plan file"), "error was: {error}");
+    }
+
+    #[test]
+    fn implement_refused_without_claim() {
+        let mut state = fresh();
+        advanced_through_setup(&mut state);
+        let error = advance_with_reality(
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            &setup_reality(true, false, true),
+        )
+        .unwrap_err();
+        assert!(error.contains("claim"), "error was: {error}");
+    }
+
+    #[test]
+    fn implement_refused_without_fork() {
+        let mut state = fresh();
+        advanced_through_setup(&mut state);
+        let error = advance_with_reality(
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            &setup_reality(true, true, false),
+        )
+        .unwrap_err();
+        assert!(error.contains("fork"), "error was: {error}");
+    }
+
+    #[test]
+    fn implement_advances_when_setup_is_real() {
+        let mut state = fresh();
+        advanced_through_setup(&mut state);
+        advance_with_reality(
+            &mut state,
+            "implement",
+            "artifact",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            &setup_reality(true, true, true),
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("implement"));
+    }
+
+    #[test]
+    fn setup_reality_resolves_plan_claim_and_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let plans = dir.path().join("plans").join("in-progress-plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        let progress = plans.join("PLAN.progress.json");
+        std::fs::write(plans.join("PLAN.md"), "plan").unwrap();
+        std::fs::write(
+            dir.path().join("WORKSTREAMS.json"),
+            r#"{"version":1,"claims":[{"id":"claim-1","status":"active","branch":"wip/slug"}]}"#,
+        )
+        .unwrap();
+
+        let mut state = fresh();
+        state.done = ["plan", "promote", "claim", "fork"]
+            .into_iter()
+            .map(done_entry)
+            .collect();
+        for entry in &mut state.done {
+            match entry.node.as_str() {
+                "claim" => entry.artifact = "claim-1".to_string(),
+                "fork" => entry.artifact = "wip/slug".to_string(),
+                _ => {}
+            }
+        }
+
+        let reality = compute_setup_reality(&progress, &state);
+        assert!(reality.plan_file_exists);
+        assert!(reality.claim_exists);
+        assert!(reality.fork_exists);
     }
 }

@@ -1185,6 +1185,77 @@ pub fn advance(
     Ok(())
 }
 
+/// Resolved setup byproducts the caller supplies so the transition into
+/// `implement` can be verified against reality rather than a typed string.
+/// `plan_flow` is pure — it cannot touch the filesystem, git, or the workstream
+/// ledger — so the caller resolves these three facts and passes them in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SetupReality {
+    /// The plan file exists in the plans tree (`plan`/`promote`).
+    pub plan_file_exists: bool,
+    /// The claim exists in the workstream ledger (`claim`).
+    pub claim_exists: bool,
+    /// The fork branch is registered in the claim (`fork`).
+    pub fork_exists: bool,
+}
+
+/// Layer A: refuse the transition into `implement` unless the setup nodes'
+/// byproducts are real. A non-empty artifact string no longer proves a setup
+/// node actually happened — the byproduct must exist on disk / in the ledger.
+pub fn verify_setup(reality: &SetupReality) -> Result<(), String> {
+    let mut missing: Vec<&str> = Vec::new();
+    if !reality.plan_file_exists {
+        missing.push("plan file");
+    }
+    if !reality.claim_exists {
+        missing.push("claim");
+    }
+    if !reality.fork_exists {
+        missing.push("fork");
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "implement refused — setup byproducts missing: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// The reality-gated entry point for `advance`. Before delegating to the shape
+/// guard, it verifies `implement`'s setup byproducts are real (Layer A). Every
+/// other node passes through unchanged, so the shape guard stays the single
+/// source of truth for route ordering and artifact shape.
+#[allow(clippy::too_many_arguments)]
+pub fn advance_with_reality(
+    state: &mut GraphState,
+    node: &str,
+    artifact: &str,
+    protected: bool,
+    failed: bool,
+    failure: Option<FailureRecord>,
+    cost: Option<NodeCost>,
+    executor: Option<&str>,
+    baseline: Option<&NodeBaseline>,
+    reality: &SetupReality,
+) -> Result<(), String> {
+    if node == "implement" {
+        verify_setup(reality)?;
+    }
+    advance(
+        state,
+        node,
+        artifact,
+        protected,
+        failed,
+        failure,
+        cost,
+        executor,
+        baseline,
+    )
+}
+
 /// Read a plan's `progress.json`. The error text is the caller-facing message.
 pub fn load_state(path: &Path) -> Result<GraphState, String> {
     let content = std::fs::read_to_string(path)
