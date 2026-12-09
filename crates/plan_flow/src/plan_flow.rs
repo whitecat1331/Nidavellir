@@ -1244,15 +1244,7 @@ pub fn advance_with_reality(
         verify_setup(reality)?;
     }
     advance(
-        state,
-        node,
-        artifact,
-        protected,
-        failed,
-        failure,
-        cost,
-        executor,
-        baseline,
+        state, node, artifact, protected, failed, failure, cost, executor, baseline,
     )
 }
 
