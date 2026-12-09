@@ -2708,7 +2708,12 @@ mod tests {
     #[test]
     fn edit_refused_on_feature() {
         let plan_worktree = tempfile::tempdir().unwrap();
-        write_claim_ledger(plan_worktree.path(), "claim-a", "wip/foo", r#"{"crates":["agent"]}"#);
+        write_claim_ledger(
+            plan_worktree.path(),
+            "claim-a",
+            "wip/foo",
+            r#"{"crates":["agent"]}"#,
+        );
         let plan_path = ready_at_implement_with_claim(plan_worktree.path(), "claim-a");
         let code_worktree = code_worktree_on("feature");
         let target = code_worktree
@@ -2728,7 +2733,12 @@ mod tests {
     #[test]
     fn edit_refused_on_foreign_wip_branch() {
         let plan_worktree = tempfile::tempdir().unwrap();
-        write_claim_ledger(plan_worktree.path(), "claim-a", "wip/foo", r#"{"crates":["agent"]}"#);
+        write_claim_ledger(
+            plan_worktree.path(),
+            "claim-a",
+            "wip/foo",
+            r#"{"crates":["agent"]}"#,
+        );
         let plan_path = ready_at_implement_with_claim(plan_worktree.path(), "claim-a");
         let code_worktree = code_worktree_on("wip/other");
         let target = code_worktree
@@ -2748,7 +2758,12 @@ mod tests {
     #[test]
     fn edit_refused_outside_claim() {
         let plan_worktree = tempfile::tempdir().unwrap();
-        write_claim_ledger(plan_worktree.path(), "claim-a", "wip/foo", r#"{"crates":["agent"]}"#);
+        write_claim_ledger(
+            plan_worktree.path(),
+            "claim-a",
+            "wip/foo",
+            r#"{"crates":["agent"]}"#,
+        );
         let plan_path = ready_at_implement_with_claim(plan_worktree.path(), "claim-a");
         let code_worktree = code_worktree_on("wip/foo");
         let target = code_worktree
@@ -2768,7 +2783,12 @@ mod tests {
     #[test]
     fn edit_allowed_on_own_wip_branch_within_claim() {
         let plan_worktree = tempfile::tempdir().unwrap();
-        write_claim_ledger(plan_worktree.path(), "claim-a", "wip/foo", r#"{"crates":["agent"]}"#);
+        write_claim_ledger(
+            plan_worktree.path(),
+            "claim-a",
+            "wip/foo",
+            r#"{"crates":["agent"]}"#,
+        );
         let plan_path = ready_at_implement_with_claim(plan_worktree.path(), "claim-a");
         let code_worktree = code_worktree_on("wip/foo");
         let target = code_worktree
