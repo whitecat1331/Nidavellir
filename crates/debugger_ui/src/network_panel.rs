@@ -295,7 +295,8 @@ impl NetworkPanel {
         let visible = self.visible_requests(cx).len();
         let old_count = self.list_state.item_count();
         if visible > old_count {
-            self.list_state.splice(old_count..old_count, visible - old_count);
+            self.list_state
+                .splice(old_count..old_count, visible - old_count);
         } else if visible < old_count {
             self.list_state.splice(visible..old_count, 0);
         }
