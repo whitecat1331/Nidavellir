@@ -2622,6 +2622,18 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn plan_gate_allows_wip_branch_push() {
+        let worktree = tempfile::tempdir().unwrap();
+        let plan_path = ready_at_verify_progress(worktree.path());
+        let inputs =
+            vec!["operation:push ref:wip/graph-gate-push-fix protected:false".to_string()];
+
+        // A wip/<slug> push is the remote compiler's build-enabling fetch, not a
+        // source mutation, so the gate falls through even while `verify` is ready.
+        assert!(plan_gate("git", acp::ToolKind::Execute, &inputs, Some(&plan_path)).is_none());
+    }
+
     fn ready_at(worktree: &Path, done: &[&str]) -> String {
         std::fs::create_dir_all(worktree.join(".git")).unwrap();
         let plan_dir = worktree.join("plans");

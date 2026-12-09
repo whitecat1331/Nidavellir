@@ -321,10 +321,21 @@ pub fn next_plan_node(plan_path: &str) -> Option<String> {
     next_decision_node(&state)
 }
 
-/// Tools that mutate source or working-tree state. The plan gate blocks these
-/// while a gate node is ready and unadvanced. `git` is matched by operation
-/// instead, because its read-only operations must stay available.
-const PLAN_GATED_GIT_OPERATIONS: &[&str] = &["commit", "merge", "push"];
+/// Git operations that mutate the working tree or the integration line. `git`
+/// is matched by operation because its kind is `Execute` regardless of read vs
+/// write; `push` is handled separately so a `wip/<slug>` push (the remote
+/// compiler's build-enabling fetch) is not gated.
+const PLAN_GATED_GIT_OPERATIONS: &[&str] = &["commit", "merge"];
+
+/// Whether a `git push` advances a protected ref. The git tool's permission
+/// input always carries `protected:<bool>` (computed by `is_protected_ref`), so
+/// a `push` with `protected:false` — a `wip/<slug>` branch, or a no-ref push —
+/// is the remote compiler's build-enabling fetch and must not be gated.
+fn push_targets_protected_ref(input: &str) -> bool {
+    !input
+        .split_whitespace()
+        .any(|field| field == "protected:false")
+}
 
 /// Whether this tool call is a mutation the plan gate covers. Source-mutating
 /// tools are caught by their `ToolKind` (`Edit`/`Delete`/`Move`); git is caught
@@ -338,11 +349,14 @@ pub fn gate_covers_tool(tool_name: &str, kind: acp::ToolKind, input_values: &[St
     }
     tool_name == "git"
         && input_values.first().is_some_and(|value| {
-            value.strip_prefix("operation:").is_some_and(|operation| {
-                PLAN_GATED_GIT_OPERATIONS
-                    .iter()
-                    .any(|gated| operation.starts_with(gated))
-            })
+            let Some(rest) = value.strip_prefix("operation:") else {
+                return false;
+            };
+            let operation = rest.split_whitespace().next().unwrap_or_default();
+            if PLAN_GATED_GIT_OPERATIONS.contains(&operation) {
+                return true;
+            }
+            operation == "push" && push_targets_protected_ref(rest)
         })
 }
 
@@ -1039,6 +1053,26 @@ mod tests {
             "git",
             acp::ToolKind::Execute,
             &input("operation:push")
+        ));
+        assert!(gate_covers_tool(
+            "git",
+            acp::ToolKind::Execute,
+            &input("operation:push ref:feature protected:true")
+        ));
+        assert!(gate_covers_tool(
+            "git",
+            acp::ToolKind::Execute,
+            &input("operation:push protected:true")
+        ));
+        assert!(!gate_covers_tool(
+            "git",
+            acp::ToolKind::Execute,
+            &input("operation:push ref:wip/network-panel-scroll protected:false")
+        ));
+        assert!(!gate_covers_tool(
+            "git",
+            acp::ToolKind::Execute,
+            &input("operation:push remote:origin protected:false")
         ));
 
         assert!(!gate_covers_tool(
