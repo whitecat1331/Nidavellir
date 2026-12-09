@@ -858,9 +858,7 @@ pub fn coordinate(state: &mut GraphState, ask: bool, now: DateTime<Utc>) -> Deci
             state,
             Some(node.to_string()),
             Some("human_gate"),
-            format!(
-                "{node} is a human gate — automatic traversal halts; authorize it out-of-band"
-            ),
+            format!("{node} is a human gate — automatic traversal halts; authorize it out-of-band"),
         );
     }
 

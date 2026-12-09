@@ -298,7 +298,9 @@ pub fn plan_state_banner(path: Option<&str>) -> Option<String> {
     let next = next_decision_node(&state)?;
     let status = if let Some(blocker) = &state.blocker {
         if blocker.edge == "human_gate" {
-            Some("a human gate is waiting for authorization — pause and ask; the human records it out-of-band")
+            Some(
+                "a human gate is waiting for authorization — pause and ask; the human records it out-of-band",
+            )
         } else {
             Some("blocked — `graph resume` with the human's decision")
         }
@@ -1379,7 +1381,14 @@ mod tests {
     fn advance_consumes_human_authorization_once() {
         let mut state = fresh();
         for node in [
-            "plan", "promote", "claim", "fork", "implement", "verify", "compile", "accept",
+            "plan",
+            "promote",
+            "claim",
+            "fork",
+            "implement",
+            "verify",
+            "compile",
+            "accept",
         ] {
             step(&mut state, node);
         }
@@ -1402,7 +1411,14 @@ mod tests {
     fn resume_does_not_mint_human_gate_authorization() {
         let mut state = fresh();
         for node in [
-            "plan", "promote", "claim", "fork", "implement", "verify", "compile", "accept",
+            "plan",
+            "promote",
+            "claim",
+            "fork",
+            "implement",
+            "verify",
+            "compile",
+            "accept",
         ] {
             step(&mut state, node);
         }
