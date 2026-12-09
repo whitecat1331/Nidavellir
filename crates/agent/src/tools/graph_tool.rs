@@ -507,6 +507,14 @@ fn compute_setup_reality(progress_path: &Path, state: &GraphState) -> SetupReali
     }
 }
 
+/// Best-effort timestamp for a path-shaped artifact: the file's mtime. Sha
+/// artifacts (compile/merge/release) return `None` — their reality is checked
+/// by the commit itself, not by a file's mtime.
+fn artifact_timestamp(artifact: &str) -> Option<chrono::DateTime<Utc>> {
+    let modified = std::fs::metadata(artifact).ok()?.modified().ok()?;
+    Some(chrono::DateTime::<Utc>::from(modified))
+}
+
 fn run_operation(
     input: GraphToolInput,
     path: PathBuf,
@@ -559,6 +567,7 @@ fn run_operation(
             let artifact = input.artifact.unwrap_or_default();
             let mut state = load_state(&path)?;
             let reality = compute_setup_reality(&path, &state);
+            let artifact_at = artifact_timestamp(&artifact);
             advance_with_reality(
                 &mut state,
                 &node,
@@ -570,6 +579,7 @@ fn run_operation(
                 executor,
                 input.baseline.as_ref(),
                 &reality,
+                artifact_at,
             )
             .map_err(|error| GraphToolOutput::Error { error })?;
             save_state(&path, &state)?;
@@ -1942,6 +1952,8 @@ mod tests {
         assert_eq!(plan_evidence.gate_exit_code, Some(0));
     }
 
+    const EXECUTOR: &str = "executor";
+
     fn setup_reality(
         plan_file_exists: bool,
         claim_exists: bool,
@@ -1960,21 +1972,18 @@ mod tests {
         }
     }
 
+    fn begin_node(state: &mut GraphState, node: &str, at_seconds: i64) {
+        begin(state, node, EXECUTOR, at(at_seconds)).unwrap();
+    }
+
     #[test]
     fn implement_refused_without_plan_file() {
         let mut state = fresh();
         advanced_through_setup(&mut state);
+        begin_node(&mut state, "implement", 0);
         let error = advance_with_reality(
-            &mut state,
-            "implement",
-            "artifact",
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
-            &setup_reality(false, true, true),
+            &mut state, "implement", "artifact", false, false, None, None, Some(EXECUTOR), None,
+            &setup_reality(false, true, true), None,
         )
         .unwrap_err();
         assert!(error.contains("plan file"), "error was: {error}");
@@ -1984,17 +1993,10 @@ mod tests {
     fn implement_refused_without_claim() {
         let mut state = fresh();
         advanced_through_setup(&mut state);
+        begin_node(&mut state, "implement", 0);
         let error = advance_with_reality(
-            &mut state,
-            "implement",
-            "artifact",
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
-            &setup_reality(true, false, true),
+            &mut state, "implement", "artifact", false, false, None, None, Some(EXECUTOR), None,
+            &setup_reality(true, false, true), None,
         )
         .unwrap_err();
         assert!(error.contains("claim"), "error was: {error}");
@@ -2004,17 +2006,10 @@ mod tests {
     fn implement_refused_without_fork() {
         let mut state = fresh();
         advanced_through_setup(&mut state);
+        begin_node(&mut state, "implement", 0);
         let error = advance_with_reality(
-            &mut state,
-            "implement",
-            "artifact",
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
-            &setup_reality(true, true, false),
+            &mut state, "implement", "artifact", false, false, None, None, Some(EXECUTOR), None,
+            &setup_reality(true, true, false), None,
         )
         .unwrap_err();
         assert!(error.contains("fork"), "error was: {error}");
@@ -2024,17 +2019,10 @@ mod tests {
     fn implement_advances_when_setup_is_real() {
         let mut state = fresh();
         advanced_through_setup(&mut state);
+        begin_node(&mut state, "implement", 0);
         advance_with_reality(
-            &mut state,
-            "implement",
-            "artifact",
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
-            &setup_reality(true, true, true),
+            &mut state, "implement", "artifact", false, false, None, None, Some(EXECUTOR), None,
+            &setup_reality(true, true, true), None,
         )
         .unwrap();
         assert_eq!(state.current.as_deref(), Some("implement"));
@@ -2070,5 +2058,52 @@ mod tests {
         assert!(reality.plan_file_exists);
         assert!(reality.claim_exists);
         assert!(reality.fork_exists);
+    }
+
+    #[test]
+    fn advance_without_begin_is_refused() {
+        let mut state = fresh();
+        let error = advance_with_reality(
+            &mut state, "plan", "artifact", false, false, None, None, Some(EXECUTOR), None,
+            &setup_reality(true, true, true), None,
+        )
+        .unwrap_err();
+        assert!(error.contains("begin"), "error was: {error}");
+    }
+
+    #[test]
+    fn advance_by_different_executor_is_refused() {
+        let mut state = fresh();
+        begin_node(&mut state, "plan", 0);
+        let error = advance_with_reality(
+            &mut state, "plan", "artifact", false, false, None, None, Some("other"), None,
+            &setup_reality(true, true, true), None,
+        )
+        .unwrap_err();
+        assert!(error.contains("executor"), "error was: {error}");
+    }
+
+    #[test]
+    fn stale_artifact_is_refused() {
+        let mut state = fresh();
+        begin_node(&mut state, "plan", 10);
+        let error = advance_with_reality(
+            &mut state, "plan", "artifact", false, false, None, None, Some(EXECUTOR), None,
+            &setup_reality(true, true, true), Some(at(5)),
+        )
+        .unwrap_err();
+        assert!(error.contains("predates"), "error was: {error}");
+    }
+
+    #[test]
+    fn advance_after_begin_succeeds() {
+        let mut state = fresh();
+        begin_node(&mut state, "plan", 0);
+        advance_with_reality(
+            &mut state, "plan", "artifact", false, false, None, None, Some(EXECUTOR), None,
+            &setup_reality(true, true, true), Some(at(5)),
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("plan"));
     }
 }

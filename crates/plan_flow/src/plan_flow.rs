@@ -1224,9 +1224,10 @@ pub fn verify_setup(reality: &SetupReality) -> Result<(), String> {
 }
 
 /// The reality-gated entry point for `advance`. Before delegating to the shape
-/// guard, it verifies `implement`'s setup byproducts are real (Layer A). Every
-/// other node passes through unchanged, so the shape guard stays the single
-/// source of truth for route ordering and artifact shape.
+/// guard it verifies `implement`'s setup byproducts are real (Layer A) and that
+/// the node was `begin`d by the same executor with a byproduct that postdates
+/// the begin window (Layer B). The shape guard stays the single source of truth
+/// for route ordering and artifact shape.
 #[allow(clippy::too_many_arguments)]
 pub fn advance_with_reality(
     state: &mut GraphState,
@@ -1239,9 +1240,43 @@ pub fn advance_with_reality(
     executor: Option<&str>,
     baseline: Option<&NodeBaseline>,
     reality: &SetupReality,
+    artifact_at: Option<DateTime<Utc>>,
 ) -> Result<(), String> {
+    // Layer A: the transition into `implement` needs real setup byproducts.
     if node == "implement" {
         verify_setup(reality)?;
+    }
+    // Layer B: a work node must be begun before it is advanced, by the same
+    // executor, and its byproduct must postdate the begin window — closing the
+    // one-pass backfill. Human gates are authorized via `resume`, not `begin`.
+    if !is_human_gate(node) {
+        let active = state
+            .active
+            .as_ref()
+            .ok_or_else(|| format!("{node} requires `begin` before `advance`"))?;
+        if active.node != node {
+            return Err(format!(
+                "{node} cannot advance while {} is active ({})",
+                active.node, active.executor
+            ));
+        }
+        if let Some(executor) = executor {
+            if executor != active.executor.as_str() {
+                return Err(format!(
+                    "{node} was begun by {} but advanced by {executor}",
+                    active.executor
+                ));
+            }
+        }
+        if let Some(artifact_at) = artifact_at {
+            if let Some(started_at) = parse_time(&active.started_at) {
+                if artifact_at < started_at {
+                    return Err(format!(
+                        "{node}'s byproduct predates its begin window ({artifact_at} < {started_at})"
+                    ));
+                }
+            }
+        }
     }
     advance(
         state, node, artifact, protected, failed, failure, cost, executor, baseline,
