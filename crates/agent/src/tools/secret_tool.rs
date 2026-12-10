@@ -479,20 +479,15 @@ async fn run_masked_prompt(
     let extra_env: Vec<acp::EnvVariable> = Vec::new();
     let command = match description {
         Some(description) => {
-            format!("secretsh {verb} {name} --description {}", shell_quote(description))
+            format!(
+                "secretsh {verb} {name} --description {}",
+                shell_quote(description)
+            )
         }
         None => format!("secretsh {verb} {name}"),
     };
     let terminal = environment
-        .create_terminal(
-            command,
-            extra_env,
-            None,
-            None,
-            None,
-            true,
-            cx,
-        )
+        .create_terminal(command, extra_env, None, None, None, true, cx)
         .await
         .map_err(|error| SecretToolOutput::Error {
             error: format!("Failed to start the secret prompt: {error:#}"),
