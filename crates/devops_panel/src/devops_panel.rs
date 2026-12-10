@@ -342,13 +342,16 @@ impl DevOpsPanel {
     }
 
     fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
+        let old_count = self.list_state.item_count();
         self.rows = build_rows(
             &self.node_reports,
             &self.vm_reports,
             &self.container_reports,
             &self.collapsed,
         );
-        self.list_state.reset(self.rows.len());
+        if self.rows.len() != old_count {
+            self.list_state.reset(self.rows.len());
+        }
         cx.notify();
     }
 

@@ -171,6 +171,16 @@ pub struct SubagentContext {
     pub depth: u8,
 }
 
+/// Whether `tool_name` may run under a role-scoped tool allowlist (plan 1.33
+/// Phase 6). `None` means no restriction (the thread inherits the full tool
+/// set); `Some(list)` restricts the thread to the listed tool names.
+fn tool_in_allowlist(allowlist: Option<&[String]>, tool_name: &str) -> bool {
+    match allowlist {
+        None => true,
+        Some(list) => list.iter().any(|name| name.as_str() == tool_name),
+    }
+}
+
 /// The ID of the user prompt that initiated a request.
 ///
 /// This equates to the user physically submitting a message to the model (e.g., by pressing the Enter key).
@@ -848,6 +858,7 @@ pub trait ThreadEnvironment {
         &self,
         label: String,
         model: Option<AgentModelId>,
+        tools: Option<Vec<String>>,
         cx: &mut App,
     ) -> Result<Rc<dyn SubagentHandle>>;
 
@@ -1454,6 +1465,10 @@ pub struct Thread {
     plan_path: Option<String>,
     /// Whether this thread is the plan's persistent driver thread (D15).
     driver: bool,
+    /// Role-scoped tool allowlist for a subagent (plan 1.33 Phase 6). When set,
+    /// only the listed tools may be invoked; anything else is refused. Set at
+    /// spawn and not persisted — a reloaded subagent is unrestricted.
+    tool_allowlist: Option<Vec<String>>,
     /// Whether `graph coordinate`/`read` has run this turn, satisfying the
     /// mutation turnstile (plan 1.33 Phase 6). Reset at the start of each turn.
     graph_consulted_this_turn: bool,
@@ -1629,6 +1644,7 @@ impl Thread {
             rea_mode: Self::rea_mode_from_environment(),
             plan_path: None,
             driver: false,
+            tool_allowlist: None,
             graph_consulted_this_turn: false,
             rea_server: None,
             rea_tools: BTreeMap::default(),
@@ -2033,6 +2049,7 @@ impl Thread {
             rea_mode,
             plan_path: db_thread.plan_path,
             driver: db_thread.driver,
+            tool_allowlist: None,
             graph_consulted_this_turn: false,
             rea_server: None,
             rea_tools: BTreeMap::default(),
@@ -2564,6 +2581,11 @@ impl Thread {
         }
         self.driver = driver;
         cx.notify();
+    }
+
+    /// Restrict this subagent to the listed tool names (plan 1.33 Phase 6).
+    pub fn set_tool_allowlist(&mut self, tools: Option<Vec<String>>) {
+        self.tool_allowlist = tools;
     }
 
     /// Records that the graph was consulted (`graph read`/`coordinate`) this
@@ -4529,6 +4551,22 @@ impl Thread {
                     tool_name,
                     is_error: true,
                     content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
+                    output: None,
+                },
+            ));
+        }
+
+        // Role-scoped allowlist (plan 1.33 Phase 6): a subagent restricted to a
+        // role's tools may not invoke anything outside that set.
+        if !tool_in_allowlist(self.tool_allowlist.as_deref(), tool_name.as_ref()) {
+            let message = format!("`{tool_name}` is not in this subagent's role allowlist");
+            return Task::ready((
+                owning_message_ix,
+                LanguageModelToolResult {
+                    tool_use_id,
+                    tool_name,
+                    is_error: true,
+                    content: vec![LanguageModelToolResultContent::Text(Arc::from(message))],
                     output: None,
                 },
             ));
@@ -8988,6 +9026,16 @@ mod tests {
             error_message.contains("missing field"),
             "expected the deserialization error to surface, got: {error_message}"
         );
+    }
+
+    #[test]
+    fn tool_in_allowlist_restricts_to_listed_tools() {
+        let allowlist = Some(vec!["write_file".to_string(), "terminal".to_string()]);
+        assert!(tool_in_allowlist(allowlist.as_deref(), "write_file"));
+        assert!(tool_in_allowlist(allowlist.as_deref(), "terminal"));
+        assert!(!tool_in_allowlist(allowlist.as_deref(), "read_file"));
+        // No allowlist means unrestricted.
+        assert!(tool_in_allowlist(None, "read_file"));
     }
 
     // A message must never serialize an unpaired tool call or result. A result
