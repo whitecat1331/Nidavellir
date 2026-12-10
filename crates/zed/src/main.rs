@@ -664,6 +664,14 @@ fn main() {
         AppState::set_global(app_state.clone(), cx);
 
         auto_update::init(client.clone(), cx);
+        // Mark that this build started OK once the event loop begins pumping.
+        // The updater's watchdog clears this marker before launching a fresh
+        // binary and treats its absence (a crash during startup) as reason to
+        // roll back to the previous version.
+        cx.spawn(async move |_cx| {
+            auto_update::write_started_marker().log_err();
+        })
+        .detach();
         dap_adapters::init(cx);
         auto_update_ui::init(cx);
         reliability::init(client.clone(), app_state.workspace_store.clone(), cx);
