@@ -23,7 +23,7 @@ use crate::{AgentTool, ToolCallEventStream, ToolInput, ToolPermissionContext};
 /// structured input string
 /// (`operation:<verb> [ref:<ref>] [remote:<remote>] [tag:<tag>] protected:<bool>`),
 /// so "Always allow" decisions apply per operation and stick. Protected refs
-/// (`feature`, `dev`, `main`) always prompt; `reset`/`restore`/`rebase`/
+/// (`feature`, `main`) always prompt; `reset`/`restore`/`rebase`/
 /// `cherry-pick`/`revert` additionally prompt whenever the *current* branch
 /// is protected, because they are history-destructive.
 ///
@@ -391,11 +391,11 @@ impl RemoteSubcommand {
 }
 
 /// The workspace's protected refs. `feature` is included because the personal
-/// `AGENTS.md` gate covers merges to `feature` as well as `dev` and `main`.
-const PROTECTED_REFS: &[&str] = &["feature", "dev", "main"];
+/// `AGENTS.md` gate covers merges to `feature` as well as `main`.
+const PROTECTED_REFS: &[&str] = &["feature", "main"];
 
 /// Returns whether `reference` names a protected ref. A remote or qualified
-/// form (`origin/dev`, `refs/heads/main`) is protected on its bare name, and
+/// form (`origin/main`, `refs/heads/main`) is protected on its bare name, and
 /// matching is case-insensitive.
 pub fn is_protected_ref(reference: Option<&str>) -> bool {
     let Some(name) = reference.and_then(|reference| reference.rsplit('/').next()) else {
@@ -1209,8 +1209,8 @@ mod tests {
             "operation:merge ref:wip/foo protected:false"
         );
         assert_eq!(
-            git_permission_input("tag", None, None, Some("dev")),
-            "operation:tag tag:dev protected:true"
+            git_permission_input("tag", None, None, Some("main")),
+            "operation:tag tag:main protected:true"
         );
         assert_eq!(
             git_permission_input("commit", None, None, None),
@@ -1225,11 +1225,12 @@ mod tests {
     #[test]
     fn protected_ref_predicate_matches_final_component_case_insensitively() {
         assert!(is_protected_ref(Some("feature")));
-        assert!(is_protected_ref(Some("dev")));
         assert!(is_protected_ref(Some("main")));
-        assert!(is_protected_ref(Some("origin/dev")));
+        assert!(is_protected_ref(Some("origin/main")));
         assert!(is_protected_ref(Some("refs/heads/main")));
-        assert!(is_protected_ref(Some("DEV")));
+        assert!(is_protected_ref(Some("MAIN")));
+        assert!(!is_protected_ref(Some("dev")));
+        assert!(!is_protected_ref(Some("origin/dev")));
         assert!(!is_protected_ref(Some("wip/feature-tooling")));
         assert!(!is_protected_ref(Some("feature/span")));
         assert!(!is_protected_ref(Some("")));
@@ -1244,8 +1245,8 @@ mod tests {
     #[test]
     fn protected_ref_mutation_flags_named_refs() {
         assert_eq!(
-            mutation("git push origin dev", None),
-            Some(("push".to_string(), "dev".to_string()))
+            mutation("git push origin main", None),
+            Some(("push".to_string(), "main".to_string()))
         );
         assert_eq!(
             mutation("git push origin feature:main", None),
@@ -1260,9 +1261,11 @@ mod tests {
             Some(("switch".to_string(), "main".to_string()))
         );
         assert_eq!(
-            mutation("git branch -D dev", None),
-            Some(("branch".to_string(), "dev".to_string()))
+            mutation("git branch -D main", None),
+            Some(("branch".to_string(), "main".to_string()))
         );
+        // `dev` is no longer a protected ref.
+        assert_eq!(mutation("git push origin dev", None), None);
     }
 
     #[test]
@@ -1274,8 +1277,8 @@ mod tests {
             Some(("merge".to_string(), "feature".to_string()))
         );
         assert_eq!(
-            mutation("git commit", Some("dev")),
-            Some(("commit".to_string(), "dev".to_string()))
+            mutation("git commit", Some("main")),
+            Some(("commit".to_string(), "main".to_string()))
         );
         assert_eq!(
             mutation("git reset --hard HEAD", Some("main")),
@@ -1387,8 +1390,8 @@ mod tests {
             "operation:reset ref:feature protected:true"
         );
         assert_eq!(
-            current_branch_permission_input("restore", "dev"),
-            "operation:restore ref:dev protected:true"
+            current_branch_permission_input("restore", "main"),
+            "operation:restore ref:main protected:true"
         );
         assert_eq!(
             current_branch_permission_input("reset", "MAIN"),
@@ -1746,8 +1749,8 @@ mod tests {
             "operation:rebase ref:feature protected:true"
         );
         assert_eq!(
-            current_branch_permission_input("cherry-pick", "dev"),
-            "operation:cherry-pick ref:dev protected:true"
+            current_branch_permission_input("cherry-pick", "main"),
+            "operation:cherry-pick ref:main protected:true"
         );
         assert_eq!(
             current_branch_permission_input("revert", "wip/foo"),
@@ -1910,8 +1913,8 @@ mod tests {
         // The canonical permission input is unchanged; the protected-ref
         // predicate keys on the ref being deleted.
         assert_eq!(
-            git_permission_input("push", Some("origin/dev"), Some("origin"), None),
-            "operation:push ref:origin/dev remote:origin protected:true"
+            git_permission_input("push", Some("origin/main"), Some("origin"), None),
+            "operation:push ref:origin/main remote:origin protected:true"
         );
         assert_eq!(
             git_permission_input("push", Some("wip/foo"), Some("origin"), None),
@@ -2079,8 +2082,8 @@ mod tests {
 
         // Deleting a protected ref stays gated through the canonical input.
         assert_eq!(
-            git_permission_input("branch", Some("dev"), None, None),
-            "operation:branch ref:dev protected:true"
+            git_permission_input("branch", Some("main"), None, None),
+            "operation:branch ref:main protected:true"
         );
         assert_eq!(
             git_permission_input("status", None, None, None),
