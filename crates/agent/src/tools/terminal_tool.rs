@@ -456,6 +456,20 @@ async fn run_terminal_tool(
             ))
         })?;
 
+    // Shell-level protected-ref boundary: refuse a git mutation that would
+    // change a protected ref (feature/dev/main) rather than run it through a
+    // shell the plan gate and the git tool's prompt cannot see. Fail-closed:
+    // the agent is redirected to the native `git` tool, whose protected-ref
+    // prompt is informed and always-on.
+    let command_is_git = input.command.split_whitespace().next() == Some("git");
+    let current_branch = match (command_is_git, working_dir.as_deref()) {
+        (true, Some(directory)) => resolve_current_branch(directory, cx).await,
+        _ => None,
+    };
+    if let Some(refusal) = protected_ref_refusal(&input.command, current_branch.as_deref()) {
+        return Err(refusal);
+    }
+
     authorize.await.map_err(|e| e.to_string())?;
 
     let want_fs_write_all = sandboxing && sandbox_input.allow_fs_write_all == Some(true);
@@ -699,8 +713,18 @@ async fn run_terminal_tool(
                     .to_string(),
             );
         };
+        // The unsandboxed escape is how a shell writes Git metadata, so when
+        // the command also mentions a protected ref, name it in the approval
+        // prompt instead of a generic "runs outside the sandbox".
+        let reason = match protected_ref_hint(&input.command) {
+            Some(reference) => format!(
+                "{reason} — the command mentions the protected ref `{reference}`; confirm it \
+                 is not mutating feature/dev/main through a shell."
+            ),
+            None => reason.to_string(),
+        };
         let approve =
-            cx.update(|cx| event_stream.authorize_sandbox(request.clone(), reason.to_string(), cx));
+            cx.update(|cx| event_stream.authorize_sandbox(request.clone(), reason, cx));
         if let Err(error) = approve.await {
             if want_unsandboxed {
                 return Ok(format!(
@@ -1706,9 +1730,94 @@ fn resolve_cd_in_worktrees(
     })
 }
 
+/// Resolve the branch `HEAD` points at in `directory`, best-effort. A detached
+/// HEAD (git reports `HEAD`) resolves to `None` — there is no named branch to
+/// protect. A failure to resolve is also `None`: the named-ref half of the
+/// classifier still runs, only the head-sensitive half degrades.
+async fn resolve_current_branch(directory: &Path, cx: &mut AsyncApp) -> Option<String> {
+    let directory = directory.to_path_buf();
+    let output = cx
+        .background_spawn(async move {
+            util::command::new_command("git")
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .current_dir(directory)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_PAGER", "cat")
+                .output()
+                .await
+        })
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout);
+    let branch = branch.trim();
+    (branch != "HEAD" && !branch.is_empty()).then(|| branch.to_string())
+}
+
+/// The refusal message for a protected-ref git mutation, or `None` when the
+/// command is not one. Extracted so the boundary is unit-testable without the
+/// terminal tool's project/event-stream machinery.
+fn protected_ref_refusal(command: &str, current_branch: Option<&str>) -> Option<String> {
+    let mutation = crate::tools::git_tool::protected_ref_git_mutation(command, current_branch)?;
+    Some(format!(
+        "Refused: `{command}` would mutate the protected ref `{}`. Use the native `git` tool \
+         for this operation — it prompts for protected refs and runs the merge wall.",
+        mutation.reference
+    ))
+}
+
+/// A loose hint for the escalation prompt: whether the command mentions `git`
+/// and a protected ref anywhere in the string. The strict classifier only sees
+/// a plain `git <verb>` argv; this catches `sh -c "git merge feature"` and other
+/// indirection so the unsandboxed approval can name the risk. It only ever
+/// augments a prompt — never refuses on its own.
+fn protected_ref_hint(command: &str) -> Option<&'static str> {
+    const PROTECTED: &[&str] = &["feature", "dev", "main"];
+    let tokens: Vec<&str> = command
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '-'))
+        .collect();
+    if !tokens.iter().any(|token| *token == "git") {
+        return None;
+    }
+    PROTECTED
+        .iter()
+        .copied()
+        .find(|name| tokens.iter().any(|token| token == name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_ref_refusal_names_the_protected_ref() {
+        let refusal = protected_ref_refusal("git merge wip/foo", Some("feature")).unwrap();
+        assert!(refusal.contains("feature"), "refusal was: {refusal}");
+        assert!(refusal.contains("native `git` tool"), "refusal was: {refusal}");
+        assert_eq!(
+            protected_ref_refusal("git push origin wip/foo", Some("feature")),
+            None
+        );
+        assert_eq!(protected_ref_refusal("git status", Some("feature")), None);
+        assert_eq!(protected_ref_refusal("cargo build", None), None);
+    }
+
+    #[test]
+    fn protected_ref_hint_catches_indirection_but_not_unrelated_commands() {
+        assert_eq!(
+            protected_ref_hint("sh -c \"git merge feature\""),
+            Some("feature")
+        );
+        assert_eq!(
+            protected_ref_hint("cd /repo && git push origin dev"),
+            Some("dev")
+        );
+        assert_eq!(protected_ref_hint("git status"), None);
+        assert_eq!(protected_ref_hint("echo feature"), None);
+        assert_eq!(protected_ref_hint("git push origin wip/foo"), None);
+    }
 
     #[test]
     fn truncates_oversized_terminal_content() {
