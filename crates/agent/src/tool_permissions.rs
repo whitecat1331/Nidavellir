@@ -597,7 +597,11 @@ pub fn plan_gate(
         }
     }
     let next = crate::next_plan_node(plan_path)?;
-    if next != "implement" {
+    // Source/git mutations are frozen while a non-implement node is ready,
+    // except at the `merge`/`release` human gates, where the git merge/push
+    // into the protected ref is the node's action and the human's out-of-band
+    // authorization (plus merge-check + the protected-ref prompt) is the gate.
+    if !matches!(next.as_str(), "implement" | "merge" | "release") {
         return Some(ToolPermissionDecision::Deny(format!(
             "The dev-flow graph says the next step is `{next}`. Record it with `graph advance` \
              (or advance `implement` first to start editing) before changing files or git state."
@@ -2620,6 +2624,18 @@ mod tests {
             plan_gate("git", acp::ToolKind::Execute, &inputs, Some(&plan_path)),
             Some(ToolPermissionDecision::Deny(_))
         ));
+    }
+
+    #[test]
+    fn plan_gate_allows_merge_at_merge_node() {
+        let worktree = tempfile::tempdir().unwrap();
+        let plan_path = ready_at(
+            worktree.path(),
+            &["plan", "promote", "claim", "fork", "implement", "verify", "compile", "accept"],
+        );
+        let inputs = vec!["operation:merge ref:wip/foo protected:true".to_string()];
+
+        assert!(plan_gate("git", acp::ToolKind::Execute, &inputs, Some(&plan_path)).is_none());
     }
 
     fn ready_at(worktree: &Path, done: &[&str]) -> String {
