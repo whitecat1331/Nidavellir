@@ -1778,13 +1778,13 @@ fn protected_ref_hint(command: &str) -> Option<&'static str> {
     let tokens: Vec<&str> = command
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '-'))
         .collect();
-    if !tokens.iter().any(|token| *token == "git") {
+    if !tokens.contains(&"git") {
         return None;
     }
     PROTECTED
         .iter()
         .copied()
-        .find(|name| tokens.iter().any(|token| token == name))
+        .find(|name| tokens.contains(name))
 }
 
 #[cfg(test)]
