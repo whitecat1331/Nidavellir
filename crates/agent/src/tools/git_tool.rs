@@ -1103,6 +1103,11 @@ async fn run_git(args: &[String], directory: &Path) -> Result<String, String> {
         .env("GIT_EDITOR", "true")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
+        // Marks a git invocation that came from the native git tool (whose
+        // protected-ref prompt already gated it), so the pre-push hook can
+        // refuse a raw terminal push of a protected ref without blocking the
+        // release flow. Spoofable — reduce, not fix.
+        .env("ZED_GIT_TOOL", "1")
         .output()
         .await
         .map_err(|error| format!("Failed to run `git {}`: {error}", args.join(" ")))?;
