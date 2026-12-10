@@ -71,6 +71,9 @@ pub struct SecretToolInput {
     /// The secret name (store/run/delete/rotate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional purpose description stored alongside the secret (store/rotate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Program to run with the secret injected (run only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
@@ -175,7 +178,15 @@ async fn run_operation(
                     ),
                 });
             }
-            let message = run_masked_prompt("store", &name, environment, &event_stream, cx).await?;
+            let message = run_masked_prompt(
+                "store",
+                &name,
+                input.description.as_deref(),
+                environment,
+                &event_stream,
+                cx,
+            )
+            .await?;
             record_event(cx, &name, "store", &event_stream).await?;
             Ok(SecretToolOutput::Success { message })
         }
@@ -192,8 +203,15 @@ async fn run_operation(
                     error: format!("No secret named {name:?} is stored; use `store` first."),
                 });
             }
-            let message =
-                run_masked_prompt("rotate", &name, environment, &event_stream, cx).await?;
+            let message = run_masked_prompt(
+                "rotate",
+                &name,
+                input.description.as_deref(),
+                environment,
+                &event_stream,
+                cx,
+            )
+            .await?;
             record_event(cx, &name, "rotate", &event_stream).await?;
             Ok(SecretToolOutput::Success { message })
         }
@@ -287,7 +305,31 @@ fn validate_name(name: &str) -> Result<(), SecretToolOutput> {
     }
 }
 
+/// Single-quote a value for embedding in a `secretsh` shell command string.
+/// The description is user/model-supplied free text, so it cannot be
+/// interpolated raw.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 async fn list(cx: &mut AsyncApp) -> Result<SecretToolOutput, SecretToolOutput> {
+    let names = enumerated_names(cx).await?;
+    let mut entries = Vec::with_capacity(names.len());
+    for name in names {
+        let description = description_for(cx, &name).await?;
+        entries.push((name, description));
+    }
+    let message = if entries.is_empty() {
+        "no secrets are stored yet".to_string()
+    } else {
+        render_list(entries)
+    };
+    Ok(SecretToolOutput::Success { message })
+}
+
+/// The set of stored secret names, from the helper's true keyring enumeration
+/// when the platform supports it, otherwise from the audit-log registry.
+async fn enumerated_names(cx: &mut AsyncApp) -> Result<Vec<String>, SecretToolOutput> {
     // Prefer the helper's true keyring enumeration. Exit 3 means this platform
     // has no enumeration support yet; fall back to the audit-log registry.
     let enumerated = run_secretsh(cx, &["list"])
@@ -295,12 +337,13 @@ async fn list(cx: &mut AsyncApp) -> Result<SecretToolOutput, SecretToolOutput> {
         .map_err(|error| SecretToolOutput::Error { error })?;
     match enumerated.exit_code {
         Some(0) => {
-            let message = if enumerated.combined.is_empty() {
-                "no secrets are stored yet".to_string()
-            } else {
-                enumerated.combined
-            };
-            return Ok(SecretToolOutput::Success { message });
+            return Ok(enumerated
+                .combined
+                .lines()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .map(|line| line.to_string())
+                .collect());
         }
         Some(3) => {}
         _ => {
@@ -341,13 +384,36 @@ async fn list(cx: &mut AsyncApp) -> Result<SecretToolOutput, SecretToolOutput> {
         }
     }
     present.sort();
+    Ok(present)
+}
 
-    let message = if present.is_empty() {
-        "no secrets are stored yet".to_string()
-    } else {
-        present.join("\n")
-    };
-    Ok(SecretToolOutput::Success { message })
+/// Fetch a secret's stored description, if any. A missing or unreadable entry
+/// is not an error for listing — the bare name is rendered instead.
+async fn description_for(
+    cx: &mut AsyncApp,
+    name: &str,
+) -> Result<Option<String>, SecretToolOutput> {
+    let result = run_secretsh(cx, &["attributes", name])
+        .await
+        .map_err(|error| SecretToolOutput::Error { error })?;
+    if result.exit_code != Some(0) {
+        return Ok(None);
+    }
+    let description = result.combined.trim().to_string();
+    Ok((!description.is_empty()).then_some(description))
+}
+
+/// Render `name — description` for described secrets and the bare name
+/// otherwise, one per line.
+fn render_list(entries: Vec<(String, Option<String>)>) -> String {
+    entries
+        .into_iter()
+        .map(|(name, description)| match description {
+            Some(description) => format!("{name} — {description}"),
+            None => name,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 async fn connect_db(cx: &mut AsyncApp) -> Result<Arc<ThreadsDatabase>, SecretToolOutput> {
@@ -405,14 +471,21 @@ async fn authorize_run(
 async fn run_masked_prompt(
     verb: &str,
     name: &str,
+    description: Option<&str>,
     environment: Rc<dyn ThreadEnvironment>,
     event_stream: &ToolCallEventStream,
     cx: &mut AsyncApp,
 ) -> Result<String, SecretToolOutput> {
     let extra_env: Vec<acp::EnvVariable> = Vec::new();
+    let command = match description {
+        Some(description) => {
+            format!("secretsh {verb} {name} --description {}", shell_quote(description))
+        }
+        None => format!("secretsh {verb} {name}"),
+    };
     let terminal = environment
         .create_terminal(
-            format!("secretsh {verb} {name}"),
+            command,
             extra_env,
             None,
             None,
@@ -622,5 +695,27 @@ mod tests {
         })
         .await;
         assert_eq!(result, Ok(7u8));
+    }
+
+    #[test]
+    fn render_list_shows_description_when_present() {
+        let rendered = render_list(vec![
+            ("ci-signing".to_string(), Some("CI signing key".to_string())),
+            ("db-pass".to_string(), None),
+        ]);
+        assert_eq!(rendered, "ci-signing — CI signing key\ndb-pass");
+    }
+
+    #[test]
+    fn render_list_omits_separator_without_description() {
+        let rendered = render_list(vec![("db-pass".to_string(), None)]);
+        assert_eq!(rendered, "db-pass");
+    }
+
+    #[test]
+    fn shell_quote_wraps_and_escapes() {
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
     }
 }
