@@ -1329,22 +1329,21 @@ async fn install_release_linux(
     {
         std::os::unix::fs::symlink(Path::new(&versioned_name), &tmp_link)
             .context("failed to create update symlink")?;
+        fs::rename(&tmp_link, &current_link)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to re-point {} symlink at {}",
+                    current_link.display(),
+                    versioned_name
+                )
+            })?;
+        Ok(Some(current_link.join("libexec/zed-editor")))
     }
     #[cfg(not(unix))]
     {
-        anyhow::bail!("updates are not supported on this platform");
+        anyhow::bail!("updates are not supported on this platform")
     }
-    fs::rename(&tmp_link, &current_link)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to re-point {} symlink at {}",
-                current_link.display(),
-                versioned_name
-            )
-        })?;
-
-    Ok(Some(current_link.join("libexec/zed-editor")))
 }
 
 async fn install_release_macos(
