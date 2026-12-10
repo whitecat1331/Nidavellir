@@ -43,6 +43,7 @@ mod windows_impl {
     #[derive(Debug, PartialEq, Eq)]
     struct Args {
         launch: bool,
+        rollback: bool,
         launch_arguments: Vec<OsString>,
     }
 
@@ -67,6 +68,7 @@ mod windows_impl {
                 Some(hwnd),
                 args.launch,
                 &args.launch_arguments,
+                args.rollback,
             );
             tx.send(result).ok();
             unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_TERMINATE, WPARAM(0), LPARAM(0)) }.ok();
@@ -95,6 +97,7 @@ mod windows_impl {
     fn parse_args(input: impl IntoIterator<Item = OsString>) -> Args {
         let mut args = Args {
             launch: true,
+            rollback: false,
             launch_arguments: Vec::new(),
         };
 
@@ -105,6 +108,8 @@ mod windows_impl {
             } else if let Some(launch) = arg.to_str().and_then(|arg| arg.strip_prefix("--launch="))
             {
                 args.launch = launch != "false";
+            } else if arg == OsStr::new("--rollback") {
+                args.rollback = true;
             } else {
                 args.launch_arguments.push(arg);
             }

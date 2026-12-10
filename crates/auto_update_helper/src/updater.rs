@@ -161,6 +161,54 @@ impl Job {
             }),
         }
     }
+
+    /// Clears a previous rollback snapshot (a no-op rollback: the cleared
+    /// snapshot cannot be restored, but that is fine — it only needs to be
+    /// gone so the new snapshot can be staged).
+    pub fn clear_previous(filename: &'static Path) -> Self {
+        Job {
+            apply: Box::new(move |app_dir| {
+                let filename = app_dir.join(filename);
+                if let Err(error) = std::fs::remove_dir_all(&filename) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        log::warn!(
+                            "Failed to clear previous snapshot {}: {}",
+                            filename.display(),
+                            error
+                        );
+                    }
+                }
+                Ok(())
+            }),
+            rollback: Box::new(|_| Ok(())),
+        }
+    }
+
+    /// Restores a file from the previous-version snapshot, replacing whatever
+    /// is currently in place (the new version) so a rollback can swap back.
+    pub fn restore(from: &'static Path, to: &'static Path) -> Self {
+        Job {
+            apply: Box::new(move |app_dir| {
+                let from = app_dir.join(from);
+                let to = app_dir.join(to);
+                if !from.exists() {
+                    return Ok(());
+                }
+                match std::fs::remove_file(&to) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("failed to remove {}", to.display()))
+                    }
+                }
+                log::info!("Restoring file: {}->{}", from.display(), to.display());
+                std::fs::rename(&from, &to)
+                    .with_context(|| format!("failed to restore {}", from.display()))
+            }),
+            rollback: Box::new(|_| Ok(())),
+        }
+    }
 }
 
 #[cfg(not(test))]
@@ -169,6 +217,9 @@ pub(crate) static JOBS: LazyLock<[Job; 22]> = LazyLock::new(|| {
         Path::new(value)
     }
     [
+        // Clear the previous rollback snapshot before staging this one, so the
+        // `old\` dir always holds exactly one previous version.
+        Job::clear_previous(p("old")),
         // Move old files
         // Not deleting because installing new files can fail
         Job::mkdir(p("old")),
@@ -208,8 +259,7 @@ pub(crate) static JOBS: LazyLock<[Job; 22]> = LazyLock::new(|| {
         // Cleanup installer and updates folder
         Job::rmdir_nofail(p("updates")),
         Job::rmdir_nofail(p("install")),
-        // Cleanup old installation
-        Job::rmdir_nofail(p("old")),
+        // `old` is intentionally kept as the rollback snapshot.
     ]
 });
 
@@ -375,7 +425,20 @@ pub(crate) fn perform_update(
     hwnd: Option<isize>,
     launch: bool,
     launch_arguments: &[OsString],
+    rollback: bool,
 ) -> Result<()> {
+    if rollback {
+        perform_rollback(app_dir)?;
+        if launch {
+            #[allow(clippy::disallowed_methods, reason = "doesn't run in the main binary")]
+            zed_launch_command(app_dir, launch_arguments)
+                .spawn()
+                .context("Failed to launch Zed after rollback")?;
+        }
+        log::info!("Rollback completed successfully");
+        return Ok(());
+    }
+
     let hwnd = hwnd.map(|ptr| HWND(ptr as _));
 
     // Try to release file handles before starting the update
@@ -439,12 +502,89 @@ pub(crate) fn perform_update(
     }
 
     if launch {
-        #[allow(clippy::disallowed_methods, reason = "doesn't run in the main binary")]
-        let _child = zed_launch_command(app_dir, launch_arguments)
-            .spawn()
-            .context("Failed to launch Zed after update")?;
+        launch_and_watch(app_dir, launch_arguments)?;
     }
     log::info!("Update completed successfully");
+    Ok(())
+}
+
+const STARTUP_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(15);
+const STARTED_MARKER: &str = "update-started";
+
+pub(crate) static ROLLBACK_JOBS: LazyLock<[Job; 8]> = LazyLock::new(|| {
+    fn p(value: &str) -> &Path {
+        Path::new(value)
+    }
+    [
+        Job::restore(p("old\\Zed.exe"), p("Zed.exe")),
+        Job::restore(p("old\\bin\\Zed.exe"), p("bin\\Zed.exe")),
+        Job::restore(p("old\\bin\\zed"), p("bin\\zed")),
+        Job::restore(p("old\\OpenConsole.exe"), p("OpenConsole.exe")),
+        Job::restore(p("old\\x64\\OpenConsole.exe"), p("x64\\OpenConsole.exe")),
+        Job::restore(p("old\\arm64\\OpenConsole.exe"), p("arm64\\OpenConsole.exe")),
+        Job::restore(p("old\\conpty.dll"), p("conpty.dll")),
+        Job::rmdir_nofail(p("old")),
+    ]
+});
+
+pub(crate) fn perform_rollback(app_dir: &Path) -> Result<()> {
+    log::info!("Rolling back to the previous version");
+    for job in ROLLBACK_JOBS.iter() {
+        (job.apply)(app_dir)?;
+    }
+    log::info!("Rollback completed");
+    Ok(())
+}
+
+/// Launches the freshly installed binary and waits a short window for it to
+/// report that it started OK. A non-zero exit (or a timeout) is treated as a
+/// startup crash and rolls back to the previous version.
+fn launch_and_watch(app_dir: &Path, launch_arguments: &[OsString]) -> Result<()> {
+    let marker = app_dir.join(STARTED_MARKER);
+    if let Err(error) = std::fs::remove_file(&marker) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("Failed to clear started marker: {}", error);
+        }
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "doesn't run in the main binary")]
+    let mut child = zed_launch_command(app_dir, launch_arguments)
+        .spawn()
+        .context("Failed to launch Zed after update")?;
+
+    let deadline = Instant::now() + STARTUP_WATCHDOG_TIMEOUT;
+    loop {
+        if marker.exists() {
+            log::info!("New binary reported started OK");
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait().context("failed to wait on Zed")? {
+            log::error!("Zed exited during startup with status {:?}", status);
+            return rollback_and_relaunch(app_dir, launch_arguments);
+        }
+        if Instant::now() >= deadline {
+            log::warn!(
+                "New binary did not report started OK within {:?}",
+                STARTUP_WATCHDOG_TIMEOUT
+            );
+            if let Err(error) = child.kill() {
+                log::warn!("Failed to kill unresponsive Zed: {}", error);
+            }
+            if let Err(error) = child.wait() {
+                log::warn!("Failed to wait on killed Zed: {}", error);
+            }
+            return rollback_and_relaunch(app_dir, launch_arguments);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn rollback_and_relaunch(app_dir: &Path, launch_arguments: &[OsString]) -> Result<()> {
+    perform_rollback(app_dir)?;
+    #[allow(clippy::disallowed_methods, reason = "doesn't run in the main binary")]
+    zed_launch_command(app_dir, launch_arguments)
+        .spawn()
+        .context("Failed to relaunch Zed after rollback")?;
     Ok(())
 }
 
@@ -479,13 +619,13 @@ mod test {
     fn test_perform_update() {
         let app_dir = tempfile::tempdir().unwrap();
         let app_dir = app_dir.path();
-        assert!(perform_update(app_dir, None, false, &[]).is_ok());
+        assert!(perform_update(app_dir, None, false, &[], false).is_ok());
 
         let app_dir = tempfile::tempdir().unwrap();
         let app_dir = app_dir.path();
         // Simulate a timeout
         unsafe { std::env::set_var("ZED_AUTO_UPDATE", "err1") };
-        let ret = perform_update(app_dir, None, false, &[]);
+        let ret = perform_update(app_dir, None, false, &[], false);
         assert!(
             ret.is_err_and(|e| e.to_string().as_str() == "Autoupdate failed, nothing to rollback")
         );
@@ -494,7 +634,7 @@ mod test {
         let app_dir = app_dir.path();
         // Simulate a timeout
         unsafe { std::env::set_var("ZED_AUTO_UPDATE", "err2") };
-        let ret = perform_update(app_dir, None, false, &[]);
+        let ret = perform_update(app_dir, None, false, &[], false);
         assert!(
             ret.is_err_and(|e| e.to_string().as_str() == "Autoupdate failed, rollback successful")
         );
