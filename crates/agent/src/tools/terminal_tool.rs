@@ -457,7 +457,7 @@ async fn run_terminal_tool(
         })?;
 
     // Shell-level protected-ref boundary: refuse a git mutation that would
-    // change a protected ref (feature/dev/main) rather than run it through a
+    // change a protected ref (feature/main) rather than run it through a
     // shell the plan gate and the git tool's prompt cannot see. Fail-closed:
     // the agent is redirected to the native `git` tool, whose protected-ref
     // prompt is informed and always-on.
@@ -719,7 +719,7 @@ async fn run_terminal_tool(
         let reason = match protected_ref_hint(&input.command) {
             Some(reference) => format!(
                 "{reason} — the command mentions the protected ref `{reference}`; confirm it \
-                 is not mutating feature/dev/main through a shell."
+                 is not mutating feature/main through a shell."
             ),
             None => reason.to_string(),
         };
@@ -1774,7 +1774,7 @@ fn protected_ref_refusal(command: &str, current_branch: Option<&str>) -> Option<
 /// indirection so the unsandboxed approval can name the risk. It only ever
 /// augments a prompt — never refuses on its own.
 fn protected_ref_hint(command: &str) -> Option<&'static str> {
-    const PROTECTED: &[&str] = &["feature", "dev", "main"];
+    const PROTECTED: &[&str] = &["feature", "main"];
     let tokens: Vec<&str> = command
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '-'))
         .collect();
@@ -1811,8 +1811,8 @@ mod tests {
             Some("feature")
         );
         assert_eq!(
-            protected_ref_hint("cd /repo && git push origin dev"),
-            Some("dev")
+            protected_ref_hint("cd /repo && git push origin main"),
+            Some("main")
         );
         assert_eq!(protected_ref_hint("git status"), None);
         assert_eq!(protected_ref_hint("echo feature"), None);
