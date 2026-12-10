@@ -1292,12 +1292,14 @@ async fn install_release_linux(
         .unwrap_or(false);
     if !is_symlink && std::fs::metadata(&current_link).is_ok() {
         let migrated = prefix.join(format!("zed-{}{}.app", previous_version, suffix));
-        fs::rename(&current_link, &migrated).await.with_context(|| {
-            format!(
-                "failed to migrate existing install {:?} to versioned slot {:?}",
-                current_link, migrated
-            )
-        })?;
+        fs::rename(&current_link, &migrated)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to migrate existing install {:?} to versioned slot {:?}",
+                    current_link, migrated
+                )
+            })?;
     }
 
     // Move the freshly extracted app into its versioned slot. The previous
@@ -1307,12 +1309,14 @@ async fn install_release_linux(
     if std::fs::metadata(&versioned_dir).is_ok() {
         fs::remove_dir_all(&versioned_dir).await?;
     }
-    fs::rename(&extracted_app, &versioned_dir).await.with_context(|| {
-        format!(
-            "failed to move extracted app {:?} to versioned slot {:?}",
-            extracted_app, versioned_dir
-        )
-    })?;
+    fs::rename(&extracted_app, &versioned_dir)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to move extracted app {:?} to versioned slot {:?}",
+                extracted_app, versioned_dir
+            )
+        })?;
 
     // Atomically re-point the `zed.app` symlink at the new slot.
     let tmp_link = prefix.join(format!(".{}.tmp", app_folder_name));
@@ -1330,13 +1334,15 @@ async fn install_release_linux(
     {
         anyhow::bail!("updates are not supported on this platform");
     }
-    fs::rename(&tmp_link, &current_link).await.with_context(|| {
-        format!(
-            "failed to re-point {} symlink at {}",
-            current_link.display(),
-            versioned_name
-        )
-    })?;
+    fs::rename(&tmp_link, &current_link)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to re-point {} symlink at {}",
+                current_link.display(),
+                versioned_name
+            )
+        })?;
 
     Ok(Some(current_link.join("libexec/zed-editor")))
 }
