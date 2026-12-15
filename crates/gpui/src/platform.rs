@@ -15,6 +15,11 @@ mod threaded_dispatcher;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 mod test;
 
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+mod software_renderer;
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub use software_renderer::{SoftwareAtlas, SoftwareHeadlessRenderer};
+
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 mod visual_test;
 

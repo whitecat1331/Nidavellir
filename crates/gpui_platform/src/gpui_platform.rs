@@ -92,7 +92,7 @@ pub fn current_headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRende
 
     #[cfg(not(target_os = "macos"))]
     {
-        None
+        Some(Box::new(gpui::SoftwareHeadlessRenderer::new()))
     }
 }
 
