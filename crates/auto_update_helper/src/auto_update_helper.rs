@@ -2,8 +2,11 @@
 
 #[cfg(target_os = "windows")]
 mod dialog;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "windows")]
 mod updater;
+mod watchdog;
 
 #[cfg(target_os = "windows")]
 fn main() {
@@ -13,7 +16,15 @@ fn main() {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn main() {
+    if let Err(error) = linux::run() {
+        log::error!("Error: Zed update watchdog failed, {:?}", error);
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn main() {}
 
 #[cfg(target_os = "windows")]

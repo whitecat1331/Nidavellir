@@ -22,6 +22,10 @@ simplelog.workspace = true
 scopeguard = "1.2"
 windows.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 tempfile.workspace = true
 

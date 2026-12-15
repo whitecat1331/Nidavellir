@@ -135,6 +135,34 @@ pub fn started_marker_exists() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+pub struct LinuxRollbackContext {
+    pub new_binary: PathBuf,
+    pub previous_binary: PathBuf,
+    pub prefix: PathBuf,
+    pub current_link: PathBuf,
+    pub previous_slot: String,
+    pub marker: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+const ROLLBACK_CONTEXT_FILE: &str = "rollback.json";
+
+/// Records where the previous version lives so the cross-platform update helper
+/// can roll back a startup crash (Linux only; Windows keeps its own `old\`
+/// snapshot). Keep this shape in sync with `crates/auto_update_helper/src/linux.rs`.
+#[cfg(target_os = "linux")]
+fn write_linux_rollback_context(context: &LinuxRollbackContext) -> Result<()> {
+    let dir = update_state_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join(ROLLBACK_CONTEXT_FILE),
+        serde_json::to_string_pretty(context)?,
+    )?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct MissingDependencyError(String);
 
@@ -944,7 +972,17 @@ impl AutoUpdater {
         let new_binary_path = install_result
             .with_context(|| format!("Failed to install update at: {}", target_path.display()))?;
         if let Some(new_binary_path) = new_binary_path {
-            cx.update(|cx| cx.set_restart_path(new_binary_path));
+            // On Linux the restart runs through the cross-platform update
+            // helper, which launches the new binary and rolls back on a startup
+            // crash. The helper lives next to the new binary in `libexec/`.
+            #[cfg(target_os = "linux")]
+            let restart_path = new_binary_path
+                .parent()
+                .map(|parent| parent.join("auto_update_helper"))
+                .unwrap_or_else(|| new_binary_path.clone());
+            #[cfg(not(target_os = "linux"))]
+            let restart_path = new_binary_path;
+            cx.update(|cx| cx.set_restart_path(restart_path));
         }
 
         this.update(cx, |this, cx| {
@@ -1338,7 +1376,24 @@ async fn install_release_linux(
                     versioned_name
                 )
             })?;
-        Ok(Some(current_link.join("libexec/zed-editor")))
+
+        let new_binary = current_link.join("libexec/zed-editor");
+
+        // Record where the previous version lives so the update helper can roll
+        // a startup crash back to it (Linux only; Windows keeps its own `old\` snapshot).
+        #[cfg(target_os = "linux")]
+        write_linux_rollback_context(&LinuxRollbackContext {
+            new_binary: new_binary.clone(),
+            previous_binary: prefix
+                .join(format!("zed-{}{}.app", previous_version, suffix))
+                .join("libexec/zed-editor"),
+            prefix,
+            current_link,
+            previous_slot: format!("zed-{}{}.app", previous_version, suffix),
+            marker: update_state_dir()?.join(STARTED_MARKER_FILE),
+        })?;
+
+        Ok(Some(new_binary))
     }
     #[cfg(not(unix))]
     {
@@ -1658,8 +1713,16 @@ mod tests {
         let (path, arguments) = will_restart.await.unwrap();
         assert!(arguments.is_empty());
         let path = path.unwrap();
-        assert_eq!(path, tmp_dir.path().join("zed"));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "<fake-zed-update>");
+        // On Linux the restart runs through the cross-platform update helper,
+        // so the restart path is the helper next to the new binary; elsewhere
+        // it is the new binary itself.
+        #[cfg(target_os = "linux")]
+        assert_eq!(path, tmp_dir.path().join("auto_update_helper"));
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(path, tmp_dir.path().join("zed"));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "<fake-zed-update>");
+        }
     }
 
     #[gpui::test]

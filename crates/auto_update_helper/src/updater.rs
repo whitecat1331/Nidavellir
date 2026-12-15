@@ -19,6 +19,7 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
+use crate::watchdog;
 use crate::windows_impl::WM_JOB_UPDATED;
 
 pub(crate) struct Job {
@@ -199,7 +200,7 @@ impl Job {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
                         return Err(error)
-                            .with_context(|| format!("failed to remove {}", to.display()))
+                            .with_context(|| format!("failed to remove {}", to.display()));
                     }
                 }
                 log::info!("Restoring file: {}->{}", from.display(), to.display());
@@ -508,9 +509,6 @@ pub(crate) fn perform_update(
     Ok(())
 }
 
-const STARTUP_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(15);
-const STARTED_MARKER: &str = "update-started";
-
 pub(crate) static ROLLBACK_JOBS: LazyLock<[Job; 8]> = LazyLock::new(|| {
     fn p(value: &str) -> &Path {
         Path::new(value)
@@ -521,7 +519,10 @@ pub(crate) static ROLLBACK_JOBS: LazyLock<[Job; 8]> = LazyLock::new(|| {
         Job::restore(p("old\\bin\\zed"), p("bin\\zed")),
         Job::restore(p("old\\OpenConsole.exe"), p("OpenConsole.exe")),
         Job::restore(p("old\\x64\\OpenConsole.exe"), p("x64\\OpenConsole.exe")),
-        Job::restore(p("old\\arm64\\OpenConsole.exe"), p("arm64\\OpenConsole.exe")),
+        Job::restore(
+            p("old\\arm64\\OpenConsole.exe"),
+            p("arm64\\OpenConsole.exe"),
+        ),
         Job::restore(p("old\\conpty.dll"), p("conpty.dll")),
         Job::rmdir_nofail(p("old")),
     ]
@@ -536,47 +537,17 @@ pub(crate) fn perform_rollback(app_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Launches the freshly installed binary and waits a short window for it to
-/// report that it started OK. A non-zero exit (or a timeout) is treated as a
-/// startup crash and rolls back to the previous version.
+const STARTED_MARKER: &str = "update-started";
+
+/// Launches the freshly installed binary and watches for it to report "started
+/// OK", rolling back to `old\` on a startup crash.
 fn launch_and_watch(app_dir: &Path, launch_arguments: &[OsString]) -> Result<()> {
     let marker = app_dir.join(STARTED_MARKER);
-    if let Err(error) = std::fs::remove_file(&marker) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            log::warn!("Failed to clear started marker: {}", error);
-        }
-    }
-
-    #[allow(clippy::disallowed_methods, reason = "doesn't run in the main binary")]
-    let mut child = zed_launch_command(app_dir, launch_arguments)
-        .spawn()
-        .context("Failed to launch Zed after update")?;
-
-    let deadline = Instant::now() + STARTUP_WATCHDOG_TIMEOUT;
-    loop {
-        if marker.exists() {
-            log::info!("New binary reported started OK");
-            return Ok(());
-        }
-        if let Some(status) = child.try_wait().context("failed to wait on Zed")? {
-            log::error!("Zed exited during startup with status {:?}", status);
-            return rollback_and_relaunch(app_dir, launch_arguments);
-        }
-        if Instant::now() >= deadline {
-            log::warn!(
-                "New binary did not report started OK within {:?}",
-                STARTUP_WATCHDOG_TIMEOUT
-            );
-            if let Err(error) = child.kill() {
-                log::warn!("Failed to kill unresponsive Zed: {}", error);
-            }
-            if let Err(error) = child.wait() {
-                log::warn!("Failed to wait on killed Zed: {}", error);
-            }
-            return rollback_and_relaunch(app_dir, launch_arguments);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    watchdog::launch_and_watch(
+        &marker,
+        zed_launch_command(app_dir, launch_arguments),
+        || rollback_and_relaunch(app_dir, launch_arguments),
+    )
 }
 
 fn rollback_and_relaunch(app_dir: &Path, launch_arguments: &[OsString]) -> Result<()> {
