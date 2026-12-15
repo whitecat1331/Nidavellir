@@ -38,6 +38,7 @@ struct SoftwareAtlasState {
 }
 
 impl SoftwareAtlas {
+    /// Create an empty software sprite atlas.
     pub fn new() -> Self {
         SoftwareAtlas {
             state: Mutex::new(SoftwareAtlasState {
@@ -116,6 +117,7 @@ pub struct SoftwareHeadlessRenderer {
 }
 
 impl SoftwareHeadlessRenderer {
+    /// Create a software headless renderer with a fresh sprite atlas.
     pub fn new() -> Self {
         SoftwareHeadlessRenderer {
             atlas: Arc::new(SoftwareAtlas::new()),
