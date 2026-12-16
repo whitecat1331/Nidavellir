@@ -235,6 +235,8 @@ actions!(
         DismissMessage,
         /// Opens the release notes for the current version in a browser.
         ViewReleaseNotes,
+        /// Restores the previously-installed version and restarts.
+        RestorePreviousVersion,
     ]
 );
 
@@ -395,6 +397,10 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
         workspace.register_action(|_, action, _, cx| {
             view_release_notes(action, cx);
         });
+
+        workspace.register_action(|_, action, window, cx| {
+            restore_previous_version(action, window, cx);
+        });
     })
     .detach();
 
@@ -486,6 +492,128 @@ pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) -> Option<()> {
     let url = release_notes_url(cx)?;
     cx.open_url(&url);
     None
+}
+
+pub fn restore_previous_version(_: &RestorePreviousVersion, window: &mut Window, cx: &mut App) {
+    let Some(previous_version) = read_previous_version() else {
+        drop(window.prompt(
+            gpui::PromptLevel::Info,
+            "No previous version to restore",
+            Some("There is no previous version recorded for this install."),
+            &["OK"],
+            cx,
+        ));
+        return;
+    };
+
+    let current_version = AutoUpdater::get(cx)
+        .map(|updater| updater.read(cx).current_version())
+        .unwrap_or_else(|| release_channel::AppVersion::global(cx));
+
+    let prompt = window.prompt(
+        gpui::PromptLevel::Warning,
+        "Restore previous version?",
+        Some(&format!(
+            "Restoring version {previous_version} (currently {current_version}). The app will restart."
+        )),
+        &["Restore", "Cancel"],
+        cx,
+    );
+
+    cx.spawn(async move |cx| {
+        if prompt.await? != 0 {
+            return anyhow::Ok(());
+        }
+        cx.update(|cx| perform_restore(&previous_version, cx));
+        anyhow::Ok(())
+    })
+    .detach();
+}
+
+fn perform_restore(previous_version: &Version, cx: &mut App) {
+    log::info!("restoring previous version {previous_version}");
+
+    #[cfg(target_os = "linux")]
+    match re_point_linux_symlink(previous_version, cx) {
+        Ok(new_binary) => {
+            cx.set_restart_path(new_binary);
+            cx.restart();
+        }
+        Err(error) => {
+            log::error!("failed to restore previous version: {error:#}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    match windows_restore_path() {
+        Ok(helper_path) => {
+            cx.set_restart_path(helper_path);
+            cx.prepend_restart_argument("--rollback".into());
+            cx.restart();
+        }
+        Err(error) => {
+            log::error!("failed to stage restore: {error:#}");
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let _ = cx;
+}
+
+fn linux_channel_suffix(channel: &str) -> String {
+    if channel != "stable" {
+        format!("-{channel}")
+    } else {
+        String::new()
+    }
+}
+
+fn linux_install_prefix(running_app_path: &Path, home_dir: &Path) -> PathBuf {
+    const BINARY_SUFFIX: &str = "/libexec/zed-editor";
+    running_app_path
+        .to_str()
+        .and_then(|path| path.strip_suffix(BINARY_SUFFIX))
+        .and_then(|app_dir| Path::new(app_dir).parent())
+        .map(|prefix| prefix.to_path_buf())
+        .unwrap_or_else(|| home_dir.join(".local"))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_restore_path() -> Result<PathBuf> {
+    let app_dir = std::env::current_exe()?
+        .parent()
+        .context("no parent dir for Zed.exe")?
+        .to_path_buf();
+    Ok(app_dir.join("tools").join("auto_update_helper.exe"))
+}
+
+#[cfg(target_os = "linux")]
+fn re_point_linux_symlink(previous_version: &Version, cx: &App) -> Result<PathBuf> {
+    let home_dir = PathBuf::from(env::var("HOME").context("no HOME env var set")?);
+    let running_app_path = cx.app_path()?;
+    let prefix = linux_install_prefix(&running_app_path, &home_dir);
+    let suffix = linux_channel_suffix(ReleaseChannel::global(cx).dev_name());
+    let app_folder_name = format!("zed{suffix}.app");
+    let previous_slot = format!("zed-{previous_version}{suffix}.app");
+    let current_link = prefix.join(&app_folder_name);
+
+    let tmp_link = prefix.join(format!(".{app_folder_name}.tmp"));
+    match std::fs::remove_file(&tmp_link) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    std::os::unix::fs::symlink(Path::new(&previous_slot), &tmp_link)
+        .context("failed to create the restore symlink")?;
+    std::fs::rename(&tmp_link, &current_link).with_context(|| {
+        format!(
+            "failed to re-point {} at {}",
+            current_link.display(),
+            previous_slot
+        )
+    })?;
+
+    Ok(current_link.join("libexec/zed-editor"))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1300,24 +1428,14 @@ async fn install_release_linux(
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let suffix = if channel != "stable" {
-        format!("-{}", channel)
-    } else {
-        String::default()
-    };
+    let suffix = linux_channel_suffix(channel);
     let app_folder_name = format!("zed{}.app", suffix);
 
     // The install prefix is the directory holding the `zed.app` symlink and
     // its versioned slots. `running_app_path` may be the un-resolved
     // `zed.app/libexec/zed-editor` path or a resolved `zed-<version>.app`
     // slot; in both cases the slot's parent is the prefix.
-    let binary_suffix = "/libexec/zed-editor";
-    let prefix = running_app_path
-        .to_str()
-        .and_then(|path| path.strip_suffix(binary_suffix))
-        .and_then(|app_dir| Path::new(app_dir).parent())
-        .map(|prefix| prefix.to_path_buf())
-        .unwrap_or_else(|| home_dir.join(".local"));
+    let prefix = linux_install_prefix(&running_app_path, &home_dir);
 
     let current_link = prefix.join(&app_folder_name);
     let extracted_app = extracted.join(&app_folder_name);
