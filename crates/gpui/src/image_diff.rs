@@ -369,7 +369,7 @@ mod tests {
 
         assert_image_snapshot(&image, &golden, 0).expect("identical image should match");
 
-        let mut perturbed = image.clone();
+        let mut perturbed = image;
         perturbed.put_pixel(0, 0, rgba(99, 99, 99, 255));
         let err = assert_image_snapshot(&perturbed, &golden, 0)
             .expect_err("perturbed image should mismatch");
