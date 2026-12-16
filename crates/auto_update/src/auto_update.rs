@@ -2247,4 +2247,31 @@ mod tests {
         // Clearing an already-absent marker is a no-op, not an error.
         clear_started_marker_at(dir.path()).unwrap();
     }
+
+    #[test]
+    fn test_linux_channel_suffix() {
+        assert_eq!(linux_channel_suffix("stable"), "");
+        assert_eq!(linux_channel_suffix("dev"), "-dev");
+        assert_eq!(linux_channel_suffix("preview"), "-preview");
+    }
+
+    #[test]
+    fn test_linux_install_prefix_strips_binary_suffix() {
+        let home = Path::new("/home/user");
+        let app = Path::new("/opt/nidavellir/zed.app/libexec/zed-editor");
+        assert_eq!(
+            linux_install_prefix(app, home),
+            PathBuf::from("/opt/nidavellir")
+        );
+    }
+
+    #[test]
+    fn test_linux_install_prefix_falls_back_to_home() {
+        let home = Path::new("/home/user");
+        let app = Path::new("/usr/bin/zed");
+        assert_eq!(
+            linux_install_prefix(app, home),
+            PathBuf::from("/home/user/.local")
+        );
+    }
 }
