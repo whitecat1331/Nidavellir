@@ -5,6 +5,19 @@
 //! are highlighted. `assert_image_snapshot` (and the `assert_image_snapshot!`
 //! macro) is the test-facing helper that captures a window, compares it against
 //! a checked-in golden, and fails with those same details.
+//!
+//! # Golden lifecycle
+//!
+//! - **Storage** — goldens are checked-in PNGs at `<crate>/snapshots/<name>.png`,
+//!   one per snapshot name (the `assert_image_snapshot!` macro resolves this
+//!   against the *calling* crate's `CARGO_MANIFEST_DIR`).
+//! - **Promotion** — `GPUI_SNAPSHOT_UPDATE=1` promotes the current image: the old
+//!   golden and a review diff are written to the artifact set, then the golden is
+//!   overwritten. A golden is never overwritten otherwise, so a changed golden is
+//!   always a reviewable git change.
+//! - **Failure artifacts** — on mismatch, `<name>.baseline.png` (the golden),
+//!   `<name>.fresh.png` (the capture), and `<name>.diff.png` (changed pixels
+//!   highlighted in red) are written next to the golden.
 
 use anyhow::{Context as _, Result, bail};
 use image::RgbaImage;
@@ -159,19 +172,56 @@ fn changed_regions(changed: &[bool], width: u32, height: u32) -> Vec<ChangedRegi
     regions
 }
 
+/// The suffix-less golden file is `<name>.png`; the failure/promotion artifact
+/// set uses `<name>.baseline.png`, `<name>.fresh.png`, and `<name>.diff.png`
+/// alongside it.
+fn artifact_path(golden_path: &Path, kind: &str) -> std::path::PathBuf {
+    let dir = golden_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = golden_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("snapshot");
+    dir.join(format!("{stem}.{kind}.png"))
+}
+
 /// Asserts `current` matches the golden PNG at `golden_path` with the given
-/// per-channel tolerance. On mismatch, writes the fresh capture, a diff image,
-/// and returns an error carrying the `mismatch_ratio` and region count.
+/// per-channel tolerance.
 ///
-/// Set `GPUI_SNAPSHOT_UPDATE=1` to overwrite the golden instead of asserting;
-/// the golden update itself is a reviewable git change, never an auto-pass.
+/// On mismatch, writes the **baseline + fresh + diff** artifact triple
+/// (`<name>.baseline.png`, `<name>.fresh.png`, `<name>.diff.png`) and returns an
+/// error carrying the `mismatch_ratio` and region count. The golden is never
+/// overwritten in assert mode.
+///
+/// Set `GPUI_SNAPSHOT_UPDATE=1` to promote the current image instead: the old
+/// golden and a review diff are written to the artifact set and the golden is
+/// overwritten. The resulting golden change is a reviewable git change, never
+/// an auto-pass.
 pub fn assert_image_snapshot(current: &RgbaImage, golden_path: &Path, tolerance: u8) -> Result<()> {
     let update = std::env::var("GPUI_SNAPSHOT_UPDATE").is_ok_and(|value| value == "1");
+    assert_image_snapshot_impl(current, golden_path, tolerance, update)
+}
+
+fn assert_image_snapshot_impl(
+    current: &RgbaImage,
+    golden_path: &Path,
+    tolerance: u8,
+    update: bool,
+) -> Result<()> {
+    let dir = golden_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+
     if update {
-        let parent = golden_path
-            .parent()
-            .context("golden path has no parent directory")?;
-        std::fs::create_dir_all(parent)?;
+        // Promote the current image: keep the old golden and a review diff, then
+        // overwrite the golden. The reviewer inspects the artifact pair and the
+        // git diff before committing.
+        if let Ok(old) = image::open(golden_path) {
+            let old = old.to_rgba8();
+            let review = diff_images(&old, current, tolerance);
+            old.save(artifact_path(golden_path, "baseline"))?;
+            review
+                .diff_image
+                .save(artifact_path(golden_path, "diff"))?;
+        }
         current.save(golden_path)?;
         return Ok(());
     }
@@ -182,20 +232,20 @@ pub fn assert_image_snapshot(current: &RgbaImage, golden_path: &Path, tolerance:
     let diff = diff_images(&baseline, current, tolerance);
 
     if diff.mismatch_ratio > 0.0 {
-        let dir = golden_path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(dir)?;
         let stem = golden_path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("snapshot");
-        current.save(dir.join(format!("{stem}.new.png")))?;
-        diff.diff_image.save(dir.join(format!("{stem}.diff.png")))?;
+        baseline.save(artifact_path(golden_path, "baseline"))?;
+        current.save(artifact_path(golden_path, "fresh"))?;
+        diff.diff_image.save(artifact_path(golden_path, "diff"))?;
         bail!(
             "snapshot {} mismatch: mismatch_ratio {:.6}, {} changed region(s); \
-             wrote {}.new.png and {}.diff.png",
+             wrote {}.baseline.png, {}.fresh.png and {}.diff.png",
             golden_path.display(),
             diff.mismatch_ratio,
             diff.regions.len(),
+            stem,
             stem,
             stem,
         );
@@ -230,7 +280,7 @@ macro_rules! assert_image_snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::Styled;
+    use gpui::{ParentElement, Styled};
     use image::Rgba;
 
     fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba<u8> {
@@ -324,8 +374,36 @@ mod tests {
         let err = assert_image_snapshot(&perturbed, &golden, 0)
             .expect_err("perturbed image should mismatch");
         assert!(err.to_string().contains("mismatch_ratio"));
-        assert!(dir.join("roundtrip.new.png").exists());
+        assert!(dir.join("roundtrip.baseline.png").exists());
+        assert!(dir.join("roundtrip.fresh.png").exists());
         assert!(dir.join("roundtrip.diff.png").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn assert_image_snapshot_update_overwrites_golden_with_review_artifacts() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-image-diff-{}-{}",
+            std::process::id(),
+            "update"
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let golden = dir.join("update.png");
+        let original = solid_image(4, 4, rgba(10, 20, 30, 255));
+        original.save(&golden).unwrap();
+
+        let updated = solid_image(4, 4, rgba(200, 200, 200, 255));
+        assert_image_snapshot_impl(&updated, &golden, 0, true).expect("update should succeed");
+
+        // The golden is overwritten with the new image.
+        assert_eq!(
+            image::open(&golden).unwrap().to_rgba8().get_pixel(0, 0),
+            &rgba(200, 200, 200, 255)
+        );
+        // The old golden and a review diff are kept for the human.
+        assert!(dir.join("update.baseline.png").exists());
+        assert!(dir.join("update.diff.png").exists());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -347,5 +425,77 @@ mod tests {
             "captured view differs from a solid red quad ({} regions)",
             diff.regions.len()
         );
+    }
+
+    /// A render-sensitive view: a solid background, a rounded card with a
+    /// border and clipped header, and a linear-gradient header bar. It has no
+    /// text, so it is deterministic under `#[gpui::test]`'s `NoopTextSystem`.
+    struct SnapshotCard {
+        background: gpui::Rgba,
+    }
+
+    impl gpui::Render for SnapshotCard {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let background = self.background;
+            gpui::div()
+                .size_full()
+                .bg(background)
+                .child(
+                    gpui::div()
+                        .w(gpui::px(220.))
+                        .h(gpui::px(140.))
+                        .rounded_md()
+                        .bg(gpui::rgb(0xff_ff_ff))
+                        .border_1()
+                        .border_color(gpui::rgb(0x88_88_88))
+                        .overflow_hidden()
+                        .child(gpui::div().h(gpui::px(48.)).w_full().bg(
+                            gpui::linear_gradient(
+                                90.,
+                                gpui::linear_color_stop(gpui::rgb(0x33_66_ff), 0.),
+                                gpui::linear_color_stop(gpui::rgb(0x00_cc_99), 1.),
+                            ),
+                        )),
+                )
+        }
+    }
+
+    fn capture_card(cx: &mut gpui::TestAppContext, background: gpui::Rgba) -> RgbaImage {
+        let window = cx.open_window(gpui::size(gpui::px(300.), gpui::px(200.)), |_, _| {
+            SnapshotCard { background }
+        });
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.capture_screenshot().expect("capture the card")
+    }
+
+    #[gpui::test]
+    fn snapshot_card_matches_golden(cx: &mut gpui::TestAppContext) {
+        let image = capture_card(cx, gpui::rgb(0x1e_1e_1e));
+        assert_image_snapshot(&image, &golden_path("snapshot_card.png"), 0)
+            .expect("the card render should match its checked-in golden");
+    }
+
+    #[gpui::test]
+    fn snapshot_card_detects_a_render_perturbation(cx: &mut gpui::TestAppContext) {
+        let baseline = capture_card(cx, gpui::rgb(0x1e_1e_1e));
+        let perturbed = capture_card(cx, gpui::rgb(0x2e_2e_2e));
+        let diff = diff_images(&baseline, &perturbed, 0);
+        assert!(
+            diff.mismatch_ratio > 0.0,
+            "a background change must be detected as a visual perturbation"
+        );
+        assert!(!diff.regions.is_empty());
+    }
+
+    fn golden_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("snapshots")
+            .join(name)
     }
 }
