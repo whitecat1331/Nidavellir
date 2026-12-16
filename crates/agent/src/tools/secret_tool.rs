@@ -9,7 +9,9 @@
 //! value never enters the Zed process at all. The model sees a *name* and the
 //! command's output, never the value.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -267,6 +269,16 @@ async fn run_operation(
             ) {
                 return Err(SecretToolOutput::Error {
                     error: format!("No secret named {name:?} is stored."),
+                });
+            }
+            if !consumer_is_allowed(&name, &program, &input.args)
+                .map_err(|error| SecretToolOutput::Error { error })?
+            {
+                return Err(SecretToolOutput::Error {
+                    error: format!(
+                        "consumer {program:?} is not allow-listed for secret {name:?}; \
+                         the operator must register it in the consumer registry before this secret can be used"
+                    ),
                 });
             }
             authorize_run(&name, &program, &event_stream, cx).await?;
@@ -646,6 +658,53 @@ async fn bounded<T>(
     }
 }
 
+/// Resolve the operator-administered consumer registry: `$SECRETSH_CONSUMERS`
+/// first, else `~/.config/secretsh/consumers.json`. The registry maps a secret
+/// name to the list of consumer argv prefixes its operator trusts to *use* it.
+fn consumer_registry_path() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os("SECRETSH_CONSUMERS") {
+        return Some(PathBuf::from(override_path));
+    }
+    Some(
+        util::paths::home_dir()
+            .join(".config")
+            .join("secretsh")
+            .join("consumers.json"),
+    )
+}
+
+/// Whether `program args...` is an allowed consumer for `name` under the
+/// operator-administered registry. Each registry entry is a command *prefix*
+/// (program + zero or more leading args), matched literally; `program` and
+/// `args` are model-supplied, so nothing is resolved or canonicalized here —
+/// the operator registers the exact invocation the consumer runs as. A missing
+/// or malformed registry is an error (fail closed), never an allow.
+fn consumer_is_allowed(name: &str, program: &str, args: &[String]) -> Result<bool, String> {
+    let Some(path) = consumer_registry_path() else {
+        return Err("no consumer registry is configured (set SECRETSH_CONSUMERS or install ~/.config/secretsh/consumers.json)".into());
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("reading the consumer registry {}: {error}", path.display()))?;
+    let registry: HashMap<String, Vec<Vec<String>>> =
+        serde_json::from_str(&text).map_err(|error| format!("parsing the consumer registry: {error}"))?;
+    let Some(allowed) = registry.get(name) else {
+        return Ok(false);
+    };
+    let mut command = Vec::with_capacity(args.len() + 1);
+    command.push(program.to_string());
+    command.extend(args.iter().cloned());
+    Ok(matches_any_prefix(&command, allowed))
+}
+
+/// Prefix match: `command` is allowed when any registered prefix is a prefix of
+/// it, so a registered `["python3", "/abs/script.py"]` admits
+/// `python3 /abs/script.py --flag` while still refusing `python3 -c ...`.
+fn matches_any_prefix(command: &[String], prefixes: &[Vec<String>]) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| command.starts_with(prefix))
+}
+
 async fn record_event(
     cx: &mut AsyncApp,
     name: &str,
@@ -712,5 +771,36 @@ mod tests {
         assert_eq!(shell_quote("plain"), "'plain'");
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn matches_any_prefix_admits_exact_and_trailing_args() {
+        let prefixes = vec![vec!["python3".into(), "/s/run.py".into()]];
+        assert!(matches_any_prefix(
+            &["python3".into(), "/s/run.py".into()],
+            &prefixes
+        ));
+        assert!(matches_any_prefix(
+            &["python3".into(), "/s/run.py".into(), "--flag".into()],
+            &prefixes
+        ));
+    }
+
+    #[test]
+    fn matches_any_prefix_refuses_interpreter_and_transforms() {
+        let prefixes = vec![vec!["python3".into(), "/s/run.py".into()]];
+        assert!(!matches_any_prefix(&["python3".into()], &prefixes));
+        assert!(!matches_any_prefix(
+            &["python3".into(), "-c".into(), "print(1)".into()],
+            &prefixes
+        ));
+        assert!(!matches_any_prefix(&["cat".into()], &prefixes));
+        assert!(!matches_any_prefix(&["base64".into()], &prefixes));
+        assert!(!matches_any_prefix(&["sh".into(), "-c".into(), "cat".into()], &prefixes));
+    }
+
+    #[test]
+    fn matches_any_prefix_is_empty_when_no_prefixes() {
+        assert!(!matches_any_prefix(&["cat".into()], &[]));
     }
 }

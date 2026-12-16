@@ -26,6 +26,10 @@ pub(crate) use platform_scheduler::PlatformScheduler;
 mod geometry;
 mod gestures;
 mod global;
+#[cfg(any(test, feature = "test-support"))]
+mod image_diff;
+#[cfg(any(test, feature = "test-support"))]
+pub use image_diff::{ChangedRegion, ImageDiff, assert_image_snapshot, diff_images};
 mod input;
 mod inspector;
 mod interactive;

@@ -355,14 +355,17 @@ fn main() {
 
     let (open_listener, mut open_rx) = OpenListener::new();
 
-    // Dev builds forward only `zed://` deep links to the running instance; a
-    // plain launch (no URL) opens a fresh instance so a newly built exe can be
-    // opened alongside the running one.
-    let should_forward = *release_channel::RELEASE_CHANNEL != ReleaseChannel::Dev
-        || args
-            .paths_or_urls
-            .iter()
-            .any(|path| path.starts_with("zed://"));
+    // Non-dev builds forward CLI args to the running instance; a plain launch
+    // (no URL) of a dev build opens a fresh instance so a newly built exe can
+    // be opened alongside the running one. The fork ships on the stable
+    // channel, so the verify-launch harness opts out of forwarding explicitly
+    // with `ZED_FORCE_FRESH_INSTANCE` when it needs a second window.
+    let should_forward = !*zed_env_vars::ZED_FORCE_FRESH_INSTANCE
+        && (*release_channel::RELEASE_CHANNEL != ReleaseChannel::Dev
+            || args
+                .paths_or_urls
+                .iter()
+                .any(|path| path.starts_with("zed://")));
 
     let failed_single_instance_check = if *zed_env_vars::ZED_STATELESS || !should_forward {
         false

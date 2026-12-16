@@ -84,7 +84,7 @@ const TOOLS: &[ToolInfo] = &[
         id: "git",
         name: "Git",
         description: "Git operations with per-operation permission rules",
-        regex_explanation: "Patterns are matched against `operation:<verb> [ref:<ref>] [remote:<remote>] [tag:<tag>] protected:<bool>`, e.g. `operation:merge ref:wip/foo protected:false`. Protected refs (`feature`, `dev`, `main`) are flagged by `protected:true`.",
+        regex_explanation: "Patterns are matched against `operation:<verb> [ref:<ref>] [remote:<remote>] [tag:<tag>] protected:<bool>`, e.g. `operation:merge ref:wip/foo protected:false`. Protected refs (`feature`, `main`) are flagged by `protected:true`.",
     },
     ToolInfo {
         id: "search_web",
