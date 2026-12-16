@@ -3,10 +3,10 @@ use crate::{
     BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, DrawPhase, Drawable,
     Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent, Keystroke,
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Platform, Point, Render, Result, SharedString, Size, SystemNotification,
-    SystemNotificationResponse, Task, TestDispatcher, TestPlatform, TestScreenCaptureSource,
-    TestWindow, TextSystem, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions,
-    app::GpuiMode, window::ElementArenaScope,
+    Pixels, Platform, PlatformHeadlessRenderer, Point, Render, Result, SharedString, Size,
+    SoftwareHeadlessRenderer, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
+    TestPlatform, TestScreenCaptureSource, TestWindow, TextSystem, VisualContext, Window,
+    WindowBounds, WindowHandle, WindowOptions, app::GpuiMode, window::ElementArenaScope,
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -128,7 +128,18 @@ impl TestAppContext {
         let arc_dispatcher = Arc::new(dispatcher.clone());
         let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
-        let platform = TestPlatform::new(background_executor.clone(), foreground_executor.clone());
+        let platform = TestPlatform::with_platform(
+            background_executor.clone(),
+            foreground_executor.clone(),
+            Arc::new(crate::NoopTextSystem),
+            // Wire the software renderer so `VisualTestContext::capture_screenshot`
+            // can rasterize a view without an OS window.
+            Some(Box::new(|| {
+                Some(
+                    Box::new(SoftwareHeadlessRenderer::new()) as Box<dyn PlatformHeadlessRenderer>
+                )
+            })),
+        );
         let asset_source = Arc::new(());
         let http_client = http_client::FakeHttpClient::with_404_response();
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
@@ -789,6 +800,14 @@ impl VisualTestContext {
     /// Wait until there are no more pending tasks.
     pub fn run_until_parked(&self) {
         self.cx.background_executor.run_until_parked();
+    }
+
+    /// Captures the window's rendered frame as an RGBA image, without
+    /// presenting it to screen. Requires the software headless renderer wired
+    /// in by [`TestAppContext::build`].
+    pub fn capture_screenshot(&mut self) -> Result<image::RgbaImage> {
+        self.cx
+            .update_window(self.window, |_, window, _| window.render_to_image())?
     }
 
     /// Dispatch the action to the currently focused node.
