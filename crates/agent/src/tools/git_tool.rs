@@ -23,7 +23,7 @@ use crate::{AgentTool, ToolCallEventStream, ToolInput, ToolPermissionContext};
 /// structured input string
 /// (`operation:<verb> [ref:<ref>] [remote:<remote>] [tag:<tag>] protected:<bool>`),
 /// so "Always allow" decisions apply per operation and stick. Protected refs
-/// (`feature`, `dev`, `main`) always prompt; `reset`/`restore`/`rebase`/
+/// (`feature`, `main`) always prompt; `reset`/`restore`/`rebase`/
 /// `cherry-pick`/`revert` additionally prompt whenever the *current* branch
 /// is protected, because they are history-destructive.
 ///
@@ -391,11 +391,11 @@ impl RemoteSubcommand {
 }
 
 /// The workspace's protected refs. `feature` is included because the personal
-/// `AGENTS.md` gate covers merges to `feature` as well as `dev` and `main`.
-const PROTECTED_REFS: &[&str] = &["feature", "dev", "main"];
+/// `AGENTS.md` gate covers merges to `feature` as well as `main`.
+const PROTECTED_REFS: &[&str] = &["feature", "main"];
 
 /// Returns whether `reference` names a protected ref. A remote or qualified
-/// form (`origin/dev`, `refs/heads/main`) is protected on its bare name, and
+/// form (`origin/main`, `refs/heads/main`) is protected on its bare name, and
 /// matching is case-insensitive.
 pub fn is_protected_ref(reference: Option<&str>) -> bool {
     let Some(name) = reference.and_then(|reference| reference.rsplit('/').next()) else {
@@ -404,6 +404,158 @@ pub fn is_protected_ref(reference: Option<&str>) -> bool {
     PROTECTED_REFS
         .iter()
         .any(|protected| name.eq_ignore_ascii_case(protected))
+}
+
+/// A git mutation of a protected ref, recognized from a raw terminal command
+/// string. This is the shell-level half of the protected-ref boundary: the
+/// terminal tool refuses the command and redirects the agent to the native
+/// `git` tool, whose prompt is informed and always-on.
+pub struct ProtectedRefMutation {
+    /// The git verb that performs the mutation (`merge`, `push`, `commit`, …).
+    pub operation: String,
+    /// The protected ref the command moves, switches onto, or deletes — or, for
+    /// a head-sensitive verb, the protected branch `HEAD` points at.
+    pub reference: String,
+}
+
+/// Git verbs that mutate the branch `HEAD` points at. The ref they name on the
+/// command line is a *source* (`merge feature` reads `feature` and writes the
+/// current branch), so the protected concern is `HEAD`, not the named ref.
+const HEAD_SENSITIVE_MUTATIONS: &[&str] =
+    &["commit", "merge", "reset", "rebase", "cherry-pick", "revert", "pull"];
+
+/// Recognize a protected-ref git mutation in a raw terminal command string.
+///
+/// Best-effort argv parsing: `sh -c "…"`, `git -C`, `cd && git …`, and other
+/// indirection are not a plain `git <verb>` argv and are phraseable-around —
+/// the server-side wall and the informed prompt are the backstop for those
+/// forms. `current_branch` is the resolved `HEAD` of the target working
+/// directory; when `None`, the head-sensitive half is skipped.
+pub fn protected_ref_git_mutation(
+    command: &str,
+    current_branch: Option<&str>,
+) -> Option<ProtectedRefMutation> {
+    let tokens = split_command(command);
+    let (verb, args) = git_command(&tokens)?;
+
+    match verb {
+        // `push` writes the named remote ref; a refspec `src:dst` is protected
+        // when either side names one.
+        "push" => {
+            for arg in args.iter().filter(|arg| !arg.starts_with('-')) {
+                for side in arg.split(':') {
+                    if is_protected_ref(Some(side)) {
+                        return Some(ProtectedRefMutation {
+                            operation: "push".to_string(),
+                            reference: side.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        // Switching *onto* a protected ref is the precondition for committing
+        // there. `-b/-B/-c/-C/--orphan` create a new branch; their start-point
+        // is read, not mutated.
+        "checkout" | "switch" => {
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "-b" | "-B" | "-c" | "-C" | "--orphan" => {
+                        iter.next();
+                        return None;
+                    }
+                    _ if arg.starts_with('-') => continue,
+                    _ => {
+                        if is_protected_ref(Some(arg)) {
+                            return Some(ProtectedRefMutation {
+                                operation: verb.to_string(),
+                                reference: arg.to_string(),
+                            });
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+        // `branch -f/-d/-D/-m/-M <ref>` moves, deletes, or renames a branch.
+        "branch" => {
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if matches!(
+                    arg.as_str(),
+                    "-f" | "--force" | "-d" | "-D" | "--delete" | "-m" | "-M" | "--move"
+                ) {
+                    if let Some(reference) = iter.next().filter(|r| is_protected_ref(Some(r))) {
+                        return Some(ProtectedRefMutation {
+                            operation: "branch".to_string(),
+                            reference: reference.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if HEAD_SENSITIVE_MUTATIONS.contains(&verb) {
+        if let Some(branch) = current_branch.filter(|branch| is_protected_ref(Some(branch))) {
+            return Some(ProtectedRefMutation {
+                operation: verb.to_string(),
+                reference: branch.to_string(),
+            });
+        }
+    }
+
+    None
+}
+
+/// Split a command string into argv tokens, honouring single and double quotes.
+/// Classification is best-effort; this is never used to actually spawn the
+/// command, so a malformed quote simply stops being treated as a git argv.
+fn split_command(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    for ch in command.chars() {
+        match ch {
+            '\'' if !in_double_quote => in_single_quote = !in_single_quote,
+            '"' if !in_single_quote => in_double_quote = !in_double_quote,
+            ch if ch.is_whitespace() && !in_single_quote && !in_double_quote => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            ch => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Extract the git verb and its argument tokens from a split command, skipping
+/// leading `git` and the global options (`-C`, `--git-dir`, `-c`, …) that
+/// precede the verb.
+fn git_command(tokens: &[String]) -> Option<(&str, &[String])> {
+    if tokens.first().map(String::as_str) != Some("git") {
+        return None;
+    }
+    let mut index = 1;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        match token {
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "-c" => {
+                index += 2;
+            }
+            _ if token.starts_with('-') => {
+                index += 1;
+            }
+            _ => return Some((token, &tokens[index + 1..])),
+        }
+    }
+    None
 }
 
 /// The canonical permission input for one git operation (the settled schema):
@@ -951,6 +1103,11 @@ async fn run_git(args: &[String], directory: &Path) -> Result<String, String> {
         .env("GIT_EDITOR", "true")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
+        // Marks a git invocation that came from the native git tool (whose
+        // protected-ref prompt already gated it), so the pre-push hook can
+        // refuse a raw terminal push of a protected ref without blocking the
+        // release flow. Spoofable — reduce, not fix.
+        .env("ZED_GIT_TOOL", "1")
         .output()
         .await
         .map_err(|error| format!("Failed to run `git {}`: {error}", args.join(" ")))?;
@@ -1052,8 +1209,8 @@ mod tests {
             "operation:merge ref:wip/foo protected:false"
         );
         assert_eq!(
-            git_permission_input("tag", None, None, Some("dev")),
-            "operation:tag tag:dev protected:true"
+            git_permission_input("tag", None, None, Some("main")),
+            "operation:tag tag:main protected:true"
         );
         assert_eq!(
             git_permission_input("commit", None, None, None),
@@ -1068,15 +1225,99 @@ mod tests {
     #[test]
     fn protected_ref_predicate_matches_final_component_case_insensitively() {
         assert!(is_protected_ref(Some("feature")));
-        assert!(is_protected_ref(Some("dev")));
         assert!(is_protected_ref(Some("main")));
-        assert!(is_protected_ref(Some("origin/dev")));
+        assert!(is_protected_ref(Some("origin/main")));
         assert!(is_protected_ref(Some("refs/heads/main")));
-        assert!(is_protected_ref(Some("DEV")));
+        assert!(is_protected_ref(Some("MAIN")));
+        assert!(!is_protected_ref(Some("dev")));
+        assert!(!is_protected_ref(Some("origin/dev")));
         assert!(!is_protected_ref(Some("wip/feature-tooling")));
         assert!(!is_protected_ref(Some("feature/span")));
         assert!(!is_protected_ref(Some("")));
         assert!(!is_protected_ref(None));
+    }
+
+    fn mutation(command: &str, current_branch: Option<&str>) -> Option<(String, String)> {
+        protected_ref_git_mutation(command, current_branch)
+            .map(|mutation| (mutation.operation.to_string(), mutation.reference))
+    }
+
+    #[test]
+    fn protected_ref_mutation_flags_named_refs() {
+        assert_eq!(
+            mutation("git push origin main", None),
+            Some(("push".to_string(), "main".to_string()))
+        );
+        assert_eq!(
+            mutation("git push origin feature:main", None),
+            Some(("push".to_string(), "feature".to_string()))
+        );
+        assert_eq!(
+            mutation("git checkout feature", None),
+            Some(("checkout".to_string(), "feature".to_string()))
+        );
+        assert_eq!(
+            mutation("git switch main", None),
+            Some(("switch".to_string(), "main".to_string()))
+        );
+        assert_eq!(
+            mutation("git branch -D main", None),
+            Some(("branch".to_string(), "main".to_string()))
+        );
+        // `dev` is no longer a protected ref.
+        assert_eq!(mutation("git push origin dev", None), None);
+    }
+
+    #[test]
+    fn protected_ref_mutation_flags_head_sensitive_verbs_on_a_protected_branch() {
+        // The incident: `git merge wip/foo` while HEAD is `feature` mutates
+        // `feature`, even though the named ref is a wip branch.
+        assert_eq!(
+            mutation("git merge wip/foo", Some("feature")),
+            Some(("merge".to_string(), "feature".to_string()))
+        );
+        assert_eq!(
+            mutation("git commit", Some("main")),
+            Some(("commit".to_string(), "main".to_string()))
+        );
+        assert_eq!(
+            mutation("git reset --hard HEAD", Some("main")),
+            Some(("reset".to_string(), "main".to_string()))
+        );
+        assert_eq!(
+            mutation("git rebase origin/main", Some("feature")),
+            Some(("rebase".to_string(), "feature".to_string()))
+        );
+    }
+
+    #[test]
+    fn protected_ref_mutation_ignores_reads_and_wip_work() {
+        assert_eq!(mutation("git status", None), None);
+        assert_eq!(mutation("git log", None), None);
+        assert_eq!(mutation("git diff", None), None);
+        assert_eq!(mutation("git show", None), None);
+        // A wip push and a no-ref push are the build-enabling fetch, not a
+        // protected mutation.
+        assert_eq!(mutation("git push origin wip/foo", None), None);
+        assert_eq!(mutation("git push", None), None);
+        assert_eq!(mutation("git push origin", None), None);
+        // Merging `feature` into a wip branch reads `feature`; it does not
+        // mutate it.
+        assert_eq!(mutation("git merge feature", Some("wip/foo")), None);
+        assert_eq!(mutation("git merge feature", None), None);
+        // `checkout -b` creates a new branch; the start-point is read-only.
+        assert_eq!(mutation("git checkout -b wip/new feature", None), None);
+    }
+
+    #[test]
+    fn protected_ref_mutation_skips_global_options_and_non_git_commands() {
+        assert_eq!(
+            mutation("git -C /tmp merge wip/foo", Some("main")),
+            Some(("merge".to_string(), "main".to_string()))
+        );
+        assert_eq!(mutation("cargo build", None), None);
+        assert_eq!(mutation("echo feature", None), None);
+        assert_eq!(mutation("", None), None);
     }
 
     #[test]
@@ -1149,8 +1390,8 @@ mod tests {
             "operation:reset ref:feature protected:true"
         );
         assert_eq!(
-            current_branch_permission_input("restore", "dev"),
-            "operation:restore ref:dev protected:true"
+            current_branch_permission_input("restore", "main"),
+            "operation:restore ref:main protected:true"
         );
         assert_eq!(
             current_branch_permission_input("reset", "MAIN"),
@@ -1508,8 +1749,8 @@ mod tests {
             "operation:rebase ref:feature protected:true"
         );
         assert_eq!(
-            current_branch_permission_input("cherry-pick", "dev"),
-            "operation:cherry-pick ref:dev protected:true"
+            current_branch_permission_input("cherry-pick", "main"),
+            "operation:cherry-pick ref:main protected:true"
         );
         assert_eq!(
             current_branch_permission_input("revert", "wip/foo"),
@@ -1672,8 +1913,8 @@ mod tests {
         // The canonical permission input is unchanged; the protected-ref
         // predicate keys on the ref being deleted.
         assert_eq!(
-            git_permission_input("push", Some("origin/dev"), Some("origin"), None),
-            "operation:push ref:origin/dev remote:origin protected:true"
+            git_permission_input("push", Some("origin/main"), Some("origin"), None),
+            "operation:push ref:origin/main remote:origin protected:true"
         );
         assert_eq!(
             git_permission_input("push", Some("wip/foo"), Some("origin"), None),
@@ -1841,8 +2082,8 @@ mod tests {
 
         // Deleting a protected ref stays gated through the canonical input.
         assert_eq!(
-            git_permission_input("branch", Some("dev"), None, None),
-            "operation:branch ref:dev protected:true"
+            git_permission_input("branch", Some("main"), None, None),
+            "operation:branch ref:main protected:true"
         );
         assert_eq!(
             git_permission_input("status", None, None, None),

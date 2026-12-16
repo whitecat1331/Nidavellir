@@ -1685,7 +1685,7 @@ fn test_git_tool_always_allow_sticks_but_protected_refs_stay_gated() {
         ToolPermissionDecision::Confirm
     );
     assert_eq!(
-        decision(git_permission_input("merge", Some("dev"), None, None)),
+        decision(git_permission_input("merge", Some("main"), None, None)),
         ToolPermissionDecision::Confirm
     );
 }
@@ -1739,7 +1739,7 @@ fn test_git_tool_current_branch_gating_outranks_sticky_allow() {
         ToolPermissionDecision::Confirm
     );
     assert_eq!(
-        decision(current_branch_permission_input("restore", "dev")),
+        decision(current_branch_permission_input("restore", "main")),
         ToolPermissionDecision::Confirm
     );
 }
