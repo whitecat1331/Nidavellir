@@ -13785,6 +13785,14 @@ pub(crate) fn open_link(
                     });
                 }
             }
+            MentionUri::Plan { id, .. } => {
+                window.dispatch_action(
+                    Box::new(zed_actions::plan_graph::OpenPlan {
+                        plan_id: id.into(),
+                    }),
+                    cx,
+                );
+            }
             MentionUri::Fetch { url } => {
                 cx.open_url(url.as_str());
             }
