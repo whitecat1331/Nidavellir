@@ -22,6 +22,7 @@ fs.workspace = true
 gpui.workspace = true
 log.workspace = true
 notifications.workspace = true
+paths.workspace = true
 plan_flow.workspace = true
 plan_store.workspace = true
 project.workspace = true

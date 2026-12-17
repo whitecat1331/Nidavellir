@@ -886,6 +886,12 @@ fn reveal_plan_file(
     } else {
         plan_markdown_path(&path).unwrap_or_else(|| PathBuf::from(&path))
     };
+    // The graph tool records paths with a `~` prefix (unexpanded); expand it
+    // before opening, since `open_abs_path` does not expand `~`.
+    let markdown_path = match markdown_path.to_string_lossy().strip_prefix("~/") {
+        Some(rest) => paths::home_dir().join(rest),
+        None => markdown_path,
+    };
     workspace
         .open_abs_path(
             markdown_path,
