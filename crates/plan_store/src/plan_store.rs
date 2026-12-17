@@ -1333,7 +1333,7 @@ impl PlanStore {
             .select_bound::<String, (Option<String>, Option<String>)>(indoc! {"
             SELECT thread, surfaces FROM plans WHERE id = ?1
         "})?;
-        let rows = select(plan_id)?;
+        let rows = select(plan_id.clone())?;
         let Some((thread, surfaces)) = rows.into_iter().next() else {
             return Ok(None);
         };
