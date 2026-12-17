@@ -130,7 +130,11 @@ pub fn plan_framing() -> &'static str {
      and never merge or release before every gate has actually run and passed. \
      Route write and network git operations through the `git` tool where \
      available; its per-operation permissions gate merges and pushes into \
-     protected refs."
+     protected refs. When you author a new plan, also emit a structured JSON \
+     artifact next to the markdown (`plans/<folder>/<id>.artifact.json`) with \
+     `id`, `repo`, `priority`, `thread`, `summary`, `phases` (each a `title`, \
+     `gated`, `acceptance` list, and `falsifying`), `blocked_by`, and `surfaces`; \
+     a gated phase must carry a `falsifying` condition."
 }
 
 /// The role a dev-flow node requires (1.23's taxonomy, consumed by 1.31's forced
