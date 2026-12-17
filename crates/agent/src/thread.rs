@@ -2557,15 +2557,27 @@ impl Thread {
         self.plan_path.as_deref()
     }
 
+    /// The dev-flow role this thread is currently assuming, for the visible role
+    /// badge: the researcher when plan mode is on, otherwise the role the linked
+    /// plan's ready node requires. `None` when neither planning nor executing a plan.
+    pub fn current_role(&self) -> Option<&'static str> {
+        if self.planning {
+            return Some("researcher");
+        }
+        let next = self.plan_path.as_deref().and_then(crate::next_plan_node)?;
+        Some(crate::role_for_node(&next))
+    }
+
     /// Records (or clears) the dev-flow plan this thread is executing, so the
     /// request builder can inject the forced plan-state banner and a restart
     /// can recover it. Notifies so the change persists via the save observer,
     /// mirroring `set_planning`.
     pub fn set_plan_path(&mut self, plan_path: Option<String>, cx: &mut Context<Self>) {
-        if self.plan_path == plan_path {
-            return;
-        }
         self.plan_path = plan_path;
+        // Always notify: the graph tool calls this after every operation, and an
+        // `advance` keeps the same path while changing the ready node (and thus the
+        // visible role badge), so an unchanged-path early return would leave the
+        // badge stale.
         cx.notify();
     }
 

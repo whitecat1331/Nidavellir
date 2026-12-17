@@ -4953,6 +4953,7 @@ impl ThreadView {
                                     .gap_1()
                                     .children(self.render_token_usage(cx))
                                     .children(self.profile_selector.clone())
+                                    .children(self.render_role_badge(cx))
                                     .children(self.render_plan_toggle(cx))
                                     .children(self.render_rea_toggle(cx))
                                     .map(|this| match self.config_options_view.clone() {
@@ -5501,6 +5502,36 @@ impl ThreadView {
                         }),
                 )
                 .child(Divider::vertical())
+                .into_any_element(),
+        )
+    }
+
+    fn render_role_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let role = self.as_native_thread(cx)?.read(cx).current_role()?;
+        let display = role
+            .split('-')
+            .filter(|word| !word.is_empty())
+            .map(|word| {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(
+            h_flex()
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .bg(cx.theme().colors().editor_background)
+                .child(
+                    Label::new(format!("Role: {display}"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
                 .into_any_element(),
         )
     }

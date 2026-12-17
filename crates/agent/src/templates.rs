@@ -118,7 +118,7 @@ pub fn mode_framing(profile_id: &str) -> Option<&'static str> {
 /// model may author plan files with the editor tools its base profile grants.
 pub fn plan_framing() -> &'static str {
     "## Plan mode\n\n\
-     You are in plan mode. Always load the `plan-manager` skill and draft or \
+     You are in plan mode, assuming the **researcher** role. Always load the `plan-manager` skill and draft or \
      edit plans in `plans/`. Your base-mode permissions still apply, so you \
      may write plan files with whatever editor tools your base profile grants. \
      Before finalizing a plan, state which crate tags it touches (e.g. `dap`, \
@@ -259,6 +259,7 @@ mod tests {
         assert!(mode_framing(builtin_profiles::MINIMAL).is_none());
         assert!(plan_framing().contains("plan-manager"));
         assert!(plan_framing().contains("base-mode permissions"));
+    assert!(plan_framing().contains("researcher"));
     }
 
     #[test]
