@@ -11338,12 +11338,12 @@ impl ThreadView {
                                 .color(Color::Muted),
                         )
                     })
-                    .on_click(cx.listener({
+                    .on_click({
                         let workspace = self.workspace.clone();
-                        move |_, event, window, cx: &mut Context<Self>| {
+                        move |event, window, cx| {
                             open_link(uri.clone(), event.modifiers(), &workspace, window, cx);
                         }
-                    })),
+                    }),
             )
             .into_any_element()
     }
