@@ -2569,7 +2569,7 @@ impl Thread {
             .and_then(crate::next_plan_node)
             .as_deref()
             .map(crate::role_for_node)
-            .unwrap_or("implementer")
+            .unwrap_or("researcher")
     }
 
     /// Records (or clears) the dev-flow plan this thread is executing, so the
