@@ -32,7 +32,7 @@ use ui::{Button, Color, Label, LabelSize, prelude::*};
 use workspace::Workspace;
 use workspace::item::Item;
 
-pub use zed_actions::plan_graph::OpenPlan;
+pub use zed_actions::plan_graph::{OpenPlan, RevealPlan};
 
 actions!(plan_graph, [DeployPlanGraph]);
 
@@ -865,6 +865,38 @@ fn plan_markdown_path(progress_path: &str) -> Option<PathBuf> {
         .or_else(|| file.strip_suffix(".progress"))
         .or_else(|| file.strip_suffix(".json"))?;
     Some(path.with_file_name(format!("{stem}.md")))
+}
+
+/// Open a plan's markdown file in the editor (the file-explorer "select the
+/// plan" view) so a plain click on a plan deep link lands on the raw plan rather
+/// than the structured graph. Falls back to no-op when the plan has no recorded
+/// file path (a plan the graph tool has not yet driven).
+fn reveal_plan_file(
+    workspace: &mut Workspace,
+    plan_id: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let store = PlanGraph::open_store();
+    let Some(path) = store.plan_path(plan_id).ok().flatten() else {
+        return;
+    };
+    let markdown_path = if path.ends_with(".md") {
+        PathBuf::from(&path)
+    } else {
+        plan_markdown_path(&path).unwrap_or_else(|| PathBuf::from(&path))
+    };
+    workspace
+        .open_abs_path(
+            markdown_path,
+            workspace::OpenOptions {
+                focus: Some(true),
+                ..Default::default()
+            },
+            window,
+            cx,
+        )
+        .detach_and_log_err(cx);
 }
 
 pub fn plan_id_from_path(path: &str) -> String {
@@ -2493,6 +2525,9 @@ pub fn init(cx: &mut App) {
             item.update(cx, |graph, cx| {
                 graph.navigate_to_plan(plan_id.as_ref(), window, cx);
             });
+        });
+        workspace.register_action(|workspace: &mut Workspace, action: &RevealPlan, window, cx| {
+            reveal_plan_file(workspace, action.plan_id.as_ref(), window, cx);
         });
     })
     .detach();

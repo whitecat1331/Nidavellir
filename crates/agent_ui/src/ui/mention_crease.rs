@@ -4,8 +4,8 @@ use acp_thread::MentionUri;
 use agent_client_protocol::schema::v1 as acp;
 use editor::Editor;
 use gpui::{
-    Animation, AnimationExt, AnyView, Context, IntoElement, TaskExt, WeakEntity, Window,
-    pulsating_between,
+    Animation, AnimationExt, AnyView, Context, IntoElement, Modifiers, TaskExt, WeakEntity,
+    Window, pulsating_between,
 };
 use language::Buffer;
 use rope::Point;
@@ -104,8 +104,14 @@ impl RenderOnce for MentionCrease {
             .when_some(
                 self.mention_uri.clone().zip(self.workspace.clone()),
                 |this, (mention_uri, workspace)| {
-                    this.on_click(move |_event, window, cx| {
-                        open_mention_uri(mention_uri.clone(), &workspace, window, cx);
+                    this.on_click(move |event, window, cx| {
+                        open_mention_uri(
+                            mention_uri.clone(),
+                            event.modifiers(),
+                            &workspace,
+                            window,
+                            cx,
+                        );
                     })
                 },
             )
@@ -150,6 +156,7 @@ impl RenderOnce for MentionCrease {
 
 fn open_mention_uri(
     mention_uri: MentionUri,
+    modifiers: Modifiers,
     workspace: &WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
@@ -195,12 +202,21 @@ fn open_mention_uri(
             open_thread(workspace, id, name, window, cx);
         }
         MentionUri::Plan { id, .. } => {
-            window.dispatch_action(
-                Box::new(zed_actions::plan_graph::OpenPlan {
-                    plan_id: id.into(),
-                }),
-                cx,
-            );
+            if modifiers.secondary() {
+                window.dispatch_action(
+                    Box::new(zed_actions::plan_graph::OpenPlan {
+                        plan_id: id.into(),
+                    }),
+                    cx,
+                );
+            } else {
+                window.dispatch_action(
+                    Box::new(zed_actions::plan_graph::RevealPlan {
+                        plan_id: id.into(),
+                    }),
+                    cx,
+                );
+            }
         }
         MentionUri::Skill {
             skill_file_path, ..

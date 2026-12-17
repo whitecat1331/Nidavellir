@@ -32,6 +32,7 @@ use crate::unicode_confusables;
 
 use db::kvp::KeyValueStore;
 use gpui::List;
+use gpui::Modifiers;
 use gpui::Stateful;
 use gpui::TaskExt;
 use heapless::Vec as ArrayVec;
@@ -11339,8 +11340,8 @@ impl ThreadView {
                     })
                     .on_click(cx.listener({
                         let workspace = self.workspace.clone();
-                        move |_, _, window, cx: &mut Context<Self>| {
-                            open_link(uri.clone(), &workspace, window, cx);
+                        move |_, event, window, cx: &mut Context<Self>| {
+                            open_link(uri.clone(), event.modifiers(), &workspace, window, cx);
                         }
                     })),
             )
@@ -13675,6 +13676,7 @@ impl Render for ThreadView {
 
 pub(crate) fn open_link(
     url: SharedString,
+    modifiers: Modifiers,
     workspace: &WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
@@ -13786,12 +13788,21 @@ pub(crate) fn open_link(
                 }
             }
             MentionUri::Plan { id, .. } => {
-                window.dispatch_action(
-                    Box::new(zed_actions::plan_graph::OpenPlan {
-                        plan_id: id.into(),
-                    }),
-                    cx,
-                );
+                if modifiers.secondary() {
+                    window.dispatch_action(
+                        Box::new(zed_actions::plan_graph::OpenPlan {
+                            plan_id: id.into(),
+                        }),
+                        cx,
+                    );
+                } else {
+                    window.dispatch_action(
+                        Box::new(zed_actions::plan_graph::RevealPlan {
+                            plan_id: id.into(),
+                        }),
+                        cx,
+                    );
+                }
             }
             MentionUri::Fetch { url } => {
                 cx.open_url(url.as_str());
@@ -14019,7 +14030,7 @@ mod tests {
 
         // Relative path — call from multi_workspace so the inner workspace entity is not locked
         multi_workspace.update_in(cx, |_, window, cx| {
-            open_link("src/main.rs".into(), &workspace_weak, window, cx);
+            open_link("src/main.rs".into(), gpui::Modifiers::default(), &workspace_weak, window, cx);
         });
         cx.run_until_parked();
         workspace.read_with(cx, |workspace, cx| {
@@ -14031,7 +14042,7 @@ mod tests {
         });
 
         multi_workspace.update_in(cx, |_, window, cx| {
-            open_link("src/main.rs#L2".into(), &workspace_weak, window, cx);
+            open_link("src/main.rs#L2".into(), gpui::Modifiers::default(), &workspace_weak, window, cx);
         });
         cx.run_until_parked();
         let editor = workspace.read_with(cx, |workspace, cx| {
@@ -14048,7 +14059,7 @@ mod tests {
         // Absolute path
         let abs_path: SharedString = path!("/project/src/main.rs").to_string().into();
         multi_workspace.update_in(cx, |_, window, cx| {
-            open_link(abs_path, &workspace_weak, window, cx);
+            open_link(abs_path, gpui::Modifiers::default(), &workspace_weak, window, cx);
         });
         cx.run_until_parked();
         workspace.read_with(cx, |workspace, cx| {
@@ -14084,7 +14095,7 @@ mod tests {
 
         let open_link_and_active_path = |url: String, cx: &mut gpui::VisualTestContext| {
             multi_workspace.update_in(cx, |_, window, cx| {
-                open_link(url.into(), &workspace_weak, window, cx);
+                open_link(url.into(), gpui::Modifiers::default(), &workspace_weak, window, cx);
             });
             cx.run_until_parked();
             workspace.read_with(cx, |workspace, cx| {
@@ -14149,6 +14160,7 @@ mod tests {
         multi_workspace.update_in(cx, |_, window, cx| {
             open_link(
                 path!("/outside/missing.md").to_string().into(),
+                gpui::Modifiers::default(),
                 &workspace_weak,
                 window,
                 cx,
@@ -14166,6 +14178,7 @@ mod tests {
         multi_workspace.update_in(cx, |_, window, cx| {
             open_link(
                 format!("{}:2", path!("/outside/notes.md")).into(),
+                gpui::Modifiers::default(),
                 &workspace_weak,
                 window,
                 cx,

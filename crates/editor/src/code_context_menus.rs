@@ -1314,7 +1314,7 @@ impl CompletionsMenu {
                     wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
                     border: false,
                 })
-                .on_url_click(move |link, window, cx| {
+                .on_url_click(move |link, _, window, cx| {
                     open_markdown_url(
                         editor
                             .read_with(cx, |editor, _| editor.workspace())
