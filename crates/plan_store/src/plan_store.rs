@@ -83,6 +83,28 @@ pub struct RoadmapPlanRow {
     pub order_rank: Option<i64>,
 }
 
+/// A phase of a researched plan (the structured artifact the researcher
+/// emits, 1.29 Phase 6). `acceptance` is newline-separated criteria; a gated
+/// phase must carry a `falsifying` condition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhaseRow {
+    pub plan_id: String,
+    pub idx: i64,
+    pub title: String,
+    pub gated: bool,
+    pub acceptance: Option<String>,
+    pub falsifying: Option<String>,
+}
+
+/// The researcher → plan → graph handoff record: the originating thread, the
+/// declared surfaces, and the structured phases (the C2 plan artifact).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanHandoff {
+    pub thread: Option<String>,
+    pub surfaces: Vec<String>,
+    pub phases: Vec<PhaseRow>,
+}
+
 /// Per-node evidence — the 1.28 ledger slice the plan view renders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceRow {
@@ -317,6 +339,8 @@ impl PlanStore {
                 debugger_scoped INTEGER NOT NULL DEFAULT 0,
                 summary TEXT,
                 detail TEXT,
+                thread TEXT,
+                surfaces TEXT,
                 order_rank INTEGER,
                 updated_at TEXT NOT NULL
             )
@@ -398,6 +422,17 @@ impl PlanStore {
                 created_at TEXT NOT NULL
             )
         "})?()?;
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS phases (
+                plan_id TEXT NOT NULL,
+                idx INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                gated INTEGER NOT NULL DEFAULT 0,
+                acceptance TEXT,
+                falsifying TEXT,
+                PRIMARY KEY (plan_id, idx)
+            )
+        "})?()?;
         Ok(())
     }
 
@@ -439,6 +474,12 @@ impl PlanStore {
         }
         if !columns.contains("path") {
             connection.exec("ALTER TABLE plans ADD COLUMN path TEXT")?()?;
+        }
+        if !columns.contains("thread") {
+            connection.exec("ALTER TABLE plans ADD COLUMN thread TEXT")?()?;
+        }
+        if !columns.contains("surfaces") {
+            connection.exec("ALTER TABLE plans ADD COLUMN surfaces TEXT")?()?;
         }
         Ok(())
     }
@@ -1209,6 +1250,109 @@ impl PlanStore {
         ))
     }
 
+    pub fn upsert_phase(&self, phase: &PhaseRow) -> Result<()> {
+        let mut upsert = self
+            .connection
+            .exec_bound::<(String, i64, String, bool, Option<String>, Option<String>)>(indoc! {"
+            INSERT INTO phases (plan_id, idx, title, gated, acceptance, falsifying)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(plan_id, idx) DO UPDATE SET
+                title = excluded.title,
+                gated = excluded.gated,
+                acceptance = excluded.acceptance,
+                falsifying = excluded.falsifying
+        "})?;
+        upsert((
+            normalize_plan_id(&phase.plan_id),
+            phase.idx,
+            phase.title.clone(),
+            phase.gated,
+            phase.acceptance.clone(),
+            phase.falsifying.clone(),
+        ))
+    }
+
+    pub fn upsert_handoff_metadata(
+        &self,
+        plan_id: &str,
+        thread: Option<&str>,
+        surfaces: &[String],
+    ) -> Result<()> {
+        let surfaces = surfaces.join("\n");
+        let mut upsert = self
+            .connection
+            .exec_bound::<(String, Option<String>, String, String)>(indoc! {"
+            INSERT INTO plans (id, name, thread, surfaces, updated_at)
+            VALUES (?1, ?1, ?2, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                thread = excluded.thread,
+                surfaces = excluded.surfaces,
+                updated_at = excluded.updated_at
+        "})?;
+        upsert((
+            normalize_plan_id(plan_id),
+            thread.map(str::to_string),
+            surfaces,
+            chrono::Utc::now().to_rfc3339(),
+        ))
+    }
+
+    pub fn phases_for(&self, plan_id: &str) -> Result<Vec<PhaseRow>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self.connection.select_bound::<String, (
+            String,
+            i64,
+            String,
+            bool,
+            Option<String>,
+            Option<String>,
+        )>(indoc! {"
+            SELECT plan_id, idx, title, gated, acceptance, falsifying
+            FROM phases WHERE plan_id = ?1 ORDER BY idx
+        "})?;
+        let rows = select(plan_id)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(plan_id, idx, title, gated, acceptance, falsifying)| PhaseRow {
+                    plan_id,
+                    idx,
+                    title,
+                    gated,
+                    acceptance,
+                    falsifying,
+                },
+            )
+            .collect())
+    }
+
+    pub fn handoff(&self, plan_id: &str) -> Result<Option<PlanHandoff>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self
+            .connection
+            .select_bound::<String, (Option<String>, Option<String>)>(indoc! {"
+            SELECT thread, surfaces FROM plans WHERE id = ?1
+        "})?;
+        let rows = select(plan_id)?;
+        let Some((thread, surfaces)) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let surfaces = surfaces
+            .map(|surfaces| {
+                surfaces
+                    .split('\n')
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(PlanHandoff {
+            thread,
+            surfaces,
+            phases: self.phases_for(&plan_id)?,
+        }))
+    }
+
     pub fn upsert_edge(&self, edge: &EdgeRow) -> Result<()> {
         let mut upsert = self
             .connection
@@ -1358,6 +1502,48 @@ mod tests {
 
         let done = store.done_nodes("PLAN_A").unwrap();
         assert_eq!(done, vec!["plan", "promote"]);
+    }
+
+    #[test]
+    fn phases_and_handoff_round_trip() {
+        let store = store();
+        store
+            .upsert_handoff_metadata(
+                "PLAN_A",
+                Some("zed:///agent/thread/uuid-1"),
+                &["crates/gpui".to_string(), "crates/agent".to_string()],
+            )
+            .unwrap();
+        store
+            .upsert_phase(&PhaseRow {
+                plan_id: "PLAN_A".to_string(),
+                idx: 0,
+                title: "Fleet panel".to_string(),
+                gated: true,
+                acceptance: Some("a".to_string()),
+                falsifying: Some("b".to_string()),
+            })
+            .unwrap();
+        store
+            .upsert_phase(&PhaseRow {
+                plan_id: "PLAN_A".to_string(),
+                idx: 1,
+                title: "Folded cleanup".to_string(),
+                gated: false,
+                acceptance: None,
+                falsifying: None,
+            })
+            .unwrap();
+
+        let handoff = store.handoff("PLAN_A").unwrap().expect("handoff exists");
+        assert_eq!(handoff.thread.as_deref(), Some("zed:///agent/thread/uuid-1"));
+        assert_eq!(handoff.surfaces, vec!["crates/gpui", "crates/agent"]);
+        assert_eq!(handoff.phases.len(), 2);
+        assert!(handoff.phases[0].gated);
+        assert_eq!(handoff.phases[0].falsifying.as_deref(), Some("b"));
+        assert!(!handoff.phases[1].gated);
+
+        assert!(store.handoff("MISSING").unwrap().is_none());
     }
 
     #[test]
