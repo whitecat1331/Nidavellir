@@ -4944,7 +4944,8 @@ impl ThreadView {
                                     .child(self.render_jump_to_next_prompt_button(cx))
                                     .child(self.render_jump_to_focused_prompt_button(cx))
                                     .children(self.render_fast_mode_control(cx))
-                                    .children(self.render_thinking_control(cx)),
+                                    .children(self.render_thinking_control(cx))
+                                    .children(self.render_role_badge(cx)),
                             )
                             .child(
                                 h_flex()
@@ -4953,7 +4954,6 @@ impl ThreadView {
                                     .gap_1()
                                     .children(self.render_token_usage(cx))
                                     .children(self.profile_selector.clone())
-                                    .children(self.render_role_badge(cx))
                                     .children(self.render_plan_toggle(cx))
                                     .children(self.render_rea_toggle(cx))
                                     .map(|this| match self.config_options_view.clone() {
@@ -5507,7 +5507,7 @@ impl ThreadView {
     }
 
     fn render_role_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let role = self.as_native_thread(cx)?.read(cx).current_role()?;
+        let role = self.as_native_thread(cx)?.read(cx).current_role();
         let display = role
             .split('-')
             .filter(|word| !word.is_empty())

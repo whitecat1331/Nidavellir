@@ -2560,12 +2560,16 @@ impl Thread {
     /// The dev-flow role this thread is currently assuming, for the visible role
     /// badge: the researcher when plan mode is on, otherwise the role the linked
     /// plan's ready node requires. `None` when neither planning nor executing a plan.
-    pub fn current_role(&self) -> Option<&'static str> {
+    pub fn current_role(&self) -> &'static str {
         if self.planning {
-            return Some("researcher");
+            return "researcher";
         }
-        let next = self.plan_path.as_deref().and_then(crate::next_plan_node)?;
-        Some(crate::role_for_node(&next))
+        self.plan_path
+            .as_deref()
+            .and_then(crate::next_plan_node)
+            .as_deref()
+            .map(crate::role_for_node)
+            .unwrap_or("implementer")
     }
 
     /// Records (or clears) the dev-flow plan this thread is executing, so the
