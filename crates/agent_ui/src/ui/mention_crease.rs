@@ -194,6 +194,14 @@ fn open_mention_uri(
         MentionUri::Thread { id, name } => {
             open_thread(workspace, id, name, window, cx);
         }
+        MentionUri::Plan { id, .. } => {
+            window.dispatch_action(
+                Box::new(zed_actions::plan_graph::OpenPlan {
+                    plan_id: id.into(),
+                }),
+                cx,
+            );
+        }
         MentionUri::Skill {
             skill_file_path, ..
         } => {

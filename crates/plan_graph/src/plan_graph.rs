@@ -18,8 +18,8 @@ use chrono::{DateTime, Utc};
 use editor::Editor;
 use fs::Fs;
 use gpui::{
-    Action, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, Render, SharedString, WeakEntity, Window, actions, px,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    Render, WeakEntity, Window, actions, px,
 };
 use notifications::status_toast::StatusToast;
 use plan_flow::{Attempt, DoneEntry, GraphState, ROUTE, STALL_SECONDS, is_human_gate, next_ready};
@@ -28,21 +28,13 @@ use plan_store::{
     PlanParentRow, PlanStore,
 };
 use project::Project;
-use schemars::JsonSchema;
-use serde::Deserialize;
 use ui::{Button, Color, Label, LabelSize, prelude::*};
 use workspace::Workspace;
 use workspace::item::Item;
 
-actions!(plan_graph, [DeployPlanGraph]);
+pub use zed_actions::plan_graph::OpenPlan;
 
-/// Open a specific plan in the plan graph: reveals it in the tree and opens its
-/// page. Dispatched by thread-to-plan navigation (D21) and plan-page chips.
-#[derive(Clone, PartialEq, Debug, Deserialize, JsonSchema, Action)]
-#[action(namespace = plan_graph)]
-pub struct OpenPlan {
-    pub plan_id: SharedString,
-}
+actions!(plan_graph, [DeployPlanGraph]);
 
 /// The debugger loop's `stage→…→fix` sub-graph (1.29 D8).
 const DEBUGGER_SUB_GRAPH: [&str; 6] = ["stage", "test", "verify", "restart", "run", "fix"];
@@ -981,6 +973,7 @@ pub struct PlanGraph {
     history_visible: bool,
     page_stack: Vec<String>,
     page: Option<PageData>,
+    not_found_plan: Option<String>,
     conversation_view: Option<Entity<agent_ui::ConversationView>>,
     coordinator_view: Option<Entity<agent_ui::ConversationView>>,
     driver_started: bool,
@@ -1023,6 +1016,7 @@ impl PlanGraph {
             history_visible: false,
             page_stack: Vec::new(),
             page: None,
+            not_found_plan: None,
             conversation_view: None,
             coordinator_view: None,
             driver_started: false,
@@ -1146,6 +1140,7 @@ impl PlanGraph {
             }
             None => {
                 self.page = None;
+                self.not_found_plan = None;
                 self.conversation_view = None;
                 self.driver_started = false;
             }
@@ -1159,6 +1154,7 @@ impl PlanGraph {
         }
         self.page_stack.clear();
         self.page = None;
+        self.not_found_plan = None;
         self.conversation_view = None;
         self.driver_started = false;
         cx.notify();
@@ -1167,8 +1163,11 @@ impl PlanGraph {
     fn load_page(&mut self, plan_id: &str) {
         let store = Self::open_store();
         let Some(plan) = self.plans.iter().find(|plan| plan.id == plan_id).cloned() else {
+            self.page = None;
+            self.not_found_plan = Some(plan_id.to_string());
             return;
         };
+        self.not_found_plan = None;
 
         let mut related = Vec::new();
         let mut blocking = Vec::new();
@@ -1720,6 +1719,21 @@ impl PlanGraph {
                             .child(view),
                     )
                 })
+                .into_any_element()
+        } else if let Some(plan_id) = &self.not_found_plan {
+            v_flex()
+                .size_full()
+                .p_8()
+                .gap_2()
+                .child(Label::new("Plan not found").size(LabelSize::Large))
+                .child(
+                    Label::new(format!(
+                        "No plan matches “{plan_id}”. It may have been renamed, \
+                         folded, or completed — check the tree on the left."
+                    ))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+                )
                 .into_any_element()
         } else {
             h_flex()

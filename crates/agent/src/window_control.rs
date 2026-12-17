@@ -41,6 +41,8 @@ pub enum WindowControlOperation {
     Press,
     /// Open an existing agent thread by id or `zed:///agent/thread/<uuid>` URL.
     OpenThread,
+    /// Open a plan in the plan graph by id or `zed:///agent/plan/<id>` URL.
+    OpenPlan,
     /// List the registered, addressable UI selectors (optionally filtered).
     Find,
     /// Invoke a selector's handler directly (no synthetic mouse event).
@@ -80,6 +82,7 @@ impl WindowControlOperation {
             Self::Type => "type",
             Self::Press => "press",
             Self::OpenThread => "open_thread",
+            Self::OpenPlan => "open_plan",
             Self::Find => "find",
             Self::Click => "click",
             Self::Assert => "assert",
@@ -133,7 +136,12 @@ pub struct WindowControlRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
 
-    /// For `open_thread`: a `zed:///agent/thread/<uuid>` deep link to open.
+    /// For `open_plan`: the plan id to open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+
+    /// For `open_thread`/`open_plan`: a `zed:///agent/thread/<uuid>` or
+    /// `zed:///agent/plan/<id>` deep link to open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 
@@ -206,6 +214,7 @@ impl Default for WindowControlRequest {
             submit: false,
             keys: None,
             thread_id: None,
+            plan_id: None,
             url: None,
             selector: None,
             expect_text: None,
