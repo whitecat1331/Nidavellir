@@ -4944,7 +4944,8 @@ impl ThreadView {
                                     .child(self.render_jump_to_next_prompt_button(cx))
                                     .child(self.render_jump_to_focused_prompt_button(cx))
                                     .children(self.render_fast_mode_control(cx))
-                                    .children(self.render_thinking_control(cx)),
+                                    .children(self.render_thinking_control(cx))
+                                    .children(self.render_role_badge(cx)),
                             )
                             .child(
                                 h_flex()
@@ -5501,6 +5502,36 @@ impl ThreadView {
                         }),
                 )
                 .child(Divider::vertical())
+                .into_any_element(),
+        )
+    }
+
+    fn render_role_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let role = self.as_native_thread(cx)?.read(cx).current_role();
+        let display = role
+            .split('-')
+            .filter(|word| !word.is_empty())
+            .map(|word| {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(
+            h_flex()
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .bg(cx.theme().colors().editor_background)
+                .child(
+                    Label::new(format!("Role: {display}"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
                 .into_any_element(),
         )
     }

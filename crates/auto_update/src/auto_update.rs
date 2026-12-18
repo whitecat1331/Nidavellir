@@ -44,6 +44,125 @@ pub fn update_feed_base_url() -> String {
     env::var("NIDAVELLIR_FEED_URL").unwrap_or_else(|_| UPDATE_FEED_BASE_URL.to_string())
 }
 
+/// Records the version that was installed *before* the current one, so a bad
+/// update can be rolled back. Lives in a small JSON file in the updater's
+/// per-user state directory.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PreviousVersion {
+    pub version: String,
+}
+
+const PREVIOUS_VERSION_FILE: &str = "previous-version.json";
+const STARTED_MARKER_FILE: &str = "update-started";
+
+/// Directory that holds the updater's rollback state: the previous-version
+/// manifest and the "started OK" marker. On Windows this is the install dir
+/// (next to `Zed.exe`); elsewhere it is `~/.local/share/nidavellir`.
+fn update_state_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(env::current_exe()?
+            .parent()
+            .context("no parent dir for Zed.exe")?
+            .to_path_buf())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = env::var("HOME").context("no HOME env var set")?;
+        Ok(PathBuf::from(home).join(".local/share/nidavellir"))
+    }
+}
+
+fn write_previous_version_at(dir: &Path, version: &Version) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let manifest = PreviousVersion {
+        version: version.to_string(),
+    };
+    std::fs::write(
+        dir.join(PREVIOUS_VERSION_FILE),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+    Ok(())
+}
+
+/// Records `version` as the release the current install replaced.
+pub fn write_previous_version(version: &Version) -> Result<()> {
+    write_previous_version_at(&update_state_dir()?, version)
+}
+
+fn read_previous_version_at(dir: &Path) -> Option<Version> {
+    let json = std::fs::read_to_string(dir.join(PREVIOUS_VERSION_FILE)).ok()?;
+    serde_json::from_str::<PreviousVersion>(&json)
+        .ok()?
+        .version
+        .parse()
+        .ok()
+}
+
+/// The last version this install replaced, if one was recorded.
+pub fn read_previous_version() -> Option<Version> {
+    read_previous_version_at(&update_state_dir().ok()?)
+}
+
+fn write_started_marker_at(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(STARTED_MARKER_FILE), b"started")?;
+    Ok(())
+}
+
+/// Marks that the running binary reached a usable state. The updater's
+/// watchdog clears this before launching a fresh binary and treats its absence
+/// (or a non-zero exit) as a startup crash worth rolling back.
+pub fn write_started_marker() -> Result<()> {
+    write_started_marker_at(&update_state_dir()?)
+}
+
+fn clear_started_marker_at(dir: &Path) -> Result<()> {
+    match std::fs::remove_file(dir.join(STARTED_MARKER_FILE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn clear_started_marker() -> Result<()> {
+    clear_started_marker_at(&update_state_dir()?)
+}
+
+pub fn started_marker_exists() -> bool {
+    update_state_dir()
+        .map(|dir| dir.join(STARTED_MARKER_FILE).exists())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+pub struct LinuxRollbackContext {
+    pub new_binary: PathBuf,
+    pub previous_binary: PathBuf,
+    pub prefix: PathBuf,
+    pub current_link: PathBuf,
+    pub previous_slot: String,
+    pub marker: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+const ROLLBACK_CONTEXT_FILE: &str = "rollback.json";
+
+/// Records where the previous version lives so the cross-platform update helper
+/// can roll back a startup crash (Linux only; Windows keeps its own `old\`
+/// snapshot). Keep this shape in sync with `crates/auto_update_helper/src/linux.rs`.
+#[cfg(target_os = "linux")]
+fn write_linux_rollback_context(context: &LinuxRollbackContext) -> Result<()> {
+    let dir = update_state_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join(ROLLBACK_CONTEXT_FILE),
+        serde_json::to_string_pretty(context)?,
+    )?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct MissingDependencyError(String);
 
@@ -116,6 +235,8 @@ actions!(
         DismissMessage,
         /// Opens the release notes for the current version in a browser.
         ViewReleaseNotes,
+        /// Restores the previously-installed version and restarts.
+        RestorePreviousVersion,
     ]
 );
 
@@ -276,6 +397,10 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
         workspace.register_action(|_, action, _, cx| {
             view_release_notes(action, cx);
         });
+
+        workspace.register_action(|_, action, window, cx| {
+            restore_previous_version(action, window, cx);
+        });
     })
     .detach();
 
@@ -367,6 +492,128 @@ pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) -> Option<()> {
     let url = release_notes_url(cx)?;
     cx.open_url(&url);
     None
+}
+
+pub fn restore_previous_version(_: &RestorePreviousVersion, window: &mut Window, cx: &mut App) {
+    let Some(previous_version) = read_previous_version() else {
+        drop(window.prompt(
+            gpui::PromptLevel::Info,
+            "No previous version to restore",
+            Some("There is no previous version recorded for this install."),
+            &["OK"],
+            cx,
+        ));
+        return;
+    };
+
+    let current_version = AutoUpdater::get(cx)
+        .map(|updater| updater.read(cx).current_version())
+        .unwrap_or_else(|| release_channel::AppVersion::global(cx));
+
+    let prompt = window.prompt(
+        gpui::PromptLevel::Warning,
+        "Restore previous version?",
+        Some(&format!(
+            "Restoring version {previous_version} (currently {current_version}). The app will restart."
+        )),
+        &["Restore", "Cancel"],
+        cx,
+    );
+
+    cx.spawn(async move |cx| {
+        if prompt.await? != 0 {
+            return anyhow::Ok(());
+        }
+        cx.update(|cx| perform_restore(&previous_version, cx));
+        anyhow::Ok(())
+    })
+    .detach();
+}
+
+fn perform_restore(previous_version: &Version, cx: &mut App) {
+    log::info!("restoring previous version {previous_version}");
+
+    #[cfg(target_os = "linux")]
+    match re_point_linux_symlink(previous_version, cx) {
+        Ok(new_binary) => {
+            cx.set_restart_path(new_binary);
+            cx.restart();
+        }
+        Err(error) => {
+            log::error!("failed to restore previous version: {error:#}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    match windows_restore_path() {
+        Ok(helper_path) => {
+            cx.set_restart_path(helper_path);
+            cx.prepend_restart_argument("--rollback".into());
+            cx.restart();
+        }
+        Err(error) => {
+            log::error!("failed to stage restore: {error:#}");
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let _ = cx;
+}
+
+fn linux_channel_suffix(channel: &str) -> String {
+    if channel != "stable" {
+        format!("-{channel}")
+    } else {
+        String::new()
+    }
+}
+
+fn linux_install_prefix(running_app_path: &Path, home_dir: &Path) -> PathBuf {
+    const BINARY_SUFFIX: &str = "/libexec/zed-editor";
+    running_app_path
+        .to_str()
+        .and_then(|path| path.strip_suffix(BINARY_SUFFIX))
+        .and_then(|app_dir| Path::new(app_dir).parent())
+        .map(|prefix| prefix.to_path_buf())
+        .unwrap_or_else(|| home_dir.join(".local"))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_restore_path() -> Result<PathBuf> {
+    let app_dir = std::env::current_exe()?
+        .parent()
+        .context("no parent dir for Zed.exe")?
+        .to_path_buf();
+    Ok(app_dir.join("tools").join("auto_update_helper.exe"))
+}
+
+#[cfg(target_os = "linux")]
+fn re_point_linux_symlink(previous_version: &Version, cx: &App) -> Result<PathBuf> {
+    let home_dir = PathBuf::from(env::var("HOME").context("no HOME env var set")?);
+    let running_app_path = cx.app_path()?;
+    let prefix = linux_install_prefix(&running_app_path, &home_dir);
+    let suffix = linux_channel_suffix(ReleaseChannel::global(cx).dev_name());
+    let app_folder_name = format!("zed{suffix}.app");
+    let previous_slot = format!("zed-{previous_version}{suffix}.app");
+    let current_link = prefix.join(&app_folder_name);
+
+    let tmp_link = prefix.join(format!(".{app_folder_name}.tmp"));
+    match std::fs::remove_file(&tmp_link) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    std::os::unix::fs::symlink(Path::new(&previous_slot), &tmp_link)
+        .context("failed to create the restore symlink")?;
+    std::fs::rename(&tmp_link, &current_link).with_context(|| {
+        format!(
+            "failed to re-point {} at {}",
+            current_link.display(),
+            previous_slot
+        )
+    })?;
+
+    Ok(current_link.join("libexec/zed-editor"))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -746,6 +993,8 @@ impl AutoUpdater {
                     ReleaseChannel::try_global(cx).unwrap_or(ReleaseChannel::Stable),
                 )
             });
+        #[cfg(not(test))]
+        let previous_version = installed_version.clone();
 
         Self::check_dependencies()?;
 
@@ -831,6 +1080,9 @@ impl AutoUpdater {
 
         #[cfg(not(test))]
         let install_result = {
+            // Record the version this update replaces, so a bad release can be
+            // rolled back to it.
+            write_previous_version(&previous_version)?;
             let running_app_path = cx.update(|cx| cx.app_path())?;
             let background_executor = cx.background_executor().clone();
             let channel = cx.update(|cx| ReleaseChannel::global(cx).dev_name());
@@ -840,13 +1092,25 @@ impl AutoUpdater {
                 running_app_path,
                 channel,
                 background_executor,
+                previous_version.clone(),
+                newer_version.clone(),
             ))
             .await
         };
         let new_binary_path = install_result
             .with_context(|| format!("Failed to install update at: {}", target_path.display()))?;
         if let Some(new_binary_path) = new_binary_path {
-            cx.update(|cx| cx.set_restart_path(new_binary_path));
+            // On Linux the restart runs through the cross-platform update
+            // helper, which launches the new binary and rolls back on a startup
+            // crash. The helper lives next to the new binary in `libexec/`.
+            #[cfg(target_os = "linux")]
+            let restart_path = new_binary_path
+                .parent()
+                .map(|parent| parent.join("auto_update_helper"))
+                .unwrap_or_else(|| new_binary_path.clone());
+            #[cfg(not(target_os = "linux"))]
+            let restart_path = new_binary_path;
+            cx.update(|cx| cx.set_restart_path(restart_path));
         }
 
         this.update(cx, |this, cx| {
@@ -933,6 +1197,8 @@ impl AutoUpdater {
         running_app_path: PathBuf,
         channel: &str,
         background_executor: BackgroundExecutor,
+        previous_version: Version,
+        new_version: Version,
     ) -> Result<Option<PathBuf>> {
         match OS {
             "macos" => {
@@ -945,7 +1211,15 @@ impl AutoUpdater {
                 .await
             }
             "linux" => {
-                install_release_linux(&installer_dir, &target_path, channel, running_app_path).await
+                install_release_linux(
+                    &installer_dir,
+                    &target_path,
+                    channel,
+                    running_app_path,
+                    &previous_version,
+                    &new_version,
+                )
+                .await
             }
             "windows" => install_release_windows(&target_path).await,
             unsupported_os => anyhow::bail!("not supported: {unsupported_os}"),
@@ -1126,6 +1400,8 @@ async fn install_release_linux(
     downloaded_tar_gz: &Path,
     channel: &str,
     running_app_path: PathBuf,
+    previous_version: &Version,
+    new_version: &Version,
 ) -> Result<Option<PathBuf>> {
     let home_dir = PathBuf::from(env::var("HOME").context("no HOME env var set")?);
 
@@ -1152,41 +1428,95 @@ async fn install_release_linux(
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let suffix = if channel != "stable" {
-        format!("-{}", channel)
-    } else {
-        String::default()
-    };
+    let suffix = linux_channel_suffix(channel);
     let app_folder_name = format!("zed{}.app", suffix);
 
-    let from = extracted.join(&app_folder_name);
-    let mut to = home_dir.join(".local");
+    // The install prefix is the directory holding the `zed.app` symlink and
+    // its versioned slots. `running_app_path` may be the un-resolved
+    // `zed.app/libexec/zed-editor` path or a resolved `zed-<version>.app`
+    // slot; in both cases the slot's parent is the prefix.
+    let prefix = linux_install_prefix(&running_app_path, &home_dir);
 
-    let expected_suffix = format!("{}/libexec/zed-editor", app_folder_name);
+    let current_link = prefix.join(&app_folder_name);
+    let extracted_app = extracted.join(&app_folder_name);
 
-    if let Some(prefix) = running_app_path
-        .to_str()
-        .and_then(|str| str.strip_suffix(&expected_suffix))
-    {
-        to = PathBuf::from(prefix);
+    // A first install lays down a real `zed.app` directory. Migrate it to a
+    // versioned slot named after the running version so it stays a rollback
+    // target once the `zed.app` name becomes a symlink.
+    let is_symlink = std::fs::symlink_metadata(&current_link)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_symlink && std::fs::metadata(&current_link).is_ok() {
+        let migrated = prefix.join(format!("zed-{}{}.app", previous_version, suffix));
+        fs::rename(&current_link, &migrated)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to migrate existing install {:?} to versioned slot {:?}",
+                    current_link, migrated
+                )
+            })?;
     }
 
-    let mut cmd = new_command("rsync");
-    cmd.args(["-av", "--delete"]).arg(&from).arg(&to);
-    let output = cmd
-        .output()
+    // Move the freshly extracted app into its versioned slot. The previous
+    // version's slot is left in place so a rollback can re-point the symlink.
+    let versioned_name = format!("zed-{}{}.app", new_version, suffix);
+    let versioned_dir = prefix.join(&versioned_name);
+    if std::fs::metadata(&versioned_dir).is_ok() {
+        fs::remove_dir_all(&versioned_dir).await?;
+    }
+    fs::rename(&extracted_app, &versioned_dir)
         .await
-        .with_context(|| "failed to rsync: {cmd}")?;
+        .with_context(|| {
+            format!(
+                "failed to move extracted app {:?} to versioned slot {:?}",
+                extracted_app, versioned_dir
+            )
+        })?;
 
-    anyhow::ensure!(
-        output.status.success(),
-        "failed to copy Zed update from {:?} to {:?}: {:?}",
-        from,
-        to,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // Atomically re-point the `zed.app` symlink at the new slot.
+    let tmp_link = prefix.join(format!(".{}.tmp", app_folder_name));
+    if let Err(error) = fs::remove_file(&tmp_link).await {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error.into());
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(Path::new(&versioned_name), &tmp_link)
+            .context("failed to create update symlink")?;
+        fs::rename(&tmp_link, &current_link)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to re-point {} symlink at {}",
+                    current_link.display(),
+                    versioned_name
+                )
+            })?;
 
-    Ok(Some(to.join(expected_suffix)))
+        let new_binary = current_link.join("libexec/zed-editor");
+
+        // Record where the previous version lives so the update helper can roll
+        // a startup crash back to it (Linux only; Windows keeps its own `old\` snapshot).
+        #[cfg(target_os = "linux")]
+        write_linux_rollback_context(&LinuxRollbackContext {
+            new_binary: new_binary.clone(),
+            previous_binary: prefix
+                .join(format!("zed-{}{}.app", previous_version, suffix))
+                .join("libexec/zed-editor"),
+            prefix,
+            current_link,
+            previous_slot: format!("zed-{}{}.app", previous_version, suffix),
+            marker: update_state_dir()?.join(STARTED_MARKER_FILE),
+        })?;
+
+        Ok(Some(new_binary))
+    }
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!("updates are not supported on this platform")
+    }
 }
 
 async fn install_release_macos(
@@ -1501,8 +1831,16 @@ mod tests {
         let (path, arguments) = will_restart.await.unwrap();
         assert!(arguments.is_empty());
         let path = path.unwrap();
-        assert_eq!(path, tmp_dir.path().join("zed"));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "<fake-zed-update>");
+        // On Linux the restart runs through the cross-platform update helper,
+        // so the restart path is the helper next to the new binary; elsewhere
+        // it is the new binary itself.
+        #[cfg(target_os = "linux")]
+        assert_eq!(path, tmp_dir.path().join("auto_update_helper"));
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(path, tmp_dir.path().join("zed"));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "<fake-zed-update>");
+        }
     }
 
     #[gpui::test]
@@ -1877,6 +2215,63 @@ mod tests {
         assert_eq!(
             newer_version.unwrap(),
             Some(fetched_version.parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn test_previous_version_roundtrip() {
+        let dir = tempdir().unwrap();
+        let version = semver::Version::new(1, 20, 1);
+        write_previous_version_at(dir.path(), &version).unwrap();
+        assert_eq!(read_previous_version_at(dir.path()), Some(version));
+    }
+
+    #[test]
+    fn test_previous_version_missing_is_none() {
+        let dir = tempdir().unwrap();
+        assert_eq!(read_previous_version_at(dir.path()), None);
+    }
+
+    #[test]
+    fn test_started_marker_roundtrip() {
+        let dir = tempdir().unwrap();
+        let marker = dir.path().join(STARTED_MARKER_FILE);
+        assert!(!marker.exists());
+
+        write_started_marker_at(dir.path()).unwrap();
+        assert!(marker.exists());
+
+        clear_started_marker_at(dir.path()).unwrap();
+        assert!(!marker.exists());
+
+        // Clearing an already-absent marker is a no-op, not an error.
+        clear_started_marker_at(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn test_linux_channel_suffix() {
+        assert_eq!(linux_channel_suffix("stable"), "");
+        assert_eq!(linux_channel_suffix("dev"), "-dev");
+        assert_eq!(linux_channel_suffix("preview"), "-preview");
+    }
+
+    #[test]
+    fn test_linux_install_prefix_strips_binary_suffix() {
+        let home = Path::new("/home/user");
+        let app = Path::new("/opt/nidavellir/zed.app/libexec/zed-editor");
+        assert_eq!(
+            linux_install_prefix(app, home),
+            PathBuf::from("/opt/nidavellir")
+        );
+    }
+
+    #[test]
+    fn test_linux_install_prefix_falls_back_to_home() {
+        let home = Path::new("/home/user");
+        let app = Path::new("/usr/bin/zed");
+        assert_eq!(
+            linux_install_prefix(app, home),
+            PathBuf::from("/home/user/.local")
         );
     }
 }
