@@ -892,6 +892,11 @@ fn reveal_plan_file(
         Some(rest) => paths::home_dir().join(rest),
         None => markdown_path,
     };
+    let project = workspace.project().clone();
+    let entry_id = project.update(cx, |project, cx| {
+        let project_path = project.find_project_path(&markdown_path, cx)?;
+        project.entry_for_path(&project_path, cx).map(|entry| entry.id)
+    });
     workspace
         .open_abs_path(
             markdown_path,
@@ -903,6 +908,11 @@ fn reveal_plan_file(
             cx,
         )
         .detach_and_log_err(cx);
+    if let Some(entry_id) = entry_id {
+        project.update(cx, |_, cx| {
+            cx.emit(project::Event::RevealInProjectPanel(entry_id));
+        });
+    }
 }
 
 pub fn plan_id_from_path(path: &str) -> String {
