@@ -2,8 +2,11 @@
 
 #[cfg(target_os = "windows")]
 mod dialog;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "windows")]
 mod updater;
+mod watchdog;
 
 #[cfg(target_os = "windows")]
 fn main() {
@@ -13,7 +16,15 @@ fn main() {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn main() {
+    if let Err(error) = linux::run() {
+        log::error!("Error: Zed update watchdog failed, {:?}", error);
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn main() {}
 
 #[cfg(target_os = "windows")]
@@ -43,6 +54,7 @@ mod windows_impl {
     #[derive(Debug, PartialEq, Eq)]
     struct Args {
         launch: bool,
+        rollback: bool,
         launch_arguments: Vec<OsString>,
     }
 
@@ -67,6 +79,7 @@ mod windows_impl {
                 Some(hwnd),
                 args.launch,
                 &args.launch_arguments,
+                args.rollback,
             );
             tx.send(result).ok();
             unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_TERMINATE, WPARAM(0), LPARAM(0)) }.ok();
@@ -95,6 +108,7 @@ mod windows_impl {
     fn parse_args(input: impl IntoIterator<Item = OsString>) -> Args {
         let mut args = Args {
             launch: true,
+            rollback: false,
             launch_arguments: Vec::new(),
         };
 
@@ -105,6 +119,8 @@ mod windows_impl {
             } else if let Some(launch) = arg.to_str().and_then(|arg| arg.strip_prefix("--launch="))
             {
                 args.launch = launch != "false";
+            } else if arg == OsStr::new("--rollback") {
+                args.rollback = true;
             } else {
                 args.launch_arguments.push(arg);
             }

@@ -1662,6 +1662,13 @@ impl App {
         self.restart_path = Some(path);
     }
 
+    /// Prepends an argument to the command line used when restarting. Used to
+    /// pass a mode flag (e.g. `--rollback`) to the restarted binary; the flag
+    /// must be the first argument for the target to parse it.
+    pub fn prepend_restart_argument(&mut self, argument: OsString) {
+        self.restart_arguments.insert(0, argument);
+    }
+
     /// Returns the HTTP client for the application.
     pub fn http_client(&self) -> Arc<dyn HttpClient> {
         self.http_client.clone()
