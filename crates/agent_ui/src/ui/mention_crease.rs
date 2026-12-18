@@ -161,19 +161,6 @@ fn open_mention_uri(
     window: &mut Window,
     cx: &mut App,
 ) {
-    {
-        use std::io::Write as _;
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/plan-deep-link-modifiers.log")
-            .and_then(|mut file| {
-                writeln!(
-                    file,
-                    "[mention_uri] uri={mention_uri:?} modifiers={modifiers:?}"
-                )
-            });
-    }
     let Some(workspace) = workspace.upgrade() else {
         return;
     };
@@ -215,21 +202,6 @@ fn open_mention_uri(
             open_thread(workspace, id, name, window, cx);
         }
         MentionUri::Plan { id, .. } => {
-            {
-                use std::io::Write as _;
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/plan-deep-link-modifiers.log")
-                    .and_then(|mut file| {
-                        writeln!(
-                            file,
-                            "[mention] id={id} event={modifiers:?} window={:?} secondary={}",
-                            window.modifiers(),
-                            modifiers.secondary()
-                        )
-                    });
-            }
             if modifiers.secondary() {
                 window.dispatch_action(
                     Box::new(zed_actions::plan_graph::OpenPlan {

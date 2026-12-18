@@ -13681,16 +13681,6 @@ pub(crate) fn open_link(
     window: &mut Window,
     cx: &mut App,
 ) {
-    {
-        use std::io::Write as _;
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/plan-deep-link-modifiers.log")
-            .and_then(|mut file| {
-                writeln!(file, "[open_link] url={url} modifiers={modifiers:?}")
-            });
-    }
     let Some(workspace) = workspace.upgrade() else {
         cx.open_url(&url);
         return;
@@ -13798,21 +13788,6 @@ pub(crate) fn open_link(
                 }
             }
             MentionUri::Plan { id, .. } => {
-                {
-                    use std::io::Write as _;
-                    let _ = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/plan-deep-link-modifiers.log")
-                        .and_then(|mut file| {
-                            writeln!(
-                                file,
-                                "id={id} event={modifiers:?} window={:?} secondary={}",
-                                window.modifiers(),
-                                modifiers.secondary()
-                            )
-                        });
-                }
                 if modifiers.secondary() {
                     window.dispatch_action(
                         Box::new(zed_actions::plan_graph::OpenPlan {
