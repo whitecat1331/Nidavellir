@@ -13788,6 +13788,21 @@ pub(crate) fn open_link(
                 }
             }
             MentionUri::Plan { id, .. } => {
+                {
+                    use std::io::Write as _;
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/plan-deep-link-modifiers.log")
+                        .and_then(|mut file| {
+                            writeln!(
+                                file,
+                                "id={id} event={modifiers:?} window={:?} secondary={}",
+                                window.modifiers(),
+                                modifiers.secondary()
+                            )
+                        });
+                }
                 if modifiers.secondary() {
                     window.dispatch_action(
                         Box::new(zed_actions::plan_graph::OpenPlan {
