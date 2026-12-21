@@ -9,12 +9,12 @@
 //!
 //! Only names and sizes are ever logged; pixel values never leave the image.
 
+use crate::color::BackgroundTag;
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, DevicePixels,
     Hsla, PaddedBool32, PlatformAtlas, PlatformHeadlessRenderer, Point, PrimitiveBatch, Rgba,
-    Scene, ScaledPixels, Size, TileId,
+    ScaledPixels, Scene, Size, TileId,
 };
-use crate::color::BackgroundTag;
 use anyhow::{Context as _, Result};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -94,9 +94,13 @@ impl PlatformAtlas for SoftwareAtlas {
             },
         };
         state.tiles.insert(key.clone(), tile);
-        state
-            .pixels
-            .insert(tile_id, RetainedTile { pixels: pixels.into_owned(), size });
+        state.pixels.insert(
+            tile_id,
+            RetainedTile {
+                pixels: pixels.into_owned(),
+                size,
+            },
+        );
         Ok(Some(tile))
     }
 
@@ -175,7 +179,14 @@ fn rounded_rect_path(
     builder.line_to(right, bottom - br);
     if br > 0.0 {
         let k = br * KAPPA;
-        builder.cubic_to(right, bottom - br + k, right - br + k, bottom, right - br, bottom);
+        builder.cubic_to(
+            right,
+            bottom - br + k,
+            right - br + k,
+            bottom,
+            right - br,
+            bottom,
+        );
     } else {
         builder.line_to(right, bottom);
     }
@@ -183,7 +194,14 @@ fn rounded_rect_path(
     builder.line_to(left + bl, bottom);
     if bl > 0.0 {
         let k = bl * KAPPA;
-        builder.cubic_to(left + bl - k, bottom, left, bottom - bl + k, left, bottom - bl);
+        builder.cubic_to(
+            left + bl - k,
+            bottom,
+            left,
+            bottom - bl + k,
+            left,
+            bottom - bl,
+        );
     } else {
         builder.line_to(left, bottom);
     }
@@ -254,7 +272,10 @@ fn linear_gradient_paint(
         size.1
     };
     let half = along / 2.0;
-    let center = (bounds.origin.x.0 + size.0 / 2.0, bounds.origin.y.0 + size.1 / 2.0);
+    let center = (
+        bounds.origin.x.0 + size.0 / 2.0,
+        bounds.origin.y.0 + size.1 / 2.0,
+    );
 
     let length = (direction.0 * direction.0 + direction.1 * direction.1).sqrt();
     let unit = (direction.0 / length, direction.1 / length);
@@ -519,22 +540,22 @@ impl SoftwareHeadlessRenderer {
                 top_left: ScaledPixels(
                     (quad.corner_radii.top_left.0
                         - quad.border_widths.top.0.min(quad.border_widths.left.0))
-                        .max(0.0),
+                    .max(0.0),
                 ),
                 top_right: ScaledPixels(
                     (quad.corner_radii.top_right.0
                         - quad.border_widths.top.0.min(quad.border_widths.right.0))
-                        .max(0.0),
+                    .max(0.0),
                 ),
                 bottom_right: ScaledPixels(
                     (quad.corner_radii.bottom_right.0
                         - quad.border_widths.bottom.0.min(quad.border_widths.right.0))
-                        .max(0.0),
+                    .max(0.0),
                 ),
                 bottom_left: ScaledPixels(
                     (quad.corner_radii.bottom_left.0
                         - quad.border_widths.bottom.0.min(quad.border_widths.left.0))
-                        .max(0.0),
+                    .max(0.0),
                 ),
             };
             if let Some(ring) =
@@ -741,15 +762,21 @@ impl SoftwareHeadlessRenderer {
             return;
         };
         let color = hsla_to_color(sprite.color);
-        let Some(tinted) = self.build_tinted_pixmap(&bytes, size, sprite.bounds, |rgba| {
-            let alpha = ((rgba[0] as u32 * color.alpha() as u32) / 255) as u8;
-            let straight =
-                tiny_skia::ColorU8::from_rgba(color.red(), color.green(), color.blue(), alpha);
-            straight.premultiply()
-        }, |bytes, offset| {
-            let alpha = bytes.get(offset).copied().unwrap_or(0);
-            [alpha, alpha, alpha, alpha]
-        }) else {
+        let Some(tinted) = self.build_tinted_pixmap(
+            &bytes,
+            size,
+            sprite.bounds,
+            |rgba| {
+                let alpha = ((rgba[0] as u32 * color.alpha() as u32) / 255) as u8;
+                let straight =
+                    tiny_skia::ColorU8::from_rgba(color.red(), color.green(), color.blue(), alpha);
+                straight.premultiply()
+            },
+            |bytes, offset| {
+                let alpha = bytes.get(offset).copied().unwrap_or(0);
+                [alpha, alpha, alpha, alpha]
+            },
+        ) else {
             return;
         };
         let paint = tiny_skia::PixmapPaint::default();
@@ -780,24 +807,30 @@ impl SoftwareHeadlessRenderer {
             return;
         };
         let color = hsla_to_color(sprite.color);
-        let Some(tinted) = self.build_tinted_pixmap(&bytes, size, sprite.bounds, |rgba| {
-            // Subpixel masks carry per-channel coverage; approximate the
-            // coverage as the channel luminance and tint it like a monochrome
-            // glyph (subpixel AA is off in headless Linux anyway).
-            let coverage = ((rgba[0] as u32 + rgba[1] as u32 + rgba[2] as u32) / 3) as u8;
-            let alpha = ((coverage as u32 * color.alpha() as u32) / 255) as u8;
-            let straight =
-                tiny_skia::ColorU8::from_rgba(color.red(), color.green(), color.blue(), alpha);
-            straight.premultiply()
-        }, |bytes, offset| {
-            let offset = offset * 4;
-            [
-                bytes.get(offset).copied().unwrap_or(0),
-                bytes.get(offset + 1).copied().unwrap_or(0),
-                bytes.get(offset + 2).copied().unwrap_or(0),
-                bytes.get(offset + 3).copied().unwrap_or(0),
-            ]
-        }) else {
+        let Some(tinted) = self.build_tinted_pixmap(
+            &bytes,
+            size,
+            sprite.bounds,
+            |rgba| {
+                // Subpixel masks carry per-channel coverage; approximate the
+                // coverage as the channel luminance and tint it like a monochrome
+                // glyph (subpixel AA is off in headless Linux anyway).
+                let coverage = ((rgba[0] as u32 + rgba[1] as u32 + rgba[2] as u32) / 3) as u8;
+                let alpha = ((coverage as u32 * color.alpha() as u32) / 255) as u8;
+                let straight =
+                    tiny_skia::ColorU8::from_rgba(color.red(), color.green(), color.blue(), alpha);
+                straight.premultiply()
+            },
+            |bytes, offset| {
+                let offset = offset * 4;
+                [
+                    bytes.get(offset).copied().unwrap_or(0),
+                    bytes.get(offset + 1).copied().unwrap_or(0),
+                    bytes.get(offset + 2).copied().unwrap_or(0),
+                    bytes.get(offset + 3).copied().unwrap_or(0),
+                ]
+            },
+        ) else {
             return;
         };
         let paint = tiny_skia::PixmapPaint::default();
@@ -829,26 +862,32 @@ impl SoftwareHeadlessRenderer {
         };
         let grayscale = sprite.grayscale == PaddedBool32::from(true);
         let opacity = sprite.opacity.clamp(0.0, 1.0);
-        let Some(tinted) = self.build_tinted_pixmap(&bytes, size, sprite.bounds, |rgba| {
-            let (mut r, mut g, mut b) = (rgba[0], rgba[1], rgba[2]);
-            if grayscale {
-                let luma = ((r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000) as u8;
-                r = luma;
-                g = luma;
-                b = luma;
-            }
-            let alpha = (rgba[3] as f32 * opacity).round() as u8;
-            let straight = tiny_skia::ColorU8::from_rgba(r, g, b, alpha);
-            straight.premultiply()
-        }, |bytes, offset| {
-            let offset = offset * 4;
-            [
-                bytes.get(offset).copied().unwrap_or(0),
-                bytes.get(offset + 1).copied().unwrap_or(0),
-                bytes.get(offset + 2).copied().unwrap_or(0),
-                bytes.get(offset + 3).copied().unwrap_or(0),
-            ]
-        }) else {
+        let Some(tinted) = self.build_tinted_pixmap(
+            &bytes,
+            size,
+            sprite.bounds,
+            |rgba| {
+                let (mut r, mut g, mut b) = (rgba[0], rgba[1], rgba[2]);
+                if grayscale {
+                    let luma = ((r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000) as u8;
+                    r = luma;
+                    g = luma;
+                    b = luma;
+                }
+                let alpha = (rgba[3] as f32 * opacity).round() as u8;
+                let straight = tiny_skia::ColorU8::from_rgba(r, g, b, alpha);
+                straight.premultiply()
+            },
+            |bytes, offset| {
+                let offset = offset * 4;
+                [
+                    bytes.get(offset).copied().unwrap_or(0),
+                    bytes.get(offset + 1).copied().unwrap_or(0),
+                    bytes.get(offset + 2).copied().unwrap_or(0),
+                    bytes.get(offset + 3).copied().unwrap_or(0),
+                ]
+            },
+        ) else {
             return;
         };
         let paint = tiny_skia::PixmapPaint::default();
@@ -929,18 +968,21 @@ mod tests {
     struct ColoredView;
 
     impl Render for ColoredView {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl crate::IntoElement {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
             div().size_full().bg(rgb(0xff_00_00))
         }
     }
 
     #[test]
     fn software_renderer_produces_opaque_pixels() {
-        let mut cx = HeadlessAppContext::with_platform(
-            Arc::new(NoopTextSystem),
-            Arc::new(()),
-            || Some(Box::new(SoftwareHeadlessRenderer::new())),
-        );
+        let mut cx =
+            HeadlessAppContext::with_platform(Arc::new(NoopTextSystem), Arc::new(()), || {
+                Some(Box::new(SoftwareHeadlessRenderer::new()))
+            });
 
         let window = cx
             .open_window(size(px(100.), px(100.)), |_, cx| cx.new(|_| ColoredView))
