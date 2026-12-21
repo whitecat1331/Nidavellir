@@ -826,13 +826,13 @@ impl ThreadsDatabase {
             ALTER TABLE threads ADD COLUMN driver INTEGER NOT NULL DEFAULT 0
         "})
         {
-            log::info!("ALTER TABLE threads ADD COLUMN driver -> {:?}", s.next().transpose());
+            s().ok();
         }
         if let Ok(mut s) = connection.exec(indoc! {"
             ALTER TABLE threads ADD COLUMN planning INTEGER NOT NULL DEFAULT 0
         "})
         {
-            log::info!("ALTER TABLE threads ADD COLUMN planning -> {:?}", s.next().transpose());
+            s().ok();
         }
 
         // `list_threads` orders by `updated_at DESC, created_at DESC`; without an
