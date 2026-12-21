@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
 $CARGO_ABOUT_VERSION="0.8.2"
-if ($args[0]) { $outputFile = $args[0] } else { $outputFile = "$(Get-Location)/assets/licenses.md" }
+$outputFile=$args[0] ? $args[0] : "$(Get-Location)/assets/licenses.md"
 $templateFile="script/licenses/template.md.hbs"
 
 New-Item -Path "$outputFile" -ItemType File -Value "" -Force
@@ -34,7 +34,7 @@ if ($needsInstall) {
 
 Write-Host "Generating cargo licenses"
 
-if ($env:ALLOW_MISSING_LICENSES) { $failFlag = "--fail" } else { $failFlag = "" }
+$failFlag = $env:ALLOW_MISSING_LICENSES ? "--fail" : ""
 $args = @('about', 'generate', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $outputFile) | Where-Object { $_ }
 cargo @args
 
