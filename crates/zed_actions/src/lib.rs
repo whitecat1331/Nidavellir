@@ -1002,3 +1002,27 @@ pub mod git_panel {
         ]
     );
 }
+
+pub mod plan_graph {
+    use gpui::{Action, SharedString};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    /// Open a specific plan in the plan graph: reveals it in the tree and opens
+    /// its page. Dispatched by `zed:///agent/plan/<id>` deep links, plan-page
+    /// chips, and the `window_control` `OpenPlan` op.
+    #[derive(Clone, PartialEq, Debug, Deserialize, JsonSchema, Action)]
+    #[action(namespace = plan_graph)]
+    pub struct OpenPlan {
+        pub plan_id: SharedString,
+    }
+
+    /// Reveal a plan's markdown file in the editor / project panel (the
+    /// file-explorer "select the plan" view). Dispatched by a plain click on a
+    /// `zed:///agent/plan/<id>` deep link (ctrl/cmd+click opens `OpenPlan`).
+    #[derive(Clone, PartialEq, Debug, Deserialize, JsonSchema, Action)]
+    #[action(namespace = plan_graph)]
+    pub struct RevealPlan {
+        pub plan_id: SharedString,
+    }
+}

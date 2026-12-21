@@ -416,7 +416,7 @@ impl SignatureHelpPopover {
                                     })
                                     .on_url_click({
                                         let editor = editor.clone();
-                                        move |link, window, cx| {
+                                        move |link, _, window, cx| {
                                             open_markdown_url(
                                                 editor
                                                     .read_with(cx, |editor, _| editor.workspace())
@@ -441,7 +441,7 @@ impl SignatureHelpPopover {
                                             markdown::WrapButtonVisibility::Hidden,
                                         border: false,
                                     })
-                                    .on_url_click(move |link, window, cx| {
+                                    .on_url_click(move |link, _, window, cx| {
                                         open_markdown_url(
                                             editor
                                                 .read_with(cx, |editor, _| editor.workspace())

@@ -6284,6 +6284,16 @@ pub(crate) fn window_control_dispatch(
             window_control_open_thread(panel, &request, window, cx)?;
             Ok(serde_json::json!({ "opened": true }))
         }
+        Operation::OpenPlan => {
+            let plan_id = window_control_plan_id_from_request(&request)?;
+            window.dispatch_action(
+                Box::new(zed_actions::plan_graph::OpenPlan {
+                    plan_id: plan_id.into(),
+                }),
+                cx,
+            );
+            Ok(serde_json::json!({ "opened": true }))
+        }
         Operation::Find => Ok(panel.read_with(cx, |panel, cx| {
             let mut value = window_control_find(panel, window, request.selector.as_deref(), cx);
             let tree = window_control_tree(
@@ -6981,6 +6991,22 @@ fn window_control_open_thread(
         panel.open_thread(session_id, None, None, window, cx)
     });
     Ok(())
+}
+
+fn window_control_plan_id_from_request(request: &agent::WindowControlRequest) -> Result<String> {
+    if let Some(url) = request.url.as_deref() {
+        window_control_plan_id_from_url(url).ok_or_else(|| anyhow!("Not a plan URL: {url:?}"))
+    } else if let Some(plan_id) = request.plan_id.as_deref() {
+        Ok(plan_id.to_string())
+    } else {
+        Err(anyhow!("`open_plan` requires `plan_id` or `url`"))
+    }
+}
+
+fn window_control_plan_id_from_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("zed:///agent/plan/")?;
+    let id = rest.split(['?', '#']).next().unwrap_or(rest);
+    Some(id.to_string())
 }
 
 /// Map a supported action name to a typed action, so `dispatch_action` can

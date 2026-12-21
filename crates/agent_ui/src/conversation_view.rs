@@ -3764,8 +3764,8 @@ fn render_agent_markdown(
             border: false,
         })
         .image_resolver(move |dest_url, _cx| resolve_agent_image(dest_url, &worktree_roots))
-        .on_url_click(move |text, window, cx| {
-            thread_view::open_link(text, &workspace, window, cx);
+        .on_url_click(move |text, modifiers, window, cx| {
+            thread_view::open_link(text, modifiers, &workspace, window, cx);
         })
         .on_code_span_link(move |text, cx| resolver.try_resolve(text, cx))
 }

@@ -1314,7 +1314,7 @@ impl InfoPopover {
                                     wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
                                     border: false,
                                 })
-                                .on_url_click(move |link, window, cx| {
+                                .on_url_click(move |link, _, window, cx| {
                                     open_markdown_url(
                                         this2
                                             .read_with(cx, |editor, _| editor.workspace())
@@ -1440,7 +1440,7 @@ impl DiagnosticPopover {
                                     border: false,
                                 })
                                 .on_url_click(
-                                    move |link, window, cx| {
+                                    move |link, _, window, cx| {
                                         if let Some(renderer) = GlobalDiagnosticRenderer::global(cx)
                                         {
                                             this.update(cx, |this, cx| {
