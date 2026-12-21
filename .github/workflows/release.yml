@@ -105,7 +105,7 @@ jobs:
 
       - name: Allow PowerShell scripts
         shell: cmd
-        run: 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force"'
+        run: 'powershell -NoProfile -Command "Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force"'
 
       - name: Compute version
         shell: powershell
