@@ -35,8 +35,8 @@ use collections::{HashMap, HashSet};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Edges, Entity,
     FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla, Image,
-    ImageFormat, ImageSource, KeyContext, Length, MouseButton, MouseDownEvent, MouseEvent,
-    MouseMoveEvent, MouseUpEvent, Point, ScrollHandle, Stateful, StrikethroughStyle,
+    ImageFormat, ImageSource, KeyContext, Length, Modifiers, MouseButton, MouseDownEvent,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, Point, ScrollHandle, Stateful, StrikethroughStyle,
     StyleRefinement, StyledImage, StyledText, Subscription, Task, TextAlign, TextLayout, TextRun,
     TextStyle, TextStyleRefinement, WrappedLineLayout, actions, canvas, img, point, quad, relative,
     size,
@@ -1620,7 +1620,7 @@ pub struct MarkdownElement {
     markdown: Entity<Markdown>,
     style: MarkdownStyle,
     code_block_renderer: CodeBlockRenderer,
-    on_url_click: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App)>>,
+    on_url_click: Option<Rc<dyn Fn(SharedString, Modifiers, &mut Window, &mut App)>>,
     on_url_hover: Option<UrlHoverCallback>,
     code_span_link: Option<CodeSpanLinkCallback>,
     on_source_click: Option<SourceClickCallback>,
@@ -1696,7 +1696,7 @@ impl MarkdownElement {
 
     pub fn on_url_click(
         mut self,
-        handler: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+        handler: impl Fn(SharedString, Modifiers, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_url_click = Some(Rc::new(handler));
         self
@@ -1843,9 +1843,9 @@ impl MarkdownElement {
                         .top_0()
                         .left_0(),
                     )
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |event, window, cx| {
                         if let Some(ref on_url_click) = url_click {
-                            on_url_click(click_url.clone(), window, cx);
+                            on_url_click(click_url.clone(), event.modifiers(), window, cx);
                         } else {
                             cx.open_url(&click_url);
                         }
@@ -2365,7 +2365,7 @@ impl MarkdownElement {
                             == Some(&pressed_link)
                     {
                         if let Some(open_url) = on_open_url.as_ref() {
-                            open_url(pressed_link.destination_url, window, cx);
+                            open_url(pressed_link.destination_url, event.modifiers, window, cx);
                         } else {
                             cx.open_url(&pressed_link.destination_url);
                         }

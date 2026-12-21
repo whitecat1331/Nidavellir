@@ -392,7 +392,7 @@ impl Render for LanguageServerPrompt {
                                 wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
                                 border: false,
                             })
-                            .on_url_click(|link, window, cx| {
+                            .on_url_click(|link, _, window, cx| {
                                 if let Some(workspace) = Workspace::for_window(window, cx) {
                                     workspace.update(cx, |workspace, cx| {
                                         workspace.open_url_or_file(&link, None, window, cx);

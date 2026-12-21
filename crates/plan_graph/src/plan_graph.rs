@@ -18,8 +18,8 @@ use chrono::{DateTime, Utc};
 use editor::Editor;
 use fs::Fs;
 use gpui::{
-    Action, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, Render, SharedString, WeakEntity, Window, actions, px,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    Render, WeakEntity, Window, actions, px,
 };
 use notifications::status_toast::StatusToast;
 use plan_flow::{Attempt, DoneEntry, GraphState, ROUTE, STALL_SECONDS, is_human_gate, next_ready};
@@ -28,21 +28,13 @@ use plan_store::{
     PlanParentRow, PlanStore,
 };
 use project::Project;
-use schemars::JsonSchema;
-use serde::Deserialize;
 use ui::{Button, Color, Label, LabelSize, prelude::*};
 use workspace::Workspace;
 use workspace::item::Item;
 
-actions!(plan_graph, [DeployPlanGraph]);
+pub use zed_actions::plan_graph::{OpenPlan, RevealPlan};
 
-/// Open a specific plan in the plan graph: reveals it in the tree and opens its
-/// page. Dispatched by thread-to-plan navigation (D21) and plan-page chips.
-#[derive(Clone, PartialEq, Debug, Deserialize, JsonSchema, Action)]
-#[action(namespace = plan_graph)]
-pub struct OpenPlan {
-    pub plan_id: SharedString,
-}
+actions!(plan_graph, [DeployPlanGraph]);
 
 /// The debugger loop's `stage→…→fix` sub-graph (1.29 D8).
 const DEBUGGER_SUB_GRAPH: [&str; 6] = ["stage", "test", "verify", "restart", "run", "fix"];
@@ -875,6 +867,54 @@ fn plan_markdown_path(progress_path: &str) -> Option<PathBuf> {
     Some(path.with_file_name(format!("{stem}.md")))
 }
 
+/// Open a plan's markdown file in the editor (the file-explorer "select the
+/// plan" view) so a plain click on a plan deep link lands on the raw plan rather
+/// than the structured graph. Falls back to no-op when the plan has no recorded
+/// file path (a plan the graph tool has not yet driven).
+fn reveal_plan_file(
+    workspace: &mut Workspace,
+    plan_id: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let store = PlanGraph::open_store();
+    let Some(path) = store.plan_path(plan_id).ok().flatten() else {
+        return;
+    };
+    let markdown_path = if path.ends_with(".md") {
+        PathBuf::from(&path)
+    } else {
+        plan_markdown_path(&path).unwrap_or_else(|| PathBuf::from(&path))
+    };
+    // The graph tool records paths with a `~` prefix (unexpanded); expand it
+    // before opening, since `open_abs_path` does not expand `~`.
+    let markdown_path = match markdown_path.to_string_lossy().strip_prefix("~/") {
+        Some(rest) => paths::home_dir().join(rest),
+        None => markdown_path,
+    };
+    let project = workspace.project().clone();
+    let entry_id = project.update(cx, |project, cx| {
+        let project_path = project.find_project_path(&markdown_path, cx)?;
+        project.entry_for_path(&project_path, cx).map(|entry| entry.id)
+    });
+    workspace
+        .open_abs_path(
+            markdown_path,
+            workspace::OpenOptions {
+                focus: Some(true),
+                ..Default::default()
+            },
+            window,
+            cx,
+        )
+        .detach_and_log_err(cx);
+    if let Some(entry_id) = entry_id {
+        project.update(cx, |_, cx| {
+            cx.emit(project::Event::RevealInProjectPanel(entry_id));
+        });
+    }
+}
+
 pub fn plan_id_from_path(path: &str) -> String {
     let name = path
         .rsplit(|c| c == '/' || c == '\\')
@@ -981,6 +1021,7 @@ pub struct PlanGraph {
     history_visible: bool,
     page_stack: Vec<String>,
     page: Option<PageData>,
+    not_found_plan: Option<String>,
     conversation_view: Option<Entity<agent_ui::ConversationView>>,
     coordinator_view: Option<Entity<agent_ui::ConversationView>>,
     driver_started: bool,
@@ -1023,6 +1064,7 @@ impl PlanGraph {
             history_visible: false,
             page_stack: Vec::new(),
             page: None,
+            not_found_plan: None,
             conversation_view: None,
             coordinator_view: None,
             driver_started: false,
@@ -1146,6 +1188,7 @@ impl PlanGraph {
             }
             None => {
                 self.page = None;
+                self.not_found_plan = None;
                 self.conversation_view = None;
                 self.driver_started = false;
             }
@@ -1159,6 +1202,7 @@ impl PlanGraph {
         }
         self.page_stack.clear();
         self.page = None;
+        self.not_found_plan = None;
         self.conversation_view = None;
         self.driver_started = false;
         cx.notify();
@@ -1167,8 +1211,11 @@ impl PlanGraph {
     fn load_page(&mut self, plan_id: &str) {
         let store = Self::open_store();
         let Some(plan) = self.plans.iter().find(|plan| plan.id == plan_id).cloned() else {
+            self.page = None;
+            self.not_found_plan = Some(plan_id.to_string());
             return;
         };
+        self.not_found_plan = None;
 
         let mut related = Vec::new();
         let mut blocking = Vec::new();
@@ -1720,6 +1767,21 @@ impl PlanGraph {
                             .child(view),
                     )
                 })
+                .into_any_element()
+        } else if let Some(plan_id) = &self.not_found_plan {
+            v_flex()
+                .size_full()
+                .p_8()
+                .gap_2()
+                .child(Label::new("Plan not found").size(LabelSize::Large))
+                .child(
+                    Label::new(format!(
+                        "No plan matches “{plan_id}”. It may have been renamed, \
+                         folded, or completed — check the tree on the left."
+                    ))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+                )
                 .into_any_element()
         } else {
             h_flex()
@@ -2479,6 +2541,9 @@ pub fn init(cx: &mut App) {
             item.update(cx, |graph, cx| {
                 graph.navigate_to_plan(plan_id.as_ref(), window, cx);
             });
+        });
+        workspace.register_action(|workspace: &mut Workspace, action: &RevealPlan, window, cx| {
+            reveal_plan_file(workspace, action.plan_id.as_ref(), window, cx);
         });
     })
     .detach();

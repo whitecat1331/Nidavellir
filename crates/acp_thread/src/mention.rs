@@ -36,6 +36,10 @@ pub enum MentionUri {
         id: acp::SessionId,
         name: String,
     },
+    Plan {
+        id: String,
+        name: String,
+    },
     /// Deprecated: kept so threads from before rules became skills still
     /// deserialize. `id` (an opaque `prompt_store::PromptId`) is preserved
     /// verbatim so re-saved threads stay loadable by older Zed versions.
@@ -151,6 +155,13 @@ impl MentionUri {
                     let name = single_query_param(&url, "name")?.context("Missing thread name")?;
                     Ok(Self::Thread {
                         id: acp::SessionId::new(thread_id),
+                        name,
+                    })
+                } else if let Some(plan_id) = path.strip_prefix("/agent/plan/") {
+                    let name = single_query_param(&url, "name")?
+                        .unwrap_or_else(|| plan_id.to_string());
+                    Ok(Self::Plan {
+                        id: plan_id.to_string(),
                         name,
                     })
                 } else if let Some(rule_id) = path.strip_prefix("/agent/rule/") {
@@ -323,6 +334,7 @@ impl MentionUri {
             } => Some(skill_file_path),
             MentionUri::PastedImage { .. }
             | MentionUri::Thread { .. }
+            | MentionUri::Plan { .. }
             | MentionUri::Rule { .. }
             | MentionUri::Diagnostics { .. }
             | MentionUri::Fetch { .. }
@@ -342,6 +354,7 @@ impl MentionUri {
             MentionUri::PastedImage { name } => name.clone(),
             MentionUri::Symbol { name, .. } => name.clone(),
             MentionUri::Thread { name, .. } => name.clone(),
+            MentionUri::Plan { name, .. } => name.clone(),
             MentionUri::Rule { name, .. } => name.clone(),
             MentionUri::Diagnostics { .. } => "Diagnostics".to_string(),
             MentionUri::TerminalSelection { line_count } => {
@@ -443,6 +456,7 @@ impl MentionUri {
                 .unwrap_or_else(|| IconName::Folder.path().into()),
             MentionUri::Symbol { .. } => IconName::Code.path().into(),
             MentionUri::Thread { .. } => IconName::Thread.path().into(),
+            MentionUri::Plan { .. } => IconName::ListTodo.path().into(),
             MentionUri::Rule { .. } => IconName::Reader.path().into(),
             MentionUri::Diagnostics { .. } => IconName::Warning.path().into(),
             MentionUri::TerminalSelection { .. } => IconName::Terminal.path().into(),
@@ -523,6 +537,12 @@ impl MentionUri {
             MentionUri::Thread { name, id } => {
                 let mut url = Url::parse("zed:///").unwrap();
                 url.set_path(&format!("/agent/thread/{id}"));
+                url.query_pairs_mut().append_pair("name", name);
+                url
+            }
+            MentionUri::Plan { name, id } => {
+                let mut url = Url::parse("zed:///").unwrap();
+                url.set_path(&format!("/agent/plan/{id}"));
                 url.query_pairs_mut().append_pair("name", name);
                 url
             }
@@ -1333,6 +1353,33 @@ mod tests {
             _ => panic!("Expected Thread variant"),
         }
         assert_eq!(parsed.to_uri().to_string(), thread_uri);
+    }
+
+    #[test]
+    fn test_parse_plan_uri() {
+        let plan_uri = "zed:///agent/plan/plan-graph-search?name=Plan+graph+search";
+        let parsed = MentionUri::parse(plan_uri, PathStyle::local()).unwrap();
+        match &parsed {
+            MentionUri::Plan { id, name } => {
+                assert_eq!(id, "plan-graph-search");
+                assert_eq!(name, "Plan graph search");
+            }
+            _ => panic!("Expected Plan variant"),
+        }
+        assert_eq!(parsed.to_uri().to_string(), plan_uri);
+    }
+
+    #[test]
+    fn test_parse_plan_uri_without_name() {
+        let parsed = MentionUri::parse("zed:///agent/plan/plan-graph-search", PathStyle::local())
+            .unwrap();
+        assert_eq!(
+            parsed,
+            MentionUri::Plan {
+                id: "plan-graph-search".to_string(),
+                name: "plan-graph-search".to_string(),
+            }
+        );
     }
 
     #[test]
