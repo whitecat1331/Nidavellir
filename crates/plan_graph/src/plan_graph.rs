@@ -1421,12 +1421,12 @@ impl PlanGraph {
             // Mirror the plan link (and driver marker) into the sidebar metadata
             // store now, so the plan badge and sidebar row exist without waiting
             // for a later conversation event (which may race thread creation).
-            let thread_id = view.read(cx).thread_id;
+            let thread_id = view.read(cx).parent_id();
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 if let Some(metadata) = store.entry(thread_id) {
                     store.save(
                         ThreadMetadata {
-                            plan_path: Some(plan_path.clone()),
+                            plan_path: plan_path.clone(),
                             driver: is_driver,
                             ..metadata.clone()
                         },
