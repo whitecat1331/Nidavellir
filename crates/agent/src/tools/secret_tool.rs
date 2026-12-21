@@ -685,8 +685,8 @@ fn consumer_is_allowed(name: &str, program: &str, args: &[String]) -> Result<boo
     };
     let text = std::fs::read_to_string(&path)
         .map_err(|error| format!("reading the consumer registry {}: {error}", path.display()))?;
-    let registry: HashMap<String, Vec<Vec<String>>> =
-        serde_json::from_str(&text).map_err(|error| format!("parsing the consumer registry: {error}"))?;
+    let registry: HashMap<String, Vec<Vec<String>>> = serde_json::from_str(&text)
+        .map_err(|error| format!("parsing the consumer registry: {error}"))?;
     let Some(allowed) = registry.get(name) else {
         return Ok(false);
     };
@@ -700,9 +700,7 @@ fn consumer_is_allowed(name: &str, program: &str, args: &[String]) -> Result<boo
 /// it, so a registered `["python3", "/abs/script.py"]` admits
 /// `python3 /abs/script.py --flag` while still refusing `python3 -c ...`.
 fn matches_any_prefix(command: &[String], prefixes: &[Vec<String>]) -> bool {
-    prefixes
-        .iter()
-        .any(|prefix| command.starts_with(prefix))
+    prefixes.iter().any(|prefix| command.starts_with(prefix))
 }
 
 async fn record_event(
@@ -796,7 +794,10 @@ mod tests {
         ));
         assert!(!matches_any_prefix(&["cat".into()], &prefixes));
         assert!(!matches_any_prefix(&["base64".into()], &prefixes));
-        assert!(!matches_any_prefix(&["sh".into(), "-c".into(), "cat".into()], &prefixes));
+        assert!(!matches_any_prefix(
+            &["sh".into(), "-c".into(), "cat".into()],
+            &prefixes
+        ));
     }
 
     #[test]
