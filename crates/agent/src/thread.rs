@@ -9257,6 +9257,59 @@ mod tests {
         })
     }
 
+    #[gpui::test]
+    async fn test_current_role_is_none_without_a_plan(cx: &mut TestAppContext) {
+        let (thread, _events, _fake) = setup_thread_for_test(cx).await;
+        let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
+        assert_eq!(role, None);
+    }
+
+    #[gpui::test]
+    async fn test_current_role_is_researcher_when_planning(cx: &mut TestAppContext) {
+        let (thread, _events, _fake) = setup_thread_for_test(cx).await;
+        cx.update(|cx| thread.update(cx, |thread, cx| thread.set_planning(true, cx)));
+        let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
+        assert_eq!(role, Some("researcher"));
+    }
+
+    #[gpui::test]
+    async fn test_current_role_is_none_for_a_dangling_plan_path(cx: &mut TestAppContext) {
+        let (thread, _events, _fake) = setup_thread_for_test(cx).await;
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.set_plan_path(Some("/nonexistent/progress.json".to_string()), cx);
+            })
+        });
+        let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
+        assert_eq!(role, None);
+    }
+
+    #[gpui::test]
+    async fn test_current_role_tracks_the_linked_plan_node(cx: &mut TestAppContext) {
+        let (thread, _events, _fake) = setup_thread_for_test(cx).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let state = r#"{
+            "plan": "x",
+            "repo": "zed",
+            "done": [
+                {"node": "plan", "artifact": "x", "at": ""},
+                {"node": "promote", "artifact": "x", "at": ""},
+                {"node": "claim", "artifact": "x", "at": ""},
+                {"node": "fork", "artifact": "x", "at": ""}
+            ],
+            "next": [],
+            "blocker": null
+        }"#;
+        std::fs::write(&path, state).unwrap();
+        let path_string = path.to_string_lossy().into_owned();
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| thread.set_plan_path(Some(path_string), cx))
+        });
+        let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
+        assert_eq!(role, Some("implementer"));
+    }
+
     fn set_auto_compact_settings(cx: &mut App, auto_compact: agent_settings::AutoCompactSettings) {
         let mut settings = AgentSettings::get_global(cx).clone();
         settings.auto_compact = auto_compact;
