@@ -158,8 +158,8 @@ impl MentionUri {
                         name,
                     })
                 } else if let Some(plan_id) = path.strip_prefix("/agent/plan/") {
-                    let name = single_query_param(&url, "name")?
-                        .unwrap_or_else(|| plan_id.to_string());
+                    let name =
+                        single_query_param(&url, "name")?.unwrap_or_else(|| plan_id.to_string());
                     Ok(Self::Plan {
                         id: plan_id.to_string(),
                         name,
@@ -1371,8 +1371,8 @@ mod tests {
 
     #[test]
     fn test_parse_plan_uri_without_name() {
-        let parsed = MentionUri::parse("zed:///agent/plan/plan-graph-search", PathStyle::local())
-            .unwrap();
+        let parsed =
+            MentionUri::parse("zed:///agent/plan/plan-graph-search", PathStyle::local()).unwrap();
         assert_eq!(
             parsed,
             MentionUri::Plan {

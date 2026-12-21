@@ -4,8 +4,8 @@ use acp_thread::MentionUri;
 use agent_client_protocol::schema::v1 as acp;
 use editor::Editor;
 use gpui::{
-    Animation, AnimationExt, AnyView, Context, IntoElement, Modifiers, TaskExt, WeakEntity,
-    Window, pulsating_between,
+    Animation, AnimationExt, AnyView, Context, IntoElement, Modifiers, TaskExt, WeakEntity, Window,
+    pulsating_between,
 };
 use language::Buffer;
 use rope::Point;
@@ -204,16 +204,12 @@ fn open_mention_uri(
         MentionUri::Plan { id, .. } => {
             if modifiers.secondary() {
                 window.dispatch_action(
-                    Box::new(zed_actions::plan_graph::OpenPlan {
-                        plan_id: id.into(),
-                    }),
+                    Box::new(zed_actions::plan_graph::OpenPlan { plan_id: id.into() }),
                     cx,
                 );
             } else {
                 window.dispatch_action(
-                    Box::new(zed_actions::plan_graph::RevealPlan {
-                        plan_id: id.into(),
-                    }),
+                    Box::new(zed_actions::plan_graph::RevealPlan { plan_id: id.into() }),
                     cx,
                 );
             }
