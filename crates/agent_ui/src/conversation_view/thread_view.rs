@@ -13790,16 +13790,12 @@ pub(crate) fn open_link(
             MentionUri::Plan { id, .. } => {
                 if modifiers.secondary() {
                     window.dispatch_action(
-                        Box::new(zed_actions::plan_graph::OpenPlan {
-                            plan_id: id.into(),
-                        }),
+                        Box::new(zed_actions::plan_graph::OpenPlan { plan_id: id.into() }),
                         cx,
                     );
                 } else {
                     window.dispatch_action(
-                        Box::new(zed_actions::plan_graph::RevealPlan {
-                            plan_id: id.into(),
-                        }),
+                        Box::new(zed_actions::plan_graph::RevealPlan { plan_id: id.into() }),
                         cx,
                     );
                 }
@@ -14030,7 +14026,13 @@ mod tests {
 
         // Relative path — call from multi_workspace so the inner workspace entity is not locked
         multi_workspace.update_in(cx, |_, window, cx| {
-            open_link("src/main.rs".into(), gpui::Modifiers::default(), &workspace_weak, window, cx);
+            open_link(
+                "src/main.rs".into(),
+                gpui::Modifiers::default(),
+                &workspace_weak,
+                window,
+                cx,
+            );
         });
         cx.run_until_parked();
         workspace.read_with(cx, |workspace, cx| {
@@ -14042,7 +14044,13 @@ mod tests {
         });
 
         multi_workspace.update_in(cx, |_, window, cx| {
-            open_link("src/main.rs#L2".into(), gpui::Modifiers::default(), &workspace_weak, window, cx);
+            open_link(
+                "src/main.rs#L2".into(),
+                gpui::Modifiers::default(),
+                &workspace_weak,
+                window,
+                cx,
+            );
         });
         cx.run_until_parked();
         let editor = workspace.read_with(cx, |workspace, cx| {
@@ -14059,7 +14067,13 @@ mod tests {
         // Absolute path
         let abs_path: SharedString = path!("/project/src/main.rs").to_string().into();
         multi_workspace.update_in(cx, |_, window, cx| {
-            open_link(abs_path, gpui::Modifiers::default(), &workspace_weak, window, cx);
+            open_link(
+                abs_path,
+                gpui::Modifiers::default(),
+                &workspace_weak,
+                window,
+                cx,
+            );
         });
         cx.run_until_parked();
         workspace.read_with(cx, |workspace, cx| {
@@ -14095,7 +14109,13 @@ mod tests {
 
         let open_link_and_active_path = |url: String, cx: &mut gpui::VisualTestContext| {
             multi_workspace.update_in(cx, |_, window, cx| {
-                open_link(url.into(), gpui::Modifiers::default(), &workspace_weak, window, cx);
+                open_link(
+                    url.into(),
+                    gpui::Modifiers::default(),
+                    &workspace_weak,
+                    window,
+                    cx,
+                );
             });
             cx.run_until_parked();
             workspace.read_with(cx, |workspace, cx| {
