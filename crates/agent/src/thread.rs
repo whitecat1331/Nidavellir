@@ -5413,6 +5413,9 @@ impl Thread {
         if self.planning {
             system_prompt = format!("{}\n\n{system_prompt}", crate::plan_framing());
         }
+        if self.driver {
+            system_prompt = format!("{}\n\n{system_prompt}", crate::plan_driver_framing());
+        }
         if let Some(banner) = crate::plan_state_banner(self.plan_path.as_deref()) {
             system_prompt = format!("{banner}\n\n{system_prompt}");
         }
