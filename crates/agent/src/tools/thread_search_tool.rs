@@ -582,6 +582,7 @@ mod tests {
             workspace_id: None,
             plan_path: None,
             driver: false,
+            planning: false,
         }
     }
 

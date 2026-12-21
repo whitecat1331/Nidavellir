@@ -45,6 +45,10 @@ pub struct DbThreadMetadata {
     /// has at most one driver; side threads share `plan_path` but are not the
     /// driver.
     pub driver: bool,
+    /// Whether this thread is in plan mode (a plan-graph coordinator thread).
+    /// Denormalized so the Plans-root dashboard can list coordinator threads
+    /// without deserializing every thread's full body.
+    pub planning: bool,
 }
 
 impl From<&DbThreadMetadata> for acp_thread::AgentSessionInfo {
@@ -824,6 +828,12 @@ impl ThreadsDatabase {
         {
             s().ok();
         }
+        if let Ok(mut s) = connection.exec(indoc! {"
+            ALTER TABLE threads ADD COLUMN planning INTEGER NOT NULL DEFAULT 0
+        "})
+        {
+            s().ok();
+        }
 
         // `list_threads` orders by `updated_at DESC, created_at DESC`; without an
         // index SQLite full-scans the blob-heavy `threads` table and temp-sorts it
@@ -910,6 +920,7 @@ impl ThreadsDatabase {
         let title = thread.title.to_string();
         let plan_path = thread.plan_path.clone();
         let driver = thread.driver;
+        let planning = thread.planning;
         let updated_at = thread.updated_at.to_rfc3339();
         let parent_id = thread
             .subagent_context
@@ -979,10 +990,16 @@ impl ThreadsDatabase {
         ))?;
 
         let mut update_metadata = connection
-            .exec_bound::<(Option<String>, Option<String>, i64, Arc<str>)>(indoc! {"
-            UPDATE threads SET dedup_key = ?1, plan_path = ?2, driver = ?3 WHERE id = ?4
+            .exec_bound::<(Option<String>, Option<String>, i64, i64, Arc<str>)>(indoc! {"
+            UPDATE threads SET dedup_key = ?1, plan_path = ?2, driver = ?3, planning = ?4 WHERE id = ?5
         "})?;
-        update_metadata((dedup_key, plan_path, i64::from(driver), id_for_dedup))?;
+        update_metadata((
+            dedup_key,
+            plan_path,
+            i64::from(driver),
+            i64::from(planning),
+            id_for_dedup,
+        ))?;
 
         Ok(json_data.len())
     }
@@ -994,14 +1011,14 @@ impl ThreadsDatabase {
             let connection = connection.lock();
 
             let mut select = connection
-                .select_bound::<(), (Arc<str>, Option<Arc<str>>, Option<String>, Option<String>, Option<String>, String, String, Option<String>, Option<String>, i64)>(indoc! {"
-                SELECT id, parent_id, folder_paths, folder_paths_order, workspace_id, summary, updated_at, created_at, plan_path, driver FROM threads WHERE merged_into IS NULL ORDER BY updated_at DESC, created_at DESC
+                .select_bound::<(), (Arc<str>, Option<Arc<str>>, Option<String>, Option<String>, Option<String>, String, String, Option<String>, Option<String>, i64, i64)>(indoc! {"
+                SELECT id, parent_id, folder_paths, folder_paths_order, workspace_id, summary, updated_at, created_at, plan_path, driver, planning FROM threads WHERE merged_into IS NULL ORDER BY updated_at DESC, created_at DESC
             "})?;
 
             let rows = select(())?;
             let mut threads = Vec::new();
 
-            for (id, parent_id, folder_paths, folder_paths_order, workspace_id, summary, updated_at, created_at, plan_path, driver) in rows {
+            for (id, parent_id, folder_paths, folder_paths_order, workspace_id, summary, updated_at, created_at, plan_path, driver, planning) in rows {
                 let folder_paths = folder_paths
                     .map(|paths| {
                         PathList::deserialize(&util::path_list::SerializedPathList {
@@ -1026,6 +1043,7 @@ impl ThreadsDatabase {
                     workspace_id,
                     plan_path,
                     driver: driver != 0,
+                    planning: planning != 0,
                 });
             }
 
