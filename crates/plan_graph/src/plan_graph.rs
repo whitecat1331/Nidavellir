@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_client_protocol::schema::v1 as acp;
+use agent_ui::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
 use chrono::{DateTime, Utc};
 use editor::Editor;
 use fs::Fs;
@@ -1415,6 +1416,22 @@ impl PlanGraph {
                 thread.set_plan_path(plan_path.clone(), cx);
                 if is_driver {
                     thread.set_driver(true, cx);
+                }
+            });
+            // Mirror the plan link (and driver marker) into the sidebar metadata
+            // store now, so the plan badge and sidebar row exist without waiting
+            // for a later conversation event (which may race thread creation).
+            let thread_id = view.read(cx).thread_id;
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                if let Some(metadata) = store.entry(thread_id) {
+                    store.save(
+                        ThreadMetadata {
+                            plan_path: Some(plan_path.clone()),
+                            driver: is_driver,
+                            ..metadata.clone()
+                        },
+                        cx,
+                    );
                 }
             });
             applied.set(true);
