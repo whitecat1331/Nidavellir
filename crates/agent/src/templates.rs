@@ -167,6 +167,22 @@ pub fn role_for_node(node: &str) -> &'static str {
     }
 }
 
+/// The badge's human-facing label for a role: a lower-kebab role like
+/// `thread-coordinator` becomes title case (`Thread Coordinator`).
+pub fn role_display_name(role: &str) -> String {
+    role.split('-')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The forced-consultation overlay (plan 1.31, Layer 1). When a thread is
 /// executing a plan the harness computes `graph coordinate` and injects this
 /// banner into every request, so the next node and the role it requires are
@@ -305,6 +321,15 @@ mod tests {
 
         let with_status = plan_state_framing("accept", &["plan".to_string()], Some("retry it"));
         assert!(with_status.contains("- Status: retry it"));
+    }
+
+    #[test]
+    fn test_role_display_name() {
+        assert_eq!(role_display_name("researcher"), "Researcher");
+        assert_eq!(role_display_name("thread-coordinator"), "Thread Coordinator");
+        assert_eq!(role_display_name("deterministic-verifier"), "Deterministic Verifier");
+        assert_eq!(role_display_name("human-in-the-loop"), "Human In The Loop");
+        assert_eq!(role_display_name("implementer"), "Implementer");
     }
 
     #[test]

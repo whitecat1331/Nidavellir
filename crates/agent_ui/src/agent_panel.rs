@@ -6090,6 +6090,10 @@ impl AgentPanel {
                     .as_ref()
                     .and_then(|m| m.session_id.as_ref())
                     .map(|session_id| session_id.0.to_string()),
+                "role": self
+                    .active_native_agent_thread(cx)
+                    .and_then(|thread| thread.read(cx).current_role())
+                    .map(agent::role_display_name),
             })
         });
 
@@ -6137,6 +6141,19 @@ impl AgentPanel {
                 action: None,
             });
         }
+
+        let role = self
+            .active_native_agent_thread(cx)
+            .and_then(|thread| thread.read(cx).current_role());
+        selectors.push(WindowControlSelector {
+            id: "agent_panel.role_badge".into(),
+            label: "Role badge".into(),
+            visible: role.is_some(),
+            focused: false,
+            text: role.map(|role| format!("Role: {}", agent::role_display_name(role))),
+            focus_handle: None,
+            action: None,
+        });
 
         selectors.push(WindowControlSelector {
             id: "agent_panel.new_thread".into(),
