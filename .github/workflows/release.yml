@@ -107,8 +107,17 @@ jobs:
         shell: cmd
         run: 'powershell -NoProfile -Command "Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force"'
 
+      - name: Install PowerShell 7
+        shell: cmd
+        run: |
+          if not exist C:\build\pwsh\pwsh.exe (
+            curl -L -o C:\build\pwsh.zip https://github.com/PowerShell/PowerShell/releases/download/v7.4.6/PowerShell-7.4.6-win-x64.zip
+            powershell -NoProfile -Command "Expand-Archive -Path C:\build\pwsh.zip -DestinationPath C:\build\pwsh -Force"
+          )
+          echo C:\build\pwsh>> %GITHUB_PATH%
+
       - name: Compute version
-        shell: powershell
+        shell: pwsh
         run: |
           $line = Get-Content crates/zed/Cargo.toml | Where-Object { $_ -match '^version\s*=' } | Select-Object -First 1
           $version = ($line -split '"')[1]
@@ -116,11 +125,11 @@ jobs:
           Write-Host "version $version"
 
       - name: Add cargo to PATH
-        shell: powershell
+        shell: pwsh
         run: Add-Content -Path $env:GITHUB_PATH -Value "C:\Users\builder\.cargo\bin"
 
       - name: Bundle Windows
-        shell: powershell
+        shell: pwsh
         env:
           CI: 'true'
           RELEASE_VERSION: ${{ env.VERSION }}
