@@ -1976,9 +1976,7 @@ impl PlanGraph {
                                             );
                                         },
                                     ))
-                                    .child(
-                                        Label::new(thread.title.clone()).size(LabelSize::Small),
-                                    )
+                                    .child(Label::new(thread.title.clone()).size(LabelSize::Small))
                                     .into_any_element()
                             }))
                             .into_any_element(),
