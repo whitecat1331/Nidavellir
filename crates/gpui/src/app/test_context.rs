@@ -135,9 +135,7 @@ impl TestAppContext {
             // Wire the software renderer so `VisualTestContext::capture_screenshot`
             // can rasterize a view without an OS window.
             Some(Box::new(|| {
-                Some(
-                    Box::new(SoftwareHeadlessRenderer::new()) as Box<dyn PlatformHeadlessRenderer>
-                )
+                Some(Box::new(SoftwareHeadlessRenderer::new()) as Box<dyn PlatformHeadlessRenderer>)
             })),
         );
         let asset_source = Arc::new(());

@@ -2631,7 +2631,16 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at(
             worktree.path(),
-            &["plan", "promote", "claim", "fork", "implement", "verify", "compile", "accept"],
+            &[
+                "plan",
+                "promote",
+                "claim",
+                "fork",
+                "implement",
+                "verify",
+                "compile",
+                "accept",
+            ],
         );
         let inputs = vec!["operation:merge ref:wip/foo protected:true".to_string()];
 
@@ -2642,8 +2651,7 @@ mod tests {
     fn plan_gate_allows_wip_branch_push() {
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at_verify_progress(worktree.path());
-        let inputs =
-            vec!["operation:push ref:wip/graph-gate-push-fix protected:false".to_string()];
+        let inputs = vec!["operation:push ref:wip/graph-gate-push-fix protected:false".to_string()];
 
         // A wip/<slug> push is the remote compiler's build-enabling fetch, not a
         // source mutation, so the gate falls through even while `verify` is ready.

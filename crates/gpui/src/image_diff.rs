@@ -80,9 +80,7 @@ pub fn diff_images(baseline: &RgbaImage, current: &RgbaImage, tolerance: u8) -> 
             .0
             .iter()
             .zip(curr.0.iter())
-            .any(|(base_channel, curr_channel)| {
-                base_channel.abs_diff(*curr_channel) > tolerance
-            });
+            .any(|(base_channel, curr_channel)| base_channel.abs_diff(*curr_channel) > tolerance);
         if differs {
             changed[index] = true;
             changed_count += 1;
@@ -99,12 +97,7 @@ pub fn diff_images(baseline: &RgbaImage, current: &RgbaImage, tolerance: u8) -> 
     }
 }
 
-fn build_diff_image(
-    baseline: &RgbaImage,
-    changed: &[bool],
-    width: u32,
-    height: u32,
-) -> RgbaImage {
+fn build_diff_image(baseline: &RgbaImage, changed: &[bool], width: u32, height: u32) -> RgbaImage {
     let mut out = Vec::with_capacity(changed.len() * 4);
     for (index, baseline_pixel) in baseline.pixels().enumerate() {
         if changed[index] {
@@ -218,9 +211,7 @@ fn assert_image_snapshot_impl(
             let old = old.to_rgba8();
             let review = diff_images(&old, current, tolerance);
             old.save(artifact_path(golden_path, "baseline"))?;
-            review
-                .diff_image
-                .save(artifact_path(golden_path, "diff"))?;
+            review.diff_image.save(artifact_path(golden_path, "diff"))?;
         }
         current.save(golden_path)?;
         return Ok(());
@@ -421,7 +412,8 @@ mod tests {
         let expected = RgbaImage::from_pixel(image.width(), image.height(), rgba(255, 0, 0, 255));
         let diff = diff_images(&expected, &image, 0);
         assert_eq!(
-            diff.mismatch_ratio, 0.0,
+            diff.mismatch_ratio,
+            0.0,
             "captured view differs from a solid red quad ({} regions)",
             diff.regions.len()
         );
@@ -441,26 +433,26 @@ mod tests {
             _cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
             let background = self.background;
-            gpui::div()
-                .size_full()
-                .bg(background)
-                .child(
-                    gpui::div()
-                        .w(gpui::px(220.))
-                        .h(gpui::px(140.))
-                        .rounded_md()
-                        .bg(gpui::rgb(0xff_ff_ff))
-                        .border_1()
-                        .border_color(gpui::rgb(0x88_88_88))
-                        .overflow_hidden()
-                        .child(gpui::div().h(gpui::px(48.)).w_full().bg(
-                            gpui::linear_gradient(
+            gpui::div().size_full().bg(background).child(
+                gpui::div()
+                    .w(gpui::px(220.))
+                    .h(gpui::px(140.))
+                    .rounded_md()
+                    .bg(gpui::rgb(0xff_ff_ff))
+                    .border_1()
+                    .border_color(gpui::rgb(0x88_88_88))
+                    .overflow_hidden()
+                    .child(
+                        gpui::div()
+                            .h(gpui::px(48.))
+                            .w_full()
+                            .bg(gpui::linear_gradient(
                                 90.,
                                 gpui::linear_color_stop(gpui::rgb(0x33_66_ff), 0.),
                                 gpui::linear_color_stop(gpui::rgb(0x00_cc_99), 1.),
-                            ),
-                        )),
-                )
+                            )),
+                    ),
+            )
         }
     }
 

@@ -1251,9 +1251,10 @@ impl PlanStore {
     }
 
     pub fn upsert_phase(&self, phase: &PhaseRow) -> Result<()> {
-        let mut upsert = self
-            .connection
-            .exec_bound::<(String, i64, String, bool, Option<String>, Option<String>)>(indoc! {"
+        let mut upsert =
+            self.connection
+                .exec_bound::<(String, i64, String, bool, Option<String>, Option<String>)>(
+                    indoc! {"
             INSERT INTO phases (plan_id, idx, title, gated, acceptance, falsifying)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             ON CONFLICT(plan_id, idx) DO UPDATE SET
@@ -1261,7 +1262,8 @@ impl PlanStore {
                 gated = excluded.gated,
                 acceptance = excluded.acceptance,
                 falsifying = excluded.falsifying
-        "})?;
+        "},
+                )?;
         upsert((
             normalize_plan_id(&phase.plan_id),
             phase.idx,
@@ -1536,7 +1538,10 @@ mod tests {
             .unwrap();
 
         let handoff = store.handoff("PLAN_A").unwrap().expect("handoff exists");
-        assert_eq!(handoff.thread.as_deref(), Some("zed:///agent/thread/uuid-1"));
+        assert_eq!(
+            handoff.thread.as_deref(),
+            Some("zed:///agent/thread/uuid-1")
+        );
         assert_eq!(handoff.surfaces, vec!["crates/gpui", "crates/agent"]);
         assert_eq!(handoff.phases.len(), 2);
         assert!(handoff.phases[0].gated);

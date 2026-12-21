@@ -259,7 +259,7 @@ mod tests {
         assert!(mode_framing(builtin_profiles::MINIMAL).is_none());
         assert!(plan_framing().contains("plan-manager"));
         assert!(plan_framing().contains("base-mode permissions"));
-    assert!(plan_framing().contains("researcher"));
+        assert!(plan_framing().contains("researcher"));
     }
 
     #[test]

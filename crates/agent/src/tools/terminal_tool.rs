@@ -723,8 +723,7 @@ async fn run_terminal_tool(
             ),
             None => reason.to_string(),
         };
-        let approve =
-            cx.update(|cx| event_stream.authorize_sandbox(request.clone(), reason, cx));
+        let approve = cx.update(|cx| event_stream.authorize_sandbox(request.clone(), reason, cx));
         if let Err(error) = approve.await {
             if want_unsandboxed {
                 return Ok(format!(
@@ -1781,10 +1780,7 @@ fn protected_ref_hint(command: &str) -> Option<&'static str> {
     if !tokens.contains(&"git") {
         return None;
     }
-    PROTECTED
-        .iter()
-        .copied()
-        .find(|name| tokens.contains(name))
+    PROTECTED.iter().copied().find(|name| tokens.contains(name))
 }
 
 #[cfg(test)]
@@ -1795,7 +1791,10 @@ mod tests {
     fn protected_ref_refusal_names_the_protected_ref() {
         let refusal = protected_ref_refusal("git merge wip/foo", Some("feature")).unwrap();
         assert!(refusal.contains("feature"), "refusal was: {refusal}");
-        assert!(refusal.contains("native `git` tool"), "refusal was: {refusal}");
+        assert!(
+            refusal.contains("native `git` tool"),
+            "refusal was: {refusal}"
+        );
         assert_eq!(
             protected_ref_refusal("git push origin wip/foo", Some("feature")),
             None
