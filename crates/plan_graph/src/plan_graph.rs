@@ -895,7 +895,9 @@ fn reveal_plan_file(
     let project = workspace.project().clone();
     let entry_id = project.update(cx, |project, cx| {
         let project_path = project.find_project_path(&markdown_path, cx)?;
-        project.entry_for_path(&project_path, cx).map(|entry| entry.id)
+        project
+            .entry_for_path(&project_path, cx)
+            .map(|entry| entry.id)
     });
     workspace
         .open_abs_path(
@@ -2542,9 +2544,11 @@ pub fn init(cx: &mut App) {
                 graph.navigate_to_plan(plan_id.as_ref(), window, cx);
             });
         });
-        workspace.register_action(|workspace: &mut Workspace, action: &RevealPlan, window, cx| {
-            reveal_plan_file(workspace, action.plan_id.as_ref(), window, cx);
-        });
+        workspace.register_action(
+            |workspace: &mut Workspace, action: &RevealPlan, window, cx| {
+                reveal_plan_file(workspace, action.plan_id.as_ref(), window, cx);
+            },
+        );
     })
     .detach();
 }
