@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_client_protocol::schema::v1 as acp;
+use agent_ui::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
 use chrono::{DateTime, Utc};
 use editor::Editor;
 use fs::Fs;
@@ -1085,7 +1086,7 @@ impl PlanGraph {
         })
         .detach();
         graph.refresh();
-        graph.ensure_coordinator_view(window, cx);
+        graph.ensure_coordinator_view(None, window, cx);
         graph
     }
 
@@ -1417,6 +1418,22 @@ impl PlanGraph {
                     thread.set_driver(true, cx);
                 }
             });
+            // Mirror the plan link (and driver marker) into the sidebar metadata
+            // store now, so the plan badge and sidebar row exist without waiting
+            // for a later conversation event (which may race thread creation).
+            let thread_id = view.read(cx).parent_id();
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                if let Some(metadata) = store.entry(thread_id) {
+                    store.save(
+                        ThreadMetadata {
+                            plan_path: plan_path.clone(),
+                            driver: is_driver,
+                            ..metadata.clone()
+                        },
+                        cx,
+                    );
+                }
+            });
             applied.set(true);
         })
         .detach();
@@ -1507,7 +1524,12 @@ impl PlanGraph {
         });
     }
 
-    fn ensure_coordinator_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ensure_coordinator_view(
+        &mut self,
+        resume_session_id: Option<acp::SessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.coordinator_view.is_some() {
             return;
         }
@@ -1527,7 +1549,7 @@ impl PlanGraph {
                 server,
                 connection_store,
                 agent,
-                None,
+                resume_session_id,
                 None,
                 None,
                 None,
@@ -1542,8 +1564,9 @@ impl PlanGraph {
         });
 
         // The coordinator is the plan-manager for the Plans namespace. Put it in
-        // plan mode so the plan-manager + dev-flow skills load, but never
-        // auto-submit a prompt — it stays idle until the operator drives it.
+        // plan mode so the plan-manager skill loads (the driver, not the
+        // coordinator, loads dev-flow), but never auto-submit a prompt — it stays
+        // idle until the operator drives it.
         let applied = Cell::new(false);
         cx.observe(&coordinator_view, move |_this, view, cx| {
             if applied.get() {
@@ -1560,6 +1583,31 @@ impl PlanGraph {
         .detach();
 
         self.coordinator_view = Some(coordinator_view);
+    }
+
+    fn new_coordinator_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.coordinator_view = None;
+        self.ensure_coordinator_view(None, window, cx);
+        cx.notify();
+    }
+
+    fn open_coordinator_thread(
+        &mut self,
+        session_id: acp::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.coordinator_view = None;
+        self.ensure_coordinator_view(Some(session_id), window, cx);
+        cx.notify();
+    }
+
+    fn coordinator_threads(&self, cx: &App) -> Vec<agent::DbThreadMetadata> {
+        agent::ThreadStore::global(cx)
+            .read(cx)
+            .entries()
+            .filter(|thread| thread.planning)
+            .collect()
     }
 
     fn toggle_history(&mut self, cx: &mut Context<Self>) {
@@ -1797,12 +1845,40 @@ impl PlanGraph {
                 )
                 .when_some(self.coordinator_view.clone(), |this, view| {
                     this.child(
-                        div()
+                        v_flex()
                             .w(px(440.0))
                             .h_full()
                             .border_l_1()
                             .border_color(cx.theme().colors().border)
-                            .child(view),
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .px_3()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(cx.theme().colors().border)
+                                    .child(
+                                        Label::new("Coordinator")
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                    .child(
+                                        Button::new("coordinator-new-thread", "New thread")
+                                            .style(ButtonStyle::Outlined)
+                                            .label_size(LabelSize::Small)
+                                            .start_icon(
+                                                Icon::new(IconName::Plus).size(IconSize::Small),
+                                            )
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    this.new_coordinator_thread(window, cx);
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(div().flex_1().min_h_0().child(view)),
                     )
                 })
                 .into_any_element()
@@ -1813,6 +1889,7 @@ impl PlanGraph {
         let query = self.search_query(cx);
         let plans = in_progress_plans(&self.plans, &query);
         let count = plans.len();
+        let coordinator_threads = self.coordinator_threads(cx);
 
         let body: AnyElement = if plans.is_empty() {
             let message = if query.is_empty() {
@@ -1867,7 +1944,45 @@ impl PlanGraph {
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                     )
-                    .child(body),
+                    .child(body)
+                    .child(section(
+                        "Threads",
+                        v_flex()
+                            .gap_1()
+                            .when(coordinator_threads.is_empty(), |this| {
+                                this.child(
+                                    Label::new("No coordinator threads yet.")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                            })
+                            .children(coordinator_threads.iter().map(|thread| {
+                                let session_id = thread.id.clone();
+                                h_flex()
+                                    .id(ElementId::Name(
+                                        format!("coordinator-thread:{}", thread.id).into(),
+                                    ))
+                                    .gap_2()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .hover(|this| this.bg(cx.theme().colors().element_hover))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            this.open_coordinator_thread(
+                                                session_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(
+                                        Label::new(thread.title.clone()).size(LabelSize::Small),
+                                    )
+                                    .into_any_element()
+                            }))
+                            .into_any_element(),
+                    )),
             )
             .into_any_element()
     }

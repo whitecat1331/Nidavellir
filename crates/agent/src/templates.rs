@@ -124,17 +124,32 @@ pub fn plan_framing() -> &'static str {
      Before finalizing a plan, state which crate tags it touches (e.g. `dap`, \
      `browser_tools`), map those tags to validation suites with \
      `python zed-debugger-demo/zed-tools/loop/run-suites.py --tags <tags>`, run \
-     each returned suite, and cite the results in the plan. Always load the \
-     `dev-flow` skill and follow its end-to-end route: mark the plan's \
-     `## Checklist` items as each completes (in the same edit, never in bulk), \
-     and never merge or release before every gate has actually run and passed. \
-     Route write and network git operations through the `git` tool where \
-     available; its per-operation permissions gate merges and pushes into \
-     protected refs. When you author a new plan, also emit a structured JSON \
-     artifact next to the markdown (`plans/<folder>/<id>.artifact.json`) with \
-     `id`, `repo`, `priority`, `thread`, `summary`, `phases` (each a `title`, \
-     `gated`, `acceptance` list, and `falsifying`), `blocked_by`, and `surfaces`; \
-     a gated phase must carry a `falsifying` condition."
+     each returned suite, and cite the results in the plan. Route write and \
+     network git operations through the `git` tool where available; its \
+     per-operation permissions gate merges and pushes into protected refs. \
+     When you author a new plan, also emit a structured JSON artifact next to \
+     the markdown (`plans/<folder>/<id>.artifact.json`) with `id`, `repo`, \
+     `priority`, `thread`, `summary`, `phases` (each a `title`, `gated`, \
+     `acceptance` list, and `falsifying`), `blocked_by`, and `surfaces`; a gated \
+     phase must carry a `falsifying` condition."
+}
+
+/// The execution overlay for a plan's driver thread. Unlike the coordinator
+/// (which only manages plans), the driver also executes: it loads `plan-manager`
+/// for amendment and `## Checklist` conventions plus `dev-flow` for the
+/// end-to-end route, and follows the forced plan-state banner for the next node.
+pub fn plan_driver_framing() -> &'static str {
+    "## Plan driver\n\n\
+     You are the driver thread executing a plan. Always load the `plan-manager` \
+     and `dev-flow` skills: `plan-manager` for amendment and `## Checklist` \
+     conventions, `dev-flow` for the end-to-end route. Drive the route the \
+     forced plan-state banner names and assume the role each node requires. \
+     Mark the plan's `## Checklist` items as each completes (in the same edit, \
+     never in bulk), and never merge or release before every gate has actually \
+     run and passed. Propose plan amendments as edit-file diffs the operator \
+     accepts — never rewrite or complete the plan unilaterally. Route write and \
+     network git operations through the `git` tool where available; its \
+     per-operation permissions gate merges and pushes into protected refs."
 }
 
 /// The role a dev-flow node requires (1.23's taxonomy, consumed by 1.31's forced
@@ -260,6 +275,10 @@ mod tests {
         assert!(plan_framing().contains("plan-manager"));
         assert!(plan_framing().contains("base-mode permissions"));
         assert!(plan_framing().contains("researcher"));
+        assert!(!plan_framing().contains("dev-flow"));
+        assert!(plan_driver_framing().contains("plan-manager"));
+        assert!(plan_driver_framing().contains("dev-flow"));
+        assert!(plan_driver_framing().contains("driver thread"));
     }
 
     #[test]
