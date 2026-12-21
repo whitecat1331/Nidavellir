@@ -421,8 +421,15 @@ pub struct ProtectedRefMutation {
 /// Git verbs that mutate the branch `HEAD` points at. The ref they name on the
 /// command line is a *source* (`merge feature` reads `feature` and writes the
 /// current branch), so the protected concern is `HEAD`, not the named ref.
-const HEAD_SENSITIVE_MUTATIONS: &[&str] =
-    &["commit", "merge", "reset", "rebase", "cherry-pick", "revert", "pull"];
+const HEAD_SENSITIVE_MUTATIONS: &[&str] = &[
+    "commit",
+    "merge",
+    "reset",
+    "rebase",
+    "cherry-pick",
+    "revert",
+    "pull",
+];
 
 /// Recognize a protected-ref git mutation in a raw terminal command string.
 ///
