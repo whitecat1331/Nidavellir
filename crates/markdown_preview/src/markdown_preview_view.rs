@@ -1112,7 +1112,7 @@ impl MarkdownPreviewView {
                 let view_handle = cx.entity().downgrade();
                 let workspace = self.workspace.clone();
                 let base_directory = self.base_directory.clone();
-                move |url, window, cx| {
+                move |url, _, window, cx| {
                     handle_url_click(
                         url,
                         &view_handle,
