@@ -645,6 +645,31 @@ pub fn role_switch_gate(
     }
 }
 
+/// The delegation turnstile: while a plan is active, the driver thread (not a
+/// sub-agent) does not mutate files itself — it delegates each agent-run node's
+/// work to a role-scoped `spawn_agent` sub-agent. Returns the denial text, or
+/// `None` when the tool may proceed (no plan, a sub-agent, the kill switch, or
+/// not a file mutation). Shares the `ZED_PLAN_GATE=off` kill switch with
+/// `role_switch_gate` and `plan_gate`.
+pub fn driver_delegation_gate(
+    plan_path: Option<&str>,
+    is_subagent: bool,
+    kind: acp::ToolKind,
+) -> Option<&'static str> {
+    if plan_path.is_none() || is_subagent {
+        return None;
+    }
+    if matches!(std::env::var("ZED_PLAN_GATE"), Ok(value) if value.eq_ignore_ascii_case("off")) {
+        return None;
+    }
+    match kind {
+        acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move => {
+            Some("you are the driver, not the doer — delegate this file change to a role-scoped sub-agent via `spawn_agent` (set the sub-agent's `tools` to the node's role allowlist)")
+        }
+        _ => None,
+    }
+}
+
 /// Normalizes a path by collapsing `.` and `..` segments without touching the filesystem.
 pub fn normalize_path(raw: &str) -> String {
     let is_absolute = Path::new(raw).has_root();
@@ -2879,5 +2904,24 @@ mod tests {
 
         // No plan → never gated (a fresh/scratch thread is unblocked).
         assert!(role_switch_gate(None, false, acp::ToolKind::Edit).is_none());
+    }
+
+    #[test]
+    fn driver_delegation_gate_refuses_driver_mutation_but_not_subagents() {
+        let plan_path = Some("plans/any/progress.json");
+
+        // The driver (not a sub-agent) may not mutate files itself — it must
+        // delegate to a role-scoped sub-agent.
+        assert!(driver_delegation_gate(plan_path, false, acp::ToolKind::Edit).is_some());
+        assert!(driver_delegation_gate(plan_path, false, acp::ToolKind::Delete).is_some());
+        assert!(driver_delegation_gate(plan_path, false, acp::ToolKind::Move).is_some());
+
+        // A sub-agent may mutate (its role allowlist scopes its tools).
+        assert!(driver_delegation_gate(plan_path, true, acp::ToolKind::Edit).is_none());
+
+        // Non-mutating kinds and a missing plan fall through.
+        assert!(driver_delegation_gate(plan_path, false, acp::ToolKind::Other).is_none());
+        assert!(driver_delegation_gate(plan_path, false, acp::ToolKind::Execute).is_none());
+        assert!(driver_delegation_gate(None, false, acp::ToolKind::Edit).is_none());
     }
 }

@@ -4544,10 +4544,33 @@ impl Thread {
             ));
         }
 
+        // Delegation turnstile: the driver thread (not a sub-agent) does not
+        // mutate files itself — it delegates each agent-run node's work to a
+        // role-scoped sub-agent. This is what makes the driver an orchestrator
+        // rather than a doer.
+        if let Some(reason) = crate::driver_delegation_gate(
+            self.plan_path.as_deref(),
+            self.is_subagent(),
+            tool.kind(),
+        ) {
+            return Task::ready((
+                owning_message_ix,
+                LanguageModelToolResult {
+                    tool_use_id,
+                    tool_name,
+                    is_error: true,
+                    content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
+                    output: None,
+                },
+            ));
+        }
+
         // Phase 6 mutation turnstile: while a plan is active, the first
         // source-mutating tool of a turn is refused until `graph coordinate`/
-        // `read` has run this turn.
+        // `read` has run this turn. Scoped to the driver; a sub-agent is already
+        // role-scoped by its allowlist and does its work without this dance.
         if self.plan_path.is_some()
+            && !self.is_subagent()
             && !self.graph_consulted_this_turn
             && matches!(
                 tool.kind(),
@@ -4570,22 +4593,24 @@ impl Thread {
 
         // Role turnstile (this plan, Phase 7): the same source-mutating tools
         // also require a successful `switch_role` this turn, so the model cannot
-        // mutate out of role. Shares the `ZED_PLAN_GATE=off` kill switch.
-        if let Some(reason) = crate::role_switch_gate(
-            self.plan_path.as_deref(),
-            self.role_switched_this_turn,
-            tool.kind(),
-        ) {
-            return Task::ready((
-                owning_message_ix,
-                LanguageModelToolResult {
-                    tool_use_id,
-                    tool_name,
-                    is_error: true,
-                    content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
-                    output: None,
-                },
-            ));
+        // mutate out of role. Scoped to the driver for the same reason as above.
+        if !self.is_subagent() {
+            if let Some(reason) = crate::role_switch_gate(
+                self.plan_path.as_deref(),
+                self.role_switched_this_turn,
+                tool.kind(),
+            ) {
+                return Task::ready((
+                    owning_message_ix,
+                    LanguageModelToolResult {
+                        tool_use_id,
+                        tool_name,
+                        is_error: true,
+                        content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
+                        output: None,
+                    },
+                ));
+            }
         }
 
         if let Some(ToolPermissionDecision::Deny(reason)) = crate::plan_gate(
