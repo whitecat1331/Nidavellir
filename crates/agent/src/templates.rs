@@ -183,6 +183,15 @@ pub fn role_display_name(role: &str) -> String {
         .join(" ")
 }
 
+/// The always-visible badge label for an optional role: the role's display
+/// name, or a neutral placeholder when the thread has no active role.
+pub fn role_label(role: Option<&str>) -> String {
+    match role {
+        Some(role) => role_display_name(role),
+        None => "\u{2014}".to_string(),
+    }
+}
+
 /// The forced-consultation overlay (plan 1.31, Layer 1). When a thread is
 /// executing a plan the harness computes `graph coordinate` and injects this
 /// banner into every request, so the next node and the role it requires are
@@ -330,6 +339,8 @@ mod tests {
         assert_eq!(role_display_name("deterministic-verifier"), "Deterministic Verifier");
         assert_eq!(role_display_name("human-in-the-loop"), "Human In The Loop");
         assert_eq!(role_display_name("implementer"), "Implementer");
+        assert_eq!(role_label(Some("implementer")), "Implementer");
+        assert_eq!(role_label(None), "\u{2014}");
     }
 
     #[test]

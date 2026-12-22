@@ -6142,18 +6142,39 @@ impl AgentPanel {
             });
         }
 
-        let role = self
+        let native_role = self
             .active_native_agent_thread(cx)
-            .and_then(|thread| thread.read(cx).current_role());
+            .map(|thread| thread.read(cx).current_role());
+        let has_native_thread = native_role.is_some();
+        let role = native_role.flatten();
         selectors.push(WindowControlSelector {
             id: "agent_panel.role_badge".into(),
             label: "Role badge".into(),
-            visible: role.is_some(),
+            visible: has_native_thread,
             focused: false,
-            text: role.map(|role| format!("Role: {}", agent::role_display_name(role))),
+            text: has_native_thread.then(|| format!("Role: {}", agent::role_label(role))),
             focus_handle: None,
             action: None,
         });
+
+        if let Some(thread_view) = self
+            .active_conversation_view()
+            .and_then(|conversation_view| conversation_view.read(cx).active_thread().cloned())
+        {
+            let banner = thread_view
+                .read(cx)
+                .role_switch_banner()
+                .map(|banner| banner.to_string());
+            selectors.push(WindowControlSelector {
+                id: "agent_panel.role_switch_banner".into(),
+                label: "Role switch banner".into(),
+                visible: banner.is_some(),
+                focused: false,
+                text: banner,
+                focus_handle: None,
+                action: None,
+            });
+        }
 
         selectors.push(WindowControlSelector {
             id: "agent_panel.new_thread".into(),
