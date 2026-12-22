@@ -142,7 +142,7 @@ fn normalize_role(raw: &str) -> String {
         .or_else(|| lower.strip_prefix("role:"))
         .unwrap_or(&lower)
         .trim();
-    let kebab = stripped.replace(' ', "-").replace('_', "-");
+    let kebab = stripped.replace([' ', '_'], "-");
     match kebab.as_str() {
         "implementor" => "implementer".to_string(),
         _ => kebab,
