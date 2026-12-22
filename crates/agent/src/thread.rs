@@ -4551,6 +4551,7 @@ impl Thread {
         if let Some(reason) = crate::driver_delegation_gate(
             self.plan_path.as_deref(),
             self.is_subagent(),
+            tool_name.as_ref(),
             tool.kind(),
         ) {
             return Task::ready((
@@ -4613,22 +4614,28 @@ impl Thread {
             }
         }
 
-        if let Some(ToolPermissionDecision::Deny(reason)) = crate::plan_gate(
-            tool_name.as_ref(),
-            tool.kind(),
-            &[],
-            self.plan_path.as_deref(),
-        ) {
-            return Task::ready((
-                owning_message_ix,
-                LanguageModelToolResult {
-                    tool_use_id,
-                    tool_name,
-                    is_error: true,
-                    content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
-                    output: None,
-                },
-            ));
+        // The Layer 2 tool-permission gate is scoped to the driver like the
+        // Phase 6/7 turnstiles above: a sub-agent performs the node's mutation
+        // itself, bounded by its role allowlist and the driver's coordination
+        // rather than this graph-advance requirement.
+        if !self.is_subagent() {
+            if let Some(ToolPermissionDecision::Deny(reason)) = crate::plan_gate(
+                tool_name.as_ref(),
+                tool.kind(),
+                &[],
+                self.plan_path.as_deref(),
+            ) {
+                return Task::ready((
+                    owning_message_ix,
+                    LanguageModelToolResult {
+                        tool_use_id,
+                        tool_name,
+                        is_error: true,
+                        content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
+                        output: None,
+                    },
+                ));
+            }
         }
 
         // Role-scoped allowlist (plan 1.33 Phase 6): a subagent restricted to a

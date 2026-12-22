@@ -649,14 +649,24 @@ pub fn role_switch_gate(
 /// sub-agent) does not mutate files itself — it delegates each agent-run node's
 /// work to a role-scoped `spawn_agent` sub-agent. Returns the denial text, or
 /// `None` when the tool may proceed (no plan, a sub-agent, the kill switch, or
-/// not a file mutation). Shares the `ZED_PLAN_GATE=off` kill switch with
+/// not a driver mutation). Shares the `ZED_PLAN_GATE=off` kill switch with
 /// `role_switch_gate` and `plan_gate`.
+///
+/// `Edit`/`Delete`/`Move` are always delegated. `terminal` is the one
+/// `Execute`-kind tool that can mutate files, so the driver may run it only on
+/// the deterministic nodes (`claim`/`fork`/`verify`/`compile`) and the human
+/// gates — on the delegate-only nodes (`plan`/`promote`/`implement`/`accept`)
+/// it is refused so the driver cannot bypass delegation with a shell edit.
 pub fn driver_delegation_gate(
     plan_path: Option<&str>,
     is_subagent: bool,
+    tool_name: &str,
     kind: acp::ToolKind,
 ) -> Option<&'static str> {
-    if plan_path.is_none() || is_subagent {
+    let Some(plan_path) = plan_path else {
+        return None;
+    };
+    if is_subagent {
         return None;
     }
     if matches!(std::env::var("ZED_PLAN_GATE"), Ok(value) if value.eq_ignore_ascii_case("off")) {
@@ -665,6 +675,15 @@ pub fn driver_delegation_gate(
     match kind {
         acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move => {
             Some("you are the driver, not the doer — delegate this file change to a role-scoped sub-agent via `spawn_agent` (set the sub-agent's `tools` to the node's role allowlist)")
+        }
+        _ if tool_name == "terminal" => {
+            let delegate_only = crate::next_plan_node(plan_path)
+                .is_some_and(|next| matches!(next.as_str(), "plan" | "promote" | "implement" | "accept"));
+            if delegate_only {
+                Some("you are the driver, not the doer — `terminal` on this node would mutate files the node's sub-agent owns; delegate to a role-scoped sub-agent via `spawn_agent`")
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -2912,16 +2931,38 @@ mod tests {
 
         // The driver (not a sub-agent) may not mutate files itself — it must
         // delegate to a role-scoped sub-agent.
-        assert!(driver_delegation_gate(plan_path, false, acp::ToolKind::Edit).is_some());
-        assert!(driver_delegation_gate(plan_path, false, acp::ToolKind::Delete).is_some());
-        assert!(driver_delegation_gate(plan_path, false, acp::ToolKind::Move).is_some());
+        assert!(driver_delegation_gate(plan_path, false, "edit_file", acp::ToolKind::Edit).is_some());
+        assert!(driver_delegation_gate(plan_path, false, "delete_path", acp::ToolKind::Delete).is_some());
+        assert!(driver_delegation_gate(plan_path, false, "move_path", acp::ToolKind::Move).is_some());
 
         // A sub-agent may mutate (its role allowlist scopes its tools).
-        assert!(driver_delegation_gate(plan_path, true, acp::ToolKind::Edit).is_none());
+        assert!(driver_delegation_gate(plan_path, true, "edit_file", acp::ToolKind::Edit).is_none());
 
-        // Non-mutating kinds and a missing plan fall through.
-        assert!(driver_delegation_gate(plan_path, false, acp::ToolKind::Other).is_none());
-        assert!(driver_delegation_gate(plan_path, false, acp::ToolKind::Execute).is_none());
-        assert!(driver_delegation_gate(None, false, acp::ToolKind::Edit).is_none());
+        // Non-mutating kinds, a non-terminal Execute tool, and a missing plan
+        // fall through.
+        assert!(driver_delegation_gate(plan_path, false, "read_file", acp::ToolKind::Other).is_none());
+        assert!(driver_delegation_gate(plan_path, false, "git", acp::ToolKind::Execute).is_none());
+        assert!(driver_delegation_gate(None, false, "edit_file", acp::ToolKind::Edit).is_none());
+
+        // `terminal` with an unreadable progress.json (the fake path above)
+        // falls through — no node, no delegation target.
+        assert!(driver_delegation_gate(plan_path, false, "terminal", acp::ToolKind::Execute).is_none());
+    }
+
+    #[test]
+    fn driver_delegation_gate_blocks_driver_terminal_on_delegate_only_nodes() {
+        let worktree = tempfile::tempdir().unwrap();
+
+        // `terminal` is the driver's deterministic-action tool only on
+        // claim/fork/verify/compile and the human gates; on the delegate-only
+        // nodes it is a shell-edit bypass and is refused.
+        let plan_path = ready_at(worktree.path(), &[]); // next = plan
+        assert!(driver_delegation_gate(Some(&plan_path), false, "terminal", acp::ToolKind::Execute).is_some());
+
+        let plan_path = ready_at(worktree.path(), &["plan", "promote"]); // next = claim
+        assert!(driver_delegation_gate(Some(&plan_path), false, "terminal", acp::ToolKind::Execute).is_none());
+
+        let plan_path = ready_at(worktree.path(), &["plan", "promote", "claim", "fork"]); // next = implement
+        assert!(driver_delegation_gate(Some(&plan_path), false, "terminal", acp::ToolKind::Execute).is_some());
     }
 }
