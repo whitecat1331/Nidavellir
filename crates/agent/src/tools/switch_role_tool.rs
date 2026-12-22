@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use agent_client_protocol::schema::v1 as acp;
 use anyhow::Result;
-use gpui::{App, AppContext as _, SharedString, Task, WeakEntity};
+use gpui::{App, SharedString, Task, WeakEntity};
 use language_model::LanguageModelToolResultContent;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
