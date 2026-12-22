@@ -499,6 +499,36 @@ mod tests {
     }
 
     #[test]
+    fn test_plan_driver_framing_guides_orchestration() {
+        let framing = plan_driver_framing();
+
+        // The driver delegates agent-run nodes instead of doing them itself.
+        assert!(framing.contains("spawn_agent"), "framing must instruct delegation");
+        assert!(framing.contains("graph advance"), "framing must instruct graph advancement");
+        assert!(framing.contains("human gates"), "framing must halt at human gates");
+        assert!(framing.contains("wait for its final message"), "framing must await the sub-agent");
+
+        // Every role's allowlist is spelled out so the driver can scope sub-agents.
+        for role in [
+            "researcher",
+            "thread-coordinator",
+            "implementer",
+            "deterministic-verifier",
+            "agent-verifier",
+        ] {
+            assert!(
+                framing.contains(&format!("- {role}: ")),
+                "framing must list the {role} allowlist"
+            );
+        }
+
+        // The implementer allowlist must include source mutation; the verifier
+        // allowlist must include report waiting, never mutation.
+        assert!(framing.contains("edit_file"));
+        assert!(framing.contains("wait_for_report"));
+    }
+
+    #[test]
     fn test_system_prompt_template() {
         let project = prompt_store::ProjectContext::default();
         let template = SystemPromptTemplate {
