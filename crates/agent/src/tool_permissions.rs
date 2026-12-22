@@ -620,6 +620,31 @@ pub fn plan_gate(
     None
 }
 
+/// The role-switch turnstile (this plan, Phase 7). While a plan is active, a
+/// source-mutating tool is refused until `switch_role` has succeeded this turn
+/// — so the model cannot edit/move/delete out of role. Returns the denial text,
+/// or `None` when the tool may proceed (no plan, already switched, kill switch,
+/// or not a mutation). Shares the `ZED_PLAN_GATE=off` kill switch with
+/// `plan_gate`.
+pub fn role_switch_gate(
+    plan_path: Option<&str>,
+    role_switched_this_turn: bool,
+    kind: acp::ToolKind,
+) -> Option<&'static str> {
+    if plan_path.is_none() || role_switched_this_turn {
+        return None;
+    }
+    if matches!(std::env::var("ZED_PLAN_GATE"), Ok(value) if value.eq_ignore_ascii_case("off")) {
+        return None;
+    }
+    match kind {
+        acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move => {
+            Some("call `switch_role` with the node's role before mutating")
+        }
+        _ => None,
+    }
+}
+
 /// Normalizes a path by collapsing `.` and `..` segments without touching the filesystem.
 pub fn normalize_path(raw: &str) -> String {
     let is_absolute = Path::new(raw).has_root();
@@ -2836,5 +2861,23 @@ mod tests {
         let inputs = vec![target.to_string_lossy().into_owned()];
 
         assert!(plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)).is_none());
+    }
+
+    #[test]
+    fn role_switch_gate_requires_a_switch_before_mutating() {
+        let plan_path = Some("plans/any/progress.json");
+
+        // Mutating kinds need a successful `switch_role` this turn.
+        assert!(role_switch_gate(plan_path, false, acp::ToolKind::Edit).is_some());
+        assert!(role_switch_gate(plan_path, false, acp::ToolKind::Delete).is_some());
+        assert!(role_switch_gate(plan_path, false, acp::ToolKind::Move).is_some());
+
+        // Once switched, and for non-mutating kinds, the gate falls through.
+        assert!(role_switch_gate(plan_path, true, acp::ToolKind::Edit).is_none());
+        assert!(role_switch_gate(plan_path, false, acp::ToolKind::Other).is_none());
+        assert!(role_switch_gate(plan_path, false, acp::ToolKind::Execute).is_none());
+
+        // No plan → never gated (a fresh/scratch thread is unblocked).
+        assert!(role_switch_gate(None, false, acp::ToolKind::Edit).is_none());
     }
 }

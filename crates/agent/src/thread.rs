@@ -1475,6 +1475,9 @@ pub struct Thread {
     /// Whether `graph coordinate`/`read` has run this turn, satisfying the
     /// mutation turnstile (plan 1.33 Phase 6). Reset at the start of each turn.
     graph_consulted_this_turn: bool,
+    /// Whether `switch_role` has succeeded this turn, satisfying the role
+    /// turnstile (this plan, Phase 7). Reset at the start of each turn.
+    role_switched_this_turn: bool,
     /// The per-thread REA MCP server, spawned when `rea_mode` is turned on and
     /// stopped when it is turned off or the thread is dropped. Thread-scoped so
     /// two REA threads never share an MCP session.
@@ -1649,6 +1652,7 @@ impl Thread {
             driver: false,
             tool_allowlist: None,
             graph_consulted_this_turn: false,
+            role_switched_this_turn: false,
             rea_server: None,
             rea_tools: BTreeMap::default(),
             profile_downgraded_for_restricted_workspace,
@@ -2054,6 +2058,7 @@ impl Thread {
             driver: db_thread.driver,
             tool_allowlist: None,
             graph_consulted_this_turn: false,
+            role_switched_this_turn: false,
             rea_server: None,
             rea_tools: BTreeMap::default(),
             profile_downgraded_for_restricted_workspace: false,
@@ -2610,6 +2615,12 @@ impl Thread {
     /// turn, satisfying the mutation turnstile (plan 1.33 Phase 6).
     pub fn record_graph_consulted(&mut self) {
         self.graph_consulted_this_turn = true;
+    }
+
+    /// Records that `switch_role` succeeded this turn, satisfying the role
+    /// turnstile (this plan, Phase 7).
+    pub fn record_role_switched(&mut self) {
+        self.role_switched_this_turn = true;
     }
 
     /// Whether REA mode is on for this thread.
@@ -3298,6 +3309,7 @@ impl Thread {
     ) -> Result<mpsc::UnboundedReceiver<Result<ThreadEvent>>> {
         // A new turn must consult the graph again before mutating.
         self.graph_consulted_this_turn = false;
+        self.role_switched_this_turn = false;
         // Flush the old pending message synchronously before cancelling,
         // to avoid a race where the detached cancel task might flush the NEW
         // turn's pending message instead of the old one.
@@ -4551,6 +4563,26 @@ impl Thread {
                     content: vec![LanguageModelToolResultContent::Text(Arc::from(
                         "consult `graph coordinate` on the plan's `progress.json` before mutating",
                     ))],
+                    output: None,
+                },
+            ));
+        }
+
+        // Role turnstile (this plan, Phase 7): the same source-mutating tools
+        // also require a successful `switch_role` this turn, so the model cannot
+        // mutate out of role. Shares the `ZED_PLAN_GATE=off` kill switch.
+        if let Some(reason) = crate::role_switch_gate(
+            self.plan_path.as_deref(),
+            self.role_switched_this_turn,
+            tool.kind(),
+        ) {
+            return Task::ready((
+                owning_message_ix,
+                LanguageModelToolResult {
+                    tool_use_id,
+                    tool_name,
+                    is_error: true,
+                    content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
                     output: None,
                 },
             ));

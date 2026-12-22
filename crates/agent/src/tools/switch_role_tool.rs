@@ -106,6 +106,13 @@ impl AgentTool for SwitchRoleTool {
                         .to_string(),
                 }),
                 Some(role) if normalize_role(role) == requested => {
+                    // Record the successful switch so the role turnstile in
+                    // `run_tool` releases this turn's mutations.
+                    self.thread
+                        .update(cx, |thread, _cx| thread.record_role_switched())
+                        .map_err(|_| SwitchRoleToolOutput::Error {
+                            error: "The thread is no longer available.".to_string(),
+                        })?;
                     let node = input
                         .node
                         .as_deref()
