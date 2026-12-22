@@ -6157,25 +6157,6 @@ impl AgentPanel {
             action: None,
         });
 
-        if let Some(thread_view) = self
-            .active_conversation_view()
-            .and_then(|conversation_view| conversation_view.read(cx).active_thread().cloned())
-        {
-            let banner = thread_view
-                .read(cx)
-                .role_switch_banner()
-                .map(|banner| banner.to_string());
-            selectors.push(WindowControlSelector {
-                id: "agent_panel.role_switch_banner".into(),
-                label: "Role switch banner".into(),
-                visible: banner.is_some(),
-                focused: false,
-                text: banner,
-                focus_handle: None,
-                action: None,
-            });
-        }
-
         selectors.push(WindowControlSelector {
             id: "agent_panel.new_thread".into(),
             label: "New thread".into(),

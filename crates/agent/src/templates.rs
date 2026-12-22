@@ -118,7 +118,7 @@ pub fn mode_framing(profile_id: &str) -> Option<&'static str> {
 /// model may author plan files with the editor tools its base profile grants.
 pub fn plan_framing() -> &'static str {
     "## Plan mode\n\n\
-     You are in plan mode, assuming the **researcher** role. Always load the `plan-manager` skill and draft or \
+     You are in plan mode, assuming the **researcher** role. Call `switch_role` with `role: \"researcher\"` so the switch is recorded in the thread. Always load the `plan-manager` skill and draft or \
      edit plans in `plans/`. Your base-mode permissions still apply, so you \
      may write plan files with whatever editor tools your base profile grants. \
      Before finalizing a plan, state which crate tags it touches (e.g. `dap`, \
@@ -215,9 +215,9 @@ pub fn plan_state_framing(next_node: &str, done: &[String], status: Option<&str>
          - Role to assume: {role}\n\
          {status_line}\n\
          Before any non-read tool, call `graph coordinate` on the plan's \
-         `progress.json`. Assume the role the node names, then `graph advance` \
-         with the artifact. Pause only at a human gate (`merge`/`release`/`complete`) \
-         or a `pause`/`stop` from `coordinate`.",
+         `progress.json`. Call `switch_role` with the role the node names (and `node` \
+         set to `{next_node}`), then `graph advance` with the artifact. Pause only at a \
+         human gate (`merge`/`release`/`complete`) or a `pause`/`stop` from `coordinate`.",
         role = role_for_node(next_node),
     )
 }

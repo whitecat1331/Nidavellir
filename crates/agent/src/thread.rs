@@ -5,7 +5,7 @@ use crate::{
     FindReferencesTool, GetCodeActionsTool, GitTool, GoToDefinitionTool, GraphTool, GrepTool,
     ListAgentsAndModelsTool, ListDirectoryTool, MemoryStore, MemoryTool, MovePathTool, NetworkTool,
     ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SecretTool, SpawnAgentTool,
-    SystemPromptTemplate, Template, Templates, TerminalTool, ThreadSearchTool,
+    SwitchRoleTool, SystemPromptTemplate, Template, Templates, TerminalTool, ThreadSearchTool,
     ToolPermissionDecision, VmTool, WaitForReportTool, WebSearchTool, WindowControlTool,
     WriteFileTool, decide_permission_from_settings,
 };
@@ -2500,6 +2500,7 @@ impl Thread {
             self.id().to_string(),
             cx.entity().downgrade(),
         ));
+        self.add_tool(SwitchRoleTool::new(cx.entity().downgrade()));
         self.add_tool(RenameTool::new(self.project.clone()));
 
         if self.depth() < MAX_SUBAGENT_DEPTH {

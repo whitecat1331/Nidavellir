@@ -654,12 +654,6 @@ pub struct ThreadView {
     pub multi_root_callout_dismissed: bool,
     pub generating_indicator_in_list: bool,
     pub skill_loading_issues: Vec<SkillLoadingIssue>,
-    /// The dev-flow role last rendered into this view, so a change can surface
-    /// a visible role-switch banner in the transcript. `None` until the first
-    /// render computes it.
-    role_last_seen: Option<Option<&'static str>>,
-    /// The most recent role-switch banner text shown in the transcript.
-    role_switch_banner: Option<String>,
     /// Issues the user has explicitly dismissed. Each entry is matched against
     /// emitted issues by full equality; when an issue no longer appears in the
     /// latest replacement list (because the underlying file was fixed/removed), it's
@@ -1086,8 +1080,6 @@ impl ThreadView {
             dismissed_skill_loading_issues: HashSet::default(),
             thread_search_bar: None,
             thread_search_visible: false,
-            role_last_seen: None,
-            role_switch_banner: None,
         };
 
         this.sync_reported_activity(cx);
@@ -5534,49 +5526,6 @@ impl ThreadView {
                 .bg(cx.theme().colors().editor_background)
                 .child(
                     Label::new(format!("Role: {display}"))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// Tracks the derived dev-flow role across renders and records a banner when
-    /// it changes, so a role switch is visible in the transcript.
-    fn update_role_switch_banner(&mut self, cx: &mut Context<Self>) {
-        let current_role = match self.as_native_thread(cx) {
-            Some(thread) => thread.read(cx).current_role(),
-            None => None,
-        };
-        match self.role_last_seen {
-            None => self.role_last_seen = Some(current_role),
-            Some(previous) if previous != current_role => {
-                self.role_last_seen = Some(current_role);
-                self.role_switch_banner = Some(match current_role {
-                    Some(role) => format!("Role switched to {}", agent::role_display_name(role)),
-                    None => "Role cleared \u{2014} no plan mode or linked plan".to_string(),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    /// The most recent role-switch banner text, if a switch has occurred.
-    pub fn role_switch_banner(&self) -> Option<&str> {
-        self.role_switch_banner.as_deref()
-    }
-
-    fn render_role_switch_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let text = self.role_switch_banner.as_deref()?;
-        Some(
-            h_flex()
-                .px_2()
-                .py_1()
-                .gap_1()
-                .border_t_1()
-                .border_color(cx.theme().colors().border)
-                .child(
-                    Label::new(text.to_string())
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
@@ -13346,7 +13295,6 @@ impl Render for ThreadView {
         // current availability of feedback/sharing, which can change between
         // renders (settings, connection state, feature flags).
         self.sync_local_commands(cx);
-        self.update_role_switch_banner(cx);
 
         let has_messages = self.list_state.item_count() > 0;
         let list_state = self.list_state.clone();
@@ -13691,7 +13639,6 @@ impl Render for ThreadView {
                 |this, bar| this.child(bar),
             )
             .child(conversation)
-            .children(self.render_role_switch_banner(cx))
             .children(self.render_multi_root_callout(cx))
             .children(self.render_activity_bar(window, cx))
             .when_some(
