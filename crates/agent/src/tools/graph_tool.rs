@@ -405,6 +405,7 @@ fn graph_snapshot(state: &GraphState, path: &Path) -> plan_store::GraphSnapshot 
                 negative_control: None,
             })
             .collect(),
+        ..plan_store::GraphSnapshot::default()
     }
 }
 

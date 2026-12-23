@@ -18,7 +18,13 @@ use sqlez::connection::Connection;
 
 /// One-time store repairs are gated on `PRAGMA user_version`, so reopening a
 /// store repeats the cheap schema checks but not the row rewrites.
-const SCHEMA_VERSION: i64 = 1;
+///
+/// Version 2 widens the graph snapshot into a lossless superset of
+/// `progress.json`: per-attempt history, the full `blocker`, `back_edges`,
+/// `warnings`, `authorized`, `budget`, the active window's `started_at`, and a
+/// per-node `completed_at`/`failed` pair that carries the real values instead of
+/// a save-time stamp.
+const SCHEMA_VERSION: i64 = 2;
 
 /// Normalize a plan id to its canonical store key.
 ///
@@ -257,21 +263,250 @@ pub fn classify_lifecycle(
     }
 }
 
-/// Everything the graph tool can project into the store at save time.
+/// A structured failure record for a failed attempt (D12).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailureRecord {
+    pub what_failed: String,
+    pub why: String,
+    pub suggestion: String,
+}
+
+/// Per-node token usage and wall-clock captured for one attempt (D13).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeCost {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub wall_clock_ms: u64,
+    pub executor: Option<String>,
+    pub active_ms: Option<u64>,
+}
+
+/// A non-blocking burn warning (Layer D).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BurnWarning {
+    pub kind: String,
+    pub node: String,
+    pub at: String,
+    pub provisional: bool,
+    pub detail: String,
+}
+
+/// A plan's stated budget (D13) — inert data; nothing enforces it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CostBudget {
+    pub max_tokens: u64,
+    pub max_wall_clock_ms: u64,
+}
+
+/// One attempt at a node. `ordinal` is its position within the node's
+/// attempt history; `artifact` and `failure` are `None` when the attempt ended
+/// without one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttemptRow {
+    pub plan_id: String,
+    pub node: String,
+    pub ordinal: i64,
+    pub at: String,
+    pub artifact: Option<String>,
+    pub failed: bool,
+    pub failure: Option<FailureRecord>,
+    pub cost: Option<NodeCost>,
+    pub warnings: Vec<BurnWarning>,
+}
+
+/// A node the graph recorded as done (or recorded as failed), with the real
+/// timestamp from the traversal rather than a store save-time stamp. The
+/// per-attempt rows that belong to it are joined back from `attempts` by node.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoneNode {
+    pub node: String,
+    pub artifact: Option<String>,
+    pub at: String,
+    pub failed: bool,
+    pub attempts: Vec<AttemptRow>,
+    pub cost: Option<NodeCost>,
+}
+
+/// The full `blocker` object `progress.json` carries, not only its reason text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockerRow {
+    pub edge: String,
+    pub reason: String,
+    pub spent_tokens: u64,
+    pub last_failure: Option<FailureRecord>,
+    pub node: Option<String>,
+}
+
+/// One traversal of a declared back-edge (Layer C row 6 counts them).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackEdgeRow {
+    pub from: String,
+    pub to: String,
+    pub at: String,
+}
+
+/// A one-shot authorization for a human gate, recorded out-of-band by the
+/// human and consumed by `advance`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuthorizedGate {
+    pub node: String,
+    pub artifact: String,
+    pub at: String,
+}
+
+/// One cursor in the traversal's derived ready-set (`progress.json`'s `next`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeCursor {
+    pub value: String,
+}
+
+/// Everything the graph tool can project into the store at save time. This is
+/// a lossless superset of `progress.json`'s `GraphState`: every field the JSON
+/// carries has a home here, and `progress_state` rebuilds the JSON shape
+/// exactly.
 #[derive(Debug, Clone, Default)]
 pub struct GraphSnapshot {
     pub plan_id: String,
     pub name: String,
     pub repo: Option<String>,
+    pub scope: Option<String>,
     pub current_node: Option<String>,
     pub path: Option<String>,
     pub active_node: Option<String>,
     pub holder: Option<String>,
     pub heartbeat: Option<String>,
+    pub started_at: Option<String>,
     pub blocked_reason: Option<String>,
+    pub blocker: Option<BlockerRow>,
+    pub budget: Option<CostBudget>,
     pub spent_tokens: u64,
     pub done_nodes: Vec<String>,
+    pub done: Vec<DoneNode>,
+    pub next: Vec<NodeCursor>,
+    pub attempts: Vec<AttemptRow>,
+    pub back_edges: Vec<BackEdgeRow>,
+    pub warnings: Vec<BurnWarning>,
+    pub authorized: Option<AuthorizedGate>,
     pub evidence: Vec<EvidenceRow>,
+}
+
+/// The `progress.json`-shaped state the store rebuilds from its relational
+/// rows, returned by [`PlanStore::progress_state`]. Every field the JSON
+/// carries has a home here — the snapshot is a lossless superset, so
+/// `apply_graph_snapshot` followed by `progress_state` returns field-equal
+/// values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraversalState {
+    pub plan: String,
+    pub repo: Option<String>,
+    pub scope: Option<String>,
+    pub current: Option<String>,
+    pub done: Vec<DoneNode>,
+    pub next: Vec<NodeCursor>,
+    pub blocker: Option<BlockerRow>,
+    pub budget: Option<CostBudget>,
+    pub active_node: Option<String>,
+    pub holder: Option<String>,
+    pub heartbeat: Option<String>,
+    pub started_at: Option<String>,
+    pub back_edges: Vec<BackEdgeRow>,
+    pub warnings: Vec<BurnWarning>,
+    pub authorized: Option<AuthorizedGate>,
+    pub attempts: Vec<AttemptRow>,
+    pub path: Option<String>,
+}
+
+/// The failure record columns are nullable as a group — all three are `None`
+/// when the attempt carries no failure, and all three are present otherwise.
+fn failure_from_columns(
+    what_failed: Option<String>,
+    why: Option<String>,
+    suggestion: Option<String>,
+) -> Option<FailureRecord> {
+    match (what_failed, why, suggestion) {
+        (Some(what_failed), Some(why), Some(suggestion)) => Some(FailureRecord {
+            what_failed,
+            why,
+            suggestion,
+        }),
+        _ => None,
+    }
+}
+
+fn failure_columns(failure: Option<&FailureRecord>) -> (Option<&str>, Option<&str>, Option<&str>) {
+    match failure {
+        Some(failure) => (
+            Some(failure.what_failed.as_str()),
+            Some(failure.why.as_str()),
+            Some(failure.suggestion.as_str()),
+        ),
+        None => (None, None, None),
+    }
+}
+
+fn cost_from_optional_columns(
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    wall_clock_ms: Option<u64>,
+    executor: Option<String>,
+    active_ms: Option<u64>,
+) -> Option<NodeCost> {
+    // `input_tokens` is the discriminator: an attempt with no cost envelope has
+    // it NULL, while a cost envelope that simply recorded zero tokens still
+    // has a zero-valued row.
+    input_tokens.map(|input_tokens| NodeCost {
+        input_tokens,
+        output_tokens: output_tokens.unwrap_or_default(),
+        cache_creation_input_tokens: cache_creation_input_tokens.unwrap_or_default(),
+        cache_read_input_tokens: cache_read_input_tokens.unwrap_or_default(),
+        wall_clock_ms: wall_clock_ms.unwrap_or_default(),
+        executor,
+        active_ms,
+    })
+}
+
+/// The per-attempt history is carried flat in `GraphSnapshot.attempts`; a
+/// caller that mirrors `progress.json`'s `done[].attempts` inline gets the
+/// same rows by flattening them here, in node order and then attempt order.
+fn flatten_attempts(snapshot: &GraphSnapshot) -> Vec<AttemptRow> {
+    if !snapshot.attempts.is_empty() {
+        return snapshot.attempts.clone();
+    }
+    let mut attempts = Vec::new();
+    for done in &snapshot.done {
+        let mut ordinal = 0;
+        for attempt in &done.attempts {
+            let mut row = attempt.clone();
+            row.plan_id = snapshot.plan_id.clone();
+            row.node = done.node.clone();
+            row.ordinal = ordinal;
+            ordinal += 1;
+            attempts.push(row);
+        }
+    }
+    attempts
+}
+
+/// The burn warnings recorded on one attempt are a small `Vec` carried as a
+/// JSON array in the `attempts.warnings` column: they are read and written as
+/// a unit per attempt, and keeping them inline avoids a second table keyed on
+/// `(plan_id, node, ordinal)`.
+fn encode_attempt_warnings(warnings: &[BurnWarning]) -> Result<String> {
+    serde_json::to_string(warnings).context("Failed to encode attempt warnings")
+}
+
+fn parse_attempt_warnings(raw: Option<&str>) -> Result<Vec<BurnWarning>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<BurnWarning>>(raw).context("Failed to decode attempt warnings")
 }
 
 /// A proposed edit to a plan file, emitted by the plan's driver and awaiting an
@@ -342,6 +577,17 @@ impl PlanStore {
                 thread TEXT,
                 surfaces TEXT,
                 order_rank INTEGER,
+                scope TEXT,
+                active_started_at TEXT,
+                blocker_edge TEXT,
+                blocker_spent_tokens INTEGER NOT NULL DEFAULT 0,
+                blocker_last_failure_what_failed TEXT,
+                blocker_last_failure_why TEXT,
+                blocker_last_failure_suggestion TEXT,
+                blocker_node TEXT,
+                budget_set INTEGER NOT NULL DEFAULT 0,
+                budget_max_tokens INTEGER NOT NULL DEFAULT 0,
+                budget_max_wall_clock_ms INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             )
         "})?()?;
@@ -350,7 +596,79 @@ impl PlanStore {
                 plan_id TEXT NOT NULL,
                 node TEXT NOT NULL,
                 completed_at TEXT NOT NULL,
+                artifact TEXT,
+                failed INTEGER NOT NULL DEFAULT 0,
+                cost_input_tokens INTEGER,
+                cost_output_tokens INTEGER,
+                cost_cache_creation_input_tokens INTEGER,
+                cost_cache_read_input_tokens INTEGER,
+                cost_wall_clock_ms INTEGER,
+                cost_executor TEXT,
+                cost_active_ms INTEGER,
                 PRIMARY KEY (plan_id, node)
+            )
+        "})?()?;
+        // `plan_nodes` is keyed by `(plan_id, node)`; `attempts` and
+        // `back_edges` are ordered sequences, so each carries its position
+        // rather than relying on implicit rowid order across deletes.
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS next_nodes (
+                plan_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                node TEXT NOT NULL,
+                PRIMARY KEY (plan_id, ordinal)
+            )
+        "})?()?;
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS attempts (
+                plan_id TEXT NOT NULL,
+                node TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                at TEXT NOT NULL,
+                artifact TEXT,
+                failed INTEGER NOT NULL DEFAULT 0,
+                what_failed TEXT,
+                why TEXT,
+                suggestion TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                wall_clock_ms INTEGER,
+                executor TEXT,
+                active_ms INTEGER,
+                warnings TEXT,
+                PRIMARY KEY (plan_id, node, ordinal)
+            )
+        "})?()?;
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS back_edges (
+                plan_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                from_node TEXT NOT NULL,
+                to_node TEXT NOT NULL,
+                traversed_at TEXT NOT NULL,
+                PRIMARY KEY (plan_id, ordinal)
+            )
+        "})?()?;
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS warnings (
+                plan_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                node TEXT NOT NULL,
+                at TEXT NOT NULL,
+                provisional INTEGER NOT NULL DEFAULT 0,
+                detail TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (plan_id, ordinal)
+            )
+        "})?()?;
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS authorized (
+                plan_id TEXT PRIMARY KEY,
+                node TEXT NOT NULL,
+                artifact TEXT NOT NULL,
+                at TEXT NOT NULL
             )
         "})?()?;
         connection.exec(indoc! {"
@@ -444,44 +762,173 @@ impl PlanStore {
     /// `ALTER TABLE`. The identity repair is gated once; the column check is
     /// cheap enough to repeat on every open.
     fn migrate(connection: &Connection) -> Result<()> {
+        // Tables first: an old store gets the v2 tables from
+        // `ensure_graph_tables`, and the column-altering passes below must see
+        // those tables before they can add a column to them.
+        Self::ensure_graph_tables(connection)?;
         Self::ensure_plan_columns(connection)?;
+        Self::ensure_node_columns(connection)?;
+        Self::ensure_warning_columns(connection)?;
 
         let mut version_select = connection.select::<i64>("PRAGMA user_version")?;
         let version = version_select()?.into_iter().next().unwrap_or(0);
         if version < SCHEMA_VERSION {
-            Self::dedupe_plan_identities(connection)?;
-            Self::clean_dangling_edges(connection)?;
-            connection.exec("PRAGMA user_version = 1")?()?;
+            if version < 1 {
+                Self::dedupe_plan_identities(connection)?;
+                Self::clean_dangling_edges(connection)?;
+            }
+            if version < 2 {
+                Self::backfill_done_nodes(connection)?;
+            }
+            connection.exec("PRAGMA user_version = 2")?()?;
         }
         Ok(())
     }
 
     fn ensure_plan_columns(connection: &Connection) -> Result<()> {
-        let mut select = connection.select::<(i64, String, String, i64, Option<String>, i64)>(
-            "PRAGMA table_info(plans)",
-        )?;
-        let columns: HashSet<String> = select()?.into_iter().map(|(_, name, ..)| name).collect();
-        if !columns.contains("debugger_scoped") {
-            connection
-                .exec("ALTER TABLE plans ADD COLUMN debugger_scoped INTEGER NOT NULL DEFAULT 0")?(
-            )?;
-        }
-        if !columns.contains("summary") {
-            connection.exec("ALTER TABLE plans ADD COLUMN summary TEXT")?()?;
-        }
-        if !columns.contains("detail") {
-            connection.exec("ALTER TABLE plans ADD COLUMN detail TEXT")?()?;
-        }
-        if !columns.contains("path") {
-            connection.exec("ALTER TABLE plans ADD COLUMN path TEXT")?()?;
-        }
-        if !columns.contains("thread") {
-            connection.exec("ALTER TABLE plans ADD COLUMN thread TEXT")?()?;
-        }
-        if !columns.contains("surfaces") {
-            connection.exec("ALTER TABLE plans ADD COLUMN surfaces TEXT")?()?;
+        for (column, ddl) in [
+            ("debugger_scoped", "INTEGER NOT NULL DEFAULT 0"),
+            ("summary", "TEXT"),
+            ("detail", "TEXT"),
+            ("path", "TEXT"),
+            ("thread", "TEXT"),
+            ("surfaces", "TEXT"),
+            ("scope", "TEXT"),
+            ("active_started_at", "TEXT"),
+            ("blocker_edge", "TEXT"),
+            ("blocker_spent_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("blocker_last_failure_what_failed", "TEXT"),
+            ("blocker_last_failure_why", "TEXT"),
+            ("blocker_last_failure_suggestion", "TEXT"),
+            ("blocker_node", "TEXT"),
+            ("budget_set", "INTEGER NOT NULL DEFAULT 0"),
+            ("budget_max_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("budget_max_wall_clock_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            Self::ensure_column(connection, "plans", column, ddl)?;
         }
         Ok(())
+    }
+
+    fn ensure_node_columns(connection: &Connection) -> Result<()> {
+        for (column, ddl) in [
+            ("artifact", "TEXT"),
+            ("failed", "INTEGER NOT NULL DEFAULT 0"),
+            ("cost_input_tokens", "INTEGER"),
+            ("cost_output_tokens", "INTEGER"),
+            ("cost_cache_creation_input_tokens", "INTEGER"),
+            ("cost_cache_read_input_tokens", "INTEGER"),
+            ("cost_wall_clock_ms", "INTEGER"),
+            ("cost_executor", "TEXT"),
+            ("cost_active_ms", "INTEGER"),
+        ] {
+            Self::ensure_column(connection, "plan_nodes", column, ddl)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_warning_columns(connection: &Connection) -> Result<()> {
+        for (column, ddl) in [
+            ("provisional", "INTEGER NOT NULL DEFAULT 0"),
+            ("detail", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            Self::ensure_column(connection, "warnings", column, ddl)?;
+        }
+        Ok(())
+    }
+
+    /// `CREATE TABLE IF NOT EXISTS` in `create_schema` only runs on a fresh
+    /// store; a store created before these tables existed gets them here.
+    fn ensure_graph_tables(connection: &Connection) -> Result<()> {
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS next_nodes (
+                plan_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                node TEXT NOT NULL,
+                PRIMARY KEY (plan_id, ordinal)
+            )
+        "})?()?;
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS attempts (
+                plan_id TEXT NOT NULL,
+                node TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                at TEXT NOT NULL,
+                artifact TEXT,
+                failed INTEGER NOT NULL DEFAULT 0,
+                what_failed TEXT,
+                why TEXT,
+                suggestion TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                wall_clock_ms INTEGER,
+                executor TEXT,
+                active_ms INTEGER,
+                warnings TEXT,
+                PRIMARY KEY (plan_id, node, ordinal)
+            )
+        "})?()?;
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS back_edges (
+                plan_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                from_node TEXT NOT NULL,
+                to_node TEXT NOT NULL,
+                traversed_at TEXT NOT NULL,
+                PRIMARY KEY (plan_id, ordinal)
+            )
+        "})?()?;
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS warnings (
+                plan_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                node TEXT NOT NULL,
+                at TEXT NOT NULL,
+                provisional INTEGER NOT NULL DEFAULT 0,
+                detail TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (plan_id, ordinal)
+            )
+        "})?()?;
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS authorized (
+                plan_id TEXT PRIMARY KEY,
+                node TEXT NOT NULL,
+                artifact TEXT NOT NULL,
+                at TEXT NOT NULL
+            )
+        "})?()?;
+        Ok(())
+    }
+
+    fn ensure_column(connection: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+        let mut select = connection.select::<(i64, String, String, i64, Option<String>, i64)>(
+            &format!("PRAGMA table_info({table})"),
+        )?;
+        let columns: HashSet<String> = select()?.into_iter().map(|(_, name, ..)| name).collect();
+        if !columns.contains(column) {
+            connection.exec(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"))?()?;
+        }
+        Ok(())
+    }
+
+    /// A store created before the per-node `failed` column encoded failure only
+    /// through `evidence.gate_exit_code`, and `plan_nodes.completed_at` held the
+    /// save time rather than the node's real timestamp. Fill both from the
+    /// evidence row that already names the node's artifact, once, on upgrade.
+    fn backfill_done_nodes(connection: &Connection) -> Result<()> {
+        let mut update = connection.exec(indoc! {"
+            UPDATE plan_nodes SET
+                artifact = (SELECT artifact_sha FROM evidence
+                            WHERE evidence.plan_id = plan_nodes.plan_id
+                              AND evidence.node = plan_nodes.node),
+                failed = COALESCE((SELECT gate_exit_code FROM evidence
+                                    WHERE evidence.plan_id = plan_nodes.plan_id
+                                      AND evidence.node = plan_nodes.node), 0)
+        "})?;
+        update()
     }
 
     /// Merge rows that name the same plan through different id spellings into
@@ -502,7 +949,10 @@ impl PlanStore {
                 .iter()
                 .find(|id| **id == canonical)
                 .cloned()
-                .unwrap_or_else(|| group[0].clone());
+                .or_else(|| group.first().cloned());
+            let Some(survivor) = survivor else {
+                continue;
+            };
             for twin in group.iter().filter(|id| **id != survivor) {
                 Self::merge_plan_row(connection, &survivor, twin)?;
                 Self::remap_plan_dependents(connection, &survivor, twin)?;
@@ -594,7 +1044,8 @@ impl PlanStore {
             })
             .collect::<Vec<_>>();
 
-        connection.exec("DELETE FROM edges")?()?;
+        let mut delete = connection.exec("DELETE FROM edges")?;
+        delete()?;
         let mut insert =
             connection.exec_bound::<(String, String, String, Option<i64>)>(indoc! {"
             INSERT OR IGNORE INTO edges (from_plan, to_plan, kind, order_rank)
@@ -709,9 +1160,320 @@ impl PlanStore {
     pub fn done_nodes(&self, plan_id: &str) -> Result<Vec<String>> {
         let plan_id = normalize_plan_id(plan_id);
         let mut select = self.connection.select_bound::<String, String>(indoc! {"
-                SELECT node FROM plan_nodes WHERE plan_id = ?1 ORDER BY node
+                SELECT node FROM plan_nodes WHERE plan_id = ?1 ORDER BY rowid
             "})?;
         select(plan_id)
+    }
+
+    /// Every done node in traversal order, with the real timestamp and failure
+    /// flag `progress.json` records (not the store's save time or the
+    /// `gate_exit_code` proxy), plus the per-attempt rows and `cost` that
+    /// `done[]` carries. The attempts are joined in from the `attempts` table by
+    /// node, preserving each node's recorded `ordinal` order.
+    pub fn done_entries(&self, plan_id: &str) -> Result<Vec<DoneNode>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self.connection.select_bound::<String, (
+            String,
+            Option<String>,
+            String,
+            bool,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<String>,
+            Option<u64>,
+        )>(indoc! {"
+            SELECT node, artifact, completed_at, failed,
+                   cost_input_tokens, cost_output_tokens,
+                   cost_cache_creation_input_tokens, cost_cache_read_input_tokens,
+                   cost_wall_clock_ms, cost_executor, cost_active_ms
+            FROM plan_nodes WHERE plan_id = ?1 ORDER BY rowid
+        "})?;
+        let rows = select(plan_id)?;
+        let mut attempts_by_node: BTreeMap<String, Vec<AttemptRow>> = BTreeMap::new();
+        for attempt in self.attempts(&plan_id)? {
+            attempts_by_node
+                .entry(attempt.node.clone())
+                .or_default()
+                .push(attempt);
+        }
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    node,
+                    artifact,
+                    at,
+                    failed,
+                    cost_input_tokens,
+                    cost_output_tokens,
+                    cost_cache_creation_input_tokens,
+                    cost_cache_read_input_tokens,
+                    cost_wall_clock_ms,
+                    cost_executor,
+                    cost_active_ms,
+                )| {
+                    let attempts = attempts_by_node.remove(&node).unwrap_or_default();
+                    let cost = cost_from_optional_columns(
+                        cost_input_tokens,
+                        cost_output_tokens,
+                        cost_cache_creation_input_tokens,
+                        cost_cache_read_input_tokens,
+                        cost_wall_clock_ms,
+                        cost_executor,
+                        cost_active_ms,
+                    );
+                    DoneNode {
+                        node,
+                        artifact,
+                        at,
+                        failed,
+                        attempts,
+                        cost,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// The derived ready-set `plan_flow::derive_next` computes, in order.
+    pub fn next_nodes(&self, plan_id: &str) -> Result<Vec<NodeCursor>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self.connection.select_bound::<String, String>(indoc! {"
+            SELECT node FROM next_nodes WHERE plan_id = ?1 ORDER BY ordinal
+        "})?;
+        let rows = select(plan_id)?;
+        Ok(rows.into_iter().map(|value| NodeCursor { value }).collect())
+    }
+
+    /// Every attempt at every node, in traversal order, with its failure
+    /// record, cost, and the burn warnings recorded on that attempt.
+    pub fn attempts(&self, plan_id: &str) -> Result<Vec<AttemptRow>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self.connection.select_bound::<String, (
+            String,
+            i64,
+            String,
+            Option<String>,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<String>,
+            Option<u64>,
+            Option<String>,
+        )>(indoc! {"
+            SELECT node, ordinal, at, artifact, failed,
+                   what_failed, why, suggestion,
+                   input_tokens, output_tokens, cache_creation_input_tokens,
+                   cache_read_input_tokens, wall_clock_ms, executor, active_ms, warnings
+            FROM attempts WHERE plan_id = ?1 ORDER BY rowid
+        "})?;
+        let rows = select(plan_id)?;
+        let mut attempts = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (
+                node,
+                ordinal,
+                at,
+                artifact,
+                failed,
+                what_failed,
+                why,
+                suggestion,
+                input_tokens,
+                output_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
+                wall_clock_ms,
+                executor,
+                active_ms,
+                warnings,
+            ) = row;
+            let failure = failure_from_columns(what_failed, why, suggestion);
+            let cost = cost_from_optional_columns(
+                input_tokens,
+                output_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
+                wall_clock_ms,
+                executor,
+                active_ms,
+            );
+            let warnings = parse_attempt_warnings(warnings.as_deref())?;
+            attempts.push(AttemptRow {
+                plan_id: plan_id.clone(),
+                node,
+                ordinal,
+                at,
+                artifact,
+                failed,
+                failure,
+                cost,
+                warnings,
+            });
+        }
+        Ok(attempts)
+    }
+
+    pub fn back_edges(&self, plan_id: &str) -> Result<Vec<BackEdgeRow>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self
+            .connection
+            .select_bound::<String, (String, String, String)>(indoc! {"
+            SELECT from_node, to_node, traversed_at FROM back_edges
+            WHERE plan_id = ?1 ORDER BY ordinal
+        "})?;
+        let rows = select(plan_id)?;
+        Ok(rows
+            .into_iter()
+            .map(|(from, to, at)| BackEdgeRow { from, to, at })
+            .collect())
+    }
+
+    pub fn warnings(&self, plan_id: &str) -> Result<Vec<BurnWarning>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self
+            .connection
+            .select_bound::<String, (String, String, String, bool, String)>(indoc! {"
+            SELECT kind, node, at, provisional, detail FROM warnings
+            WHERE plan_id = ?1 ORDER BY ordinal
+        "})?;
+        let rows = select(plan_id)?;
+        Ok(rows
+            .into_iter()
+            .map(|(kind, node, at, provisional, detail)| BurnWarning {
+                kind,
+                node,
+                at,
+                provisional,
+                detail,
+            })
+            .collect())
+    }
+
+    pub fn authorized(&self, plan_id: &str) -> Result<Option<AuthorizedGate>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self
+            .connection
+            .select_bound::<String, (String, String, String)>(indoc! {"
+            SELECT node, artifact, at FROM authorized WHERE plan_id = ?1
+        "})?;
+        let rows = select(plan_id)?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|(node, artifact, at)| AuthorizedGate { node, artifact, at }))
+    }
+
+    /// The full `blocker` object (not just its reason text) and the stated
+    /// budget, read from the widened `plans` row. `None` when the plan has no
+    /// blocker, no budget, or does not exist.
+    pub fn blocker(&self, plan_id: &str) -> Result<Option<BlockerRow>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self.connection.select_bound::<String, (
+            Option<String>,
+            Option<String>,
+            u64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>(indoc! {"
+            SELECT blocked_reason, blocker_edge, blocker_spent_tokens,
+                   blocker_last_failure_what_failed, blocker_last_failure_why,
+                   blocker_last_failure_suggestion, blocker_node
+            FROM plans WHERE id = ?1
+        "})?;
+        let rows = select(plan_id)?;
+        let Some((Some(reason), edge, spent_tokens, what_failed, why, suggestion, node)) =
+            rows.into_iter().next()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(BlockerRow {
+            edge: edge.unwrap_or_default(),
+            reason,
+            spent_tokens,
+            last_failure: failure_from_columns(what_failed, why, suggestion),
+            node,
+        }))
+    }
+
+    pub fn budget(&self, plan_id: &str) -> Result<Option<CostBudget>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self
+            .connection
+            .select_bound::<String, (bool, u64, u64)>(indoc! {"
+            SELECT budget_set, budget_max_tokens, budget_max_wall_clock_ms
+            FROM plans WHERE id = ?1
+        "})?;
+        let rows = select(plan_id)?;
+        let Some((is_set, max_tokens, max_wall_clock_ms)) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(is_set.then_some(CostBudget {
+            max_tokens,
+            max_wall_clock_ms,
+        }))
+    }
+
+    pub fn scope(&self, plan_id: &str) -> Result<Option<String>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self
+            .connection
+            .select_bound::<String, Option<String>>(indoc! {"
+                SELECT scope FROM plans WHERE id = ?1
+            "})?;
+        let rows = select(plan_id)?;
+        Ok(rows.into_iter().next().flatten())
+    }
+
+    pub fn active_started_at(&self, plan_id: &str) -> Result<Option<String>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self
+            .connection
+            .select_bound::<String, Option<String>>(indoc! {"
+                SELECT active_started_at FROM plans WHERE id = ?1
+            "})?;
+        let rows = select(plan_id)?;
+        Ok(rows.into_iter().next().flatten())
+    }
+
+    /// The whole `progress.json`-shaped state the snapshot stores, rebuilt from
+    /// the relational rows — the read-back path the Phase 1 round-trip test
+    /// asserts against. `None` when the plan is not in the store.
+    pub fn progress_state(&self, plan_id: &str) -> Result<Option<TraversalState>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let Some(plan) = self.plan(&plan_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(TraversalState {
+            plan: plan.id,
+            repo: plan.repo,
+            scope: self.scope(&plan_id)?,
+            current: plan.current_node,
+            done: self.done_entries(&plan_id)?,
+            next: self.next_nodes(&plan_id)?,
+            blocker: self.blocker(&plan_id)?,
+            budget: self.budget(&plan_id)?,
+            active_node: plan.active_node,
+            holder: plan.holder,
+            heartbeat: plan.heartbeat,
+            started_at: self.active_started_at(&plan_id)?,
+            back_edges: self.back_edges(&plan_id)?,
+            warnings: self.warnings(&plan_id)?,
+            authorized: self.authorized(&plan_id)?,
+            attempts: self.attempts(&plan_id)?,
+            path: self.plan_path(&plan_id)?,
+        }))
     }
 
     pub fn claims(&self) -> Result<Vec<ClaimRow>> {
@@ -1040,14 +1802,23 @@ impl PlanStore {
 
     // ---- write API (the state-of-record) ----
 
-    /// Apply the graph tool's state at save time: plan row + done nodes +
-    /// evidence, in one go. The plan's `stage`/`status`/`order_rank` (roadmap
-    /// substrate) are left untouched so a metadata writer can own them.
+    /// Apply the graph tool's state at save time: the plan row (with the full
+    /// blocker object, budget, scope, and active window), the done nodes, the
+    /// derived `next` cursors, the per-attempt history, the back-edges, the
+    /// warnings, the pending gate authorization, and the evidence, in one go.
+    /// The plan's `stage`/`status`/`order_rank` (roadmap substrate) are left
+    /// untouched so a metadata writer can own them.
     pub fn apply_graph_snapshot(&self, snapshot: &GraphSnapshot) -> Result<()> {
         let plan_id = normalize_plan_id(&snapshot.plan_id);
         self.upsert_plan(&plan_id, snapshot)?;
         self.set_plan_path(&plan_id, snapshot.path.as_deref())?;
-        self.replace_plan_nodes(&plan_id, &snapshot.done_nodes)?;
+        self.replace_plan_nodes(&plan_id, snapshot)?;
+        self.replace_next_nodes(&plan_id, &snapshot.next)?;
+        let attempts = flatten_attempts(snapshot);
+        self.replace_attempts(&plan_id, &attempts)?;
+        self.replace_back_edges(&plan_id, &snapshot.back_edges)?;
+        self.replace_warnings(&plan_id, &snapshot.warnings)?;
+        self.replace_authorized(&plan_id, snapshot.authorized.as_ref())?;
         for evidence in &snapshot.evidence {
             self.upsert_evidence(&plan_id, evidence)?;
         }
@@ -1085,6 +1856,17 @@ impl PlanStore {
 
     fn upsert_plan(&self, plan_id: &str, snapshot: &GraphSnapshot) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
+        let blocker = snapshot.blocker.as_ref();
+        let (what_failed, why, suggestion) =
+            failure_columns(blocker.and_then(|blocker| blocker.last_failure.as_ref()));
+        let budget = snapshot.budget.as_ref();
+        // The fleet view reads `blocked_reason`; a `GraphState`-shaped snapshot
+        // only carries the reason inside the `blocker` object, so fall back to
+        // that when the flat column was not set explicitly.
+        let blocked_reason = snapshot
+            .blocked_reason
+            .clone()
+            .or_else(|| blocker.map(|blocker| blocker.reason.clone()));
         let mut upsert = self.connection.exec_bound::<(
             String,
             String,
@@ -1094,20 +1876,49 @@ impl PlanStore {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            u64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+            u64,
+            u64,
             u64,
             String,
         )>(indoc! {"
-            INSERT INTO plans (id, name, repo, current_node, active_node, holder,
-                               heartbeat, blocked_reason, spent_tokens, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            INSERT INTO plans (id, name, repo, scope, current_node, active_node,
+                               holder, heartbeat, active_started_at,
+                               blocked_reason, blocker_edge, blocker_spent_tokens,
+                               blocker_last_failure_what_failed,
+                               blocker_last_failure_why,
+                               blocker_last_failure_suggestion, blocker_node,
+                               budget_set, budget_max_tokens, budget_max_wall_clock_ms,
+                               spent_tokens, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 repo = excluded.repo,
+                scope = excluded.scope,
                 current_node = excluded.current_node,
                 active_node = excluded.active_node,
                 holder = excluded.holder,
                 heartbeat = excluded.heartbeat,
+                active_started_at = excluded.active_started_at,
                 blocked_reason = excluded.blocked_reason,
+                blocker_edge = excluded.blocker_edge,
+                blocker_spent_tokens = excluded.blocker_spent_tokens,
+                blocker_last_failure_what_failed = excluded.blocker_last_failure_what_failed,
+                blocker_last_failure_why = excluded.blocker_last_failure_why,
+                blocker_last_failure_suggestion = excluded.blocker_last_failure_suggestion,
+                blocker_node = excluded.blocker_node,
+                budget_set = excluded.budget_set,
+                budget_max_tokens = excluded.budget_max_tokens,
+                budget_max_wall_clock_ms = excluded.budget_max_wall_clock_ms,
                 spent_tokens = excluded.spent_tokens,
                 updated_at = excluded.updated_at
         "})?;
@@ -1115,32 +1926,247 @@ impl PlanStore {
             plan_id.to_string(),
             snapshot.name.clone(),
             snapshot.repo.clone(),
+            snapshot.scope.clone(),
             snapshot.current_node.clone(),
             snapshot.active_node.clone(),
             snapshot.holder.clone(),
             snapshot.heartbeat.clone(),
-            snapshot.blocked_reason.clone(),
+            snapshot.started_at.clone(),
+            blocked_reason,
+            blocker.map(|blocker| blocker.edge.clone()),
+            blocker
+                .map(|blocker| blocker.spent_tokens)
+                .unwrap_or_default(),
+            what_failed.map(str::to_string),
+            why.map(str::to_string),
+            suggestion.map(str::to_string),
+            blocker.and_then(|blocker| blocker.node.clone()),
+            budget.is_some(),
+            budget.map(|budget| budget.max_tokens).unwrap_or_default(),
+            budget
+                .map(|budget| budget.max_wall_clock_ms)
+                .unwrap_or_default(),
             snapshot.spent_tokens,
             now,
         ))
     }
 
-    fn replace_plan_nodes(&self, plan_id: &str, done_nodes: &[String]) -> Result<()> {
+    fn replace_plan_nodes(&self, plan_id: &str, snapshot: &GraphSnapshot) -> Result<()> {
         let mut delete = self.connection.exec_bound::<String>(indoc! {"
                 DELETE FROM plan_nodes WHERE plan_id = ?1
             "})?;
         delete(plan_id.to_string())?;
 
+        // `done` carries the traversal's own timestamp and failure flag. When a
+        // caller fills only `done_nodes` (the pre-Phase-1 shape), keep the
+        // node list working by stamping the save time and a false flag.
         let now = chrono::Utc::now().to_rfc3339();
-        let mut insert = self
-            .connection
-            .exec_bound::<(String, String, String)>(indoc! {"
-                INSERT INTO plan_nodes (plan_id, node, completed_at) VALUES (?1, ?2, ?3)
+        let entries: Vec<DoneNode> = if snapshot.done.is_empty() {
+            snapshot
+                .done_nodes
+                .iter()
+                .map(|node| DoneNode {
+                    node: node.clone(),
+                    artifact: None,
+                    at: now.clone(),
+                    failed: false,
+                    attempts: Vec::new(),
+                    cost: None,
+                })
+                .collect()
+        } else {
+            snapshot.done.clone()
+        };
+        let mut insert = self.connection.exec_bound::<(
+            String,
+            String,
+            String,
+            Option<String>,
+            bool,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<String>,
+            Option<u64>,
+        )>(indoc! {"
+                INSERT INTO plan_nodes (plan_id, node, completed_at, artifact, failed,
+                                        cost_input_tokens, cost_output_tokens,
+                                        cost_cache_creation_input_tokens,
+                                        cost_cache_read_input_tokens, cost_wall_clock_ms,
+                                        cost_executor, cost_active_ms)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             "})?;
-        for node in done_nodes {
-            insert((plan_id.to_string(), node.clone(), now.clone()))?;
+        for entry in entries {
+            let cost = entry.cost.as_ref();
+            insert((
+                plan_id.to_string(),
+                entry.node,
+                entry.at,
+                entry.artifact,
+                entry.failed,
+                cost.map(|cost| cost.input_tokens),
+                cost.map(|cost| cost.output_tokens),
+                cost.map(|cost| cost.cache_creation_input_tokens),
+                cost.map(|cost| cost.cache_read_input_tokens),
+                cost.map(|cost| cost.wall_clock_ms),
+                cost.and_then(|cost| cost.executor.clone()),
+                cost.and_then(|cost| cost.active_ms),
+            ))?;
         }
         Ok(())
+    }
+
+    fn replace_next_nodes(&self, plan_id: &str, next: &[NodeCursor]) -> Result<()> {
+        let mut delete = self.connection.exec_bound::<String>(indoc! {"
+                DELETE FROM next_nodes WHERE plan_id = ?1
+            "})?;
+        delete(plan_id.to_string())?;
+
+        let mut insert = self
+            .connection
+            .exec_bound::<(String, i64, String)>(indoc! {"
+                INSERT INTO next_nodes (plan_id, ordinal, node)
+                VALUES (?1, ?2, ?3)
+            "})?;
+        for (ordinal, cursor) in next.iter().enumerate() {
+            insert((plan_id.to_string(), ordinal as i64, cursor.value.clone()))?;
+        }
+        Ok(())
+    }
+
+    fn replace_attempts(&self, plan_id: &str, attempts: &[AttemptRow]) -> Result<()> {
+        let mut delete = self.connection.exec_bound::<String>(indoc! {"
+                DELETE FROM attempts WHERE plan_id = ?1
+            "})?;
+        delete(plan_id.to_string())?;
+
+        let mut insert = self.connection.exec_bound::<(
+            String,
+            String,
+            i64,
+            String,
+            Option<String>,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<String>,
+            Option<u64>,
+            Option<String>,
+        )>(indoc! {"
+            INSERT INTO attempts (plan_id, node, ordinal, at, artifact, failed,
+                                  what_failed, why, suggestion,
+                                  input_tokens, output_tokens,
+                                  cache_creation_input_tokens, cache_read_input_tokens,
+                                  wall_clock_ms, executor, active_ms, warnings)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17)
+        "})?;
+        for attempt in attempts {
+            let (what_failed, why, suggestion) = failure_columns(attempt.failure.as_ref());
+            let cost = attempt.cost.as_ref();
+            let warnings = encode_attempt_warnings(&attempt.warnings)?;
+            insert((
+                plan_id.to_string(),
+                attempt.node.clone(),
+                attempt.ordinal,
+                attempt.at.clone(),
+                attempt.artifact.clone(),
+                attempt.failed,
+                what_failed.map(str::to_string),
+                why.map(str::to_string),
+                suggestion.map(str::to_string),
+                cost.map(|cost| cost.input_tokens),
+                cost.map(|cost| cost.output_tokens),
+                cost.map(|cost| cost.cache_creation_input_tokens),
+                cost.map(|cost| cost.cache_read_input_tokens),
+                cost.map(|cost| cost.wall_clock_ms),
+                cost.and_then(|cost| cost.executor.clone()),
+                cost.and_then(|cost| cost.active_ms),
+                Some(warnings),
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn replace_back_edges(&self, plan_id: &str, back_edges: &[BackEdgeRow]) -> Result<()> {
+        let mut delete = self.connection.exec_bound::<String>(indoc! {"
+                DELETE FROM back_edges WHERE plan_id = ?1
+            "})?;
+        delete(plan_id.to_string())?;
+
+        let mut insert = self
+            .connection
+            .exec_bound::<(String, i64, String, String, String)>(indoc! {"
+                INSERT INTO back_edges (plan_id, ordinal, from_node, to_node, traversed_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+            "})?;
+        for (ordinal, edge) in back_edges.iter().enumerate() {
+            insert((
+                plan_id.to_string(),
+                ordinal as i64,
+                edge.from.clone(),
+                edge.to.clone(),
+                edge.at.clone(),
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn replace_warnings(&self, plan_id: &str, warnings: &[BurnWarning]) -> Result<()> {
+        let mut delete = self.connection.exec_bound::<String>(indoc! {"
+                DELETE FROM warnings WHERE plan_id = ?1
+            "})?;
+        delete(plan_id.to_string())?;
+
+        let mut insert = self
+            .connection
+            .exec_bound::<(String, i64, String, String, String, bool, String)>(indoc! {"
+            INSERT INTO warnings (plan_id, ordinal, kind, node, at, provisional, detail)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "})?;
+        for (ordinal, warning) in warnings.iter().enumerate() {
+            insert((
+                plan_id.to_string(),
+                ordinal as i64,
+                warning.kind.clone(),
+                warning.node.clone(),
+                warning.at.clone(),
+                warning.provisional,
+                warning.detail.clone(),
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn replace_authorized(&self, plan_id: &str, authorized: Option<&AuthorizedGate>) -> Result<()> {
+        let mut delete = self.connection.exec_bound::<String>(indoc! {"
+                DELETE FROM authorized WHERE plan_id = ?1
+            "})?;
+        delete(plan_id.to_string())?;
+
+        let Some(authorized) = authorized else {
+            return Ok(());
+        };
+        let mut insert = self
+            .connection
+            .exec_bound::<(String, String, String, String)>(indoc! {"
+                INSERT INTO authorized (plan_id, node, artifact, at)
+                VALUES (?1, ?2, ?3, ?4)
+            "})?;
+        insert((
+            plan_id.to_string(),
+            authorized.node.clone(),
+            authorized.artifact.clone(),
+            authorized.at.clone(),
+        ))
     }
 
     fn upsert_evidence(&self, plan_id: &str, evidence: &EvidenceRow) -> Result<()> {
@@ -1479,6 +2505,271 @@ mod tests {
                 node: "plan".to_string(),
                 artifact_sha: Some("abc123".to_string()),
                 gate_exit_code: Some(0),
+                report_path: None,
+                falsifying_condition: None,
+                negative_control: None,
+            }],
+            ..GraphSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn a_full_graph_snapshot_round_trips_every_progress_json_field() {
+        let store = store();
+        let snapshot = full_snapshot();
+        store
+            .apply_graph_snapshot(&snapshot)
+            .expect("apply graph snapshot");
+
+        let state = store
+            .progress_state(&snapshot.plan_id)
+            .expect("read progress state")
+            .expect("plan exists");
+
+        // Identity, scope, cursor, and path.
+        assert_eq!(state.plan, "FULL_PLAN");
+        assert_eq!(state.repo.as_deref(), Some("zed"));
+        assert_eq!(state.scope.as_deref(), Some("debugger"));
+        assert_eq!(state.current.as_deref(), Some("verify"));
+        assert_eq!(state.path.as_deref(), Some("/tmp/FULL_PLAN.progress.json"));
+
+        // Per-node done entries keep the real `at` and `failed`, not save time or
+        // the `gate_exit_code` proxy.
+        assert_eq!(state.done.len(), 2);
+        assert_eq!(state.done[0].node, "plan");
+        assert_eq!(state.done[0].at, "2026-12-01T10:00:00+00:00");
+        assert!(!state.done[0].failed);
+        assert_eq!(state.done[1].node, "verify");
+        assert_eq!(state.done[1].at, "2026-12-01T11:30:00+00:00");
+        assert!(state.done[1].failed);
+        assert_eq!(
+            state.done[1].artifact.as_deref(),
+            Some("implements-artifact")
+        );
+
+        // `done[].attempts` with a failure record, a full cost envelope, and the
+        // attempt's own burn warnings.
+        let failed_attempt = &state.done[1].attempts[0];
+        assert_eq!(failed_attempt.at, "2026-12-01T11:15:00+00:00");
+        assert!(failed_attempt.failed);
+        assert_eq!(
+            failed_attempt.artifact.as_deref(),
+            Some("attempt-one-artifact")
+        );
+        let failure = failed_attempt.failure.as_ref().expect("failure record");
+        assert_eq!(failure.what_failed, "clippy");
+        assert_eq!(failure.why, "unused import");
+        assert_eq!(failure.suggestion, "remove the import");
+        let cost = failed_attempt.cost.as_ref().expect("attempt cost");
+        assert_eq!(cost.input_tokens, 1_000);
+        assert_eq!(cost.output_tokens, 250);
+        assert_eq!(cost.cache_creation_input_tokens, 75);
+        assert_eq!(cost.cache_read_input_tokens, 25);
+        assert_eq!(cost.wall_clock_ms, 4_200);
+        assert_eq!(cost.executor.as_deref(), Some("agent-1"));
+        assert_eq!(cost.active_ms, Some(3_100));
+        assert_eq!(failed_attempt.warnings.len(), 1);
+        assert_eq!(failed_attempt.warnings[0].kind, "no_progress_burn");
+        assert_eq!(failed_attempt.warnings[0].node, "verify");
+        assert!(failed_attempt.warnings[0].provisional);
+        assert_eq!(failed_attempt.warnings[0].detail, "spent above p90");
+
+        // `done[].cost` is the envelope `advance` recorded for the entry.
+        let done_cost = state.done[1].cost.as_ref().expect("done cost");
+        assert_eq!(done_cost.input_tokens, 2_000);
+        assert_eq!(done_cost.output_tokens, 500);
+        assert_eq!(done_cost.executor.as_deref(), Some("agent-2"));
+
+        // Derived `next` keeps its order.
+        assert_eq!(
+            state
+                .next
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["verify", "compile"]
+        );
+
+        // The full blocker object, not just its reason text.
+        let blocker = state.blocker.as_ref().expect("blocker");
+        assert_eq!(blocker.edge, "human_gate");
+        assert_eq!(blocker.reason, "awaiting operator approval");
+        assert_eq!(blocker.spent_tokens, 9_999);
+        assert_eq!(blocker.node.as_deref(), Some("merge"));
+        let blocker_failure = blocker.last_failure.as_ref().expect("blocker failure");
+        assert_eq!(blocker_failure.what_failed, "push");
+        assert_eq!(blocker_failure.why, "protected ref");
+        assert_eq!(blocker_failure.suggestion, "ask the operator");
+
+        // The stated budget.
+        let budget = state.budget.as_ref().expect("budget");
+        assert_eq!(budget.max_tokens, 500_000);
+        assert_eq!(budget.max_wall_clock_ms, 3_600_000);
+
+        // The active window keeps its `started_at`.
+        assert_eq!(state.active_node.as_deref(), Some("verify"));
+        assert_eq!(state.holder.as_deref(), Some("agent-1"));
+        assert_eq!(
+            state.heartbeat.as_deref(),
+            Some("2026-12-01T11:45:00+00:00")
+        );
+        assert_eq!(
+            state.started_at.as_deref(),
+            Some("2026-12-01T11:00:00+00:00")
+        );
+
+        // Back-edge traversals preserve order and timestamps.
+        assert_eq!(state.back_edges.len(), 2);
+        assert_eq!(state.back_edges[0].from, "verify");
+        assert_eq!(state.back_edges[0].to, "implement");
+        assert_eq!(state.back_edges[0].at, "2026-12-01T11:20:00+00:00");
+        assert_eq!(state.back_edges[1].from, "compile");
+        assert_eq!(state.back_edges[1].to, "implement");
+
+        // Top-level burn warnings.
+        assert_eq!(state.warnings.len(), 1);
+        assert_eq!(state.warnings[0].kind, "burn_anomaly");
+        assert_eq!(state.warnings[0].node, "verify");
+        assert!(!state.warnings[0].provisional);
+        assert_eq!(state.warnings[0].detail, "output fell below 30%");
+
+        // The pending human-gate authorization.
+        let authorized = state.authorized.as_ref().expect("authorized gate");
+        assert_eq!(authorized.node, "merge");
+        assert_eq!(authorized.artifact, "approved in thread 42");
+        assert_eq!(authorized.at, "2026-12-01T12:00:00+00:00");
+
+        // Evidence still rides along.
+        let evidence = store.evidence_for("FULL_PLAN").expect("evidence");
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(
+            evidence[0].artifact_sha.as_deref(),
+            Some("implements-artifact")
+        );
+    }
+
+    fn full_snapshot() -> GraphSnapshot {
+        GraphSnapshot {
+            plan_id: "FULL_PLAN".to_string(),
+            name: "FULL_PLAN".to_string(),
+            repo: Some("zed".to_string()),
+            scope: Some("debugger".to_string()),
+            current_node: Some("verify".to_string()),
+            path: Some("/tmp/FULL_PLAN.progress.json".to_string()),
+            active_node: Some("verify".to_string()),
+            holder: Some("agent-1".to_string()),
+            heartbeat: Some("2026-12-01T11:45:00+00:00".to_string()),
+            started_at: Some("2026-12-01T11:00:00+00:00".to_string()),
+            blocked_reason: Some("awaiting operator approval".to_string()),
+            blocker: Some(BlockerRow {
+                edge: "human_gate".to_string(),
+                reason: "awaiting operator approval".to_string(),
+                spent_tokens: 9_999,
+                last_failure: Some(FailureRecord {
+                    what_failed: "push".to_string(),
+                    why: "protected ref".to_string(),
+                    suggestion: "ask the operator".to_string(),
+                }),
+                node: Some("merge".to_string()),
+            }),
+            budget: Some(CostBudget {
+                max_tokens: 500_000,
+                max_wall_clock_ms: 3_600_000,
+            }),
+            spent_tokens: 9_999,
+            done_nodes: vec!["plan".to_string(), "verify".to_string()],
+            done: vec![
+                DoneNode {
+                    node: "plan".to_string(),
+                    artifact: Some("plan-artifact".to_string()),
+                    at: "2026-12-01T10:00:00+00:00".to_string(),
+                    failed: false,
+                    attempts: vec![],
+                    cost: None,
+                },
+                DoneNode {
+                    node: "verify".to_string(),
+                    artifact: Some("implements-artifact".to_string()),
+                    at: "2026-12-01T11:30:00+00:00".to_string(),
+                    failed: true,
+                    attempts: vec![AttemptRow {
+                        plan_id: "FULL_PLAN".to_string(),
+                        node: "verify".to_string(),
+                        ordinal: 0,
+                        at: "2026-12-01T11:15:00+00:00".to_string(),
+                        artifact: Some("attempt-one-artifact".to_string()),
+                        failed: true,
+                        failure: Some(FailureRecord {
+                            what_failed: "clippy".to_string(),
+                            why: "unused import".to_string(),
+                            suggestion: "remove the import".to_string(),
+                        }),
+                        cost: Some(NodeCost {
+                            input_tokens: 1_000,
+                            output_tokens: 250,
+                            cache_creation_input_tokens: 75,
+                            cache_read_input_tokens: 25,
+                            wall_clock_ms: 4_200,
+                            executor: Some("agent-1".to_string()),
+                            active_ms: Some(3_100),
+                        }),
+                        warnings: vec![BurnWarning {
+                            kind: "no_progress_burn".to_string(),
+                            node: "verify".to_string(),
+                            at: "2026-12-01T11:16:00+00:00".to_string(),
+                            provisional: true,
+                            detail: "spent above p90".to_string(),
+                        }],
+                    }],
+                    cost: Some(NodeCost {
+                        input_tokens: 2_000,
+                        output_tokens: 500,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                        wall_clock_ms: 0,
+                        executor: Some("agent-2".to_string()),
+                        active_ms: None,
+                    }),
+                },
+            ],
+            next: vec![
+                NodeCursor {
+                    value: "verify".to_string(),
+                },
+                NodeCursor {
+                    value: "compile".to_string(),
+                },
+            ],
+            attempts: vec![],
+            back_edges: vec![
+                BackEdgeRow {
+                    from: "verify".to_string(),
+                    to: "implement".to_string(),
+                    at: "2026-12-01T11:20:00+00:00".to_string(),
+                },
+                BackEdgeRow {
+                    from: "compile".to_string(),
+                    to: "implement".to_string(),
+                    at: "2026-12-01T11:40:00+00:00".to_string(),
+                },
+            ],
+            warnings: vec![BurnWarning {
+                kind: "burn_anomaly".to_string(),
+                node: "verify".to_string(),
+                at: "2026-12-01T11:50:00+00:00".to_string(),
+                provisional: false,
+                detail: "output fell below 30%".to_string(),
+            }],
+            authorized: Some(AuthorizedGate {
+                node: "merge".to_string(),
+                artifact: "approved in thread 42".to_string(),
+                at: "2026-12-01T12:00:00+00:00".to_string(),
+            }),
+            evidence: vec![EvidenceRow {
+                plan_id: "FULL_PLAN".to_string(),
+                node: "verify".to_string(),
+                artifact_sha: Some("implements-artifact".to_string()),
+                gate_exit_code: Some(1),
                 report_path: None,
                 falsifying_condition: None,
                 negative_control: None,
