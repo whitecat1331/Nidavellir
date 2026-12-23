@@ -1353,16 +1353,22 @@ async fn snapshot_session(
     // fetches the real frames afterwards.
     let mut source_bearing = Vec::with_capacity(stopped_threads.len());
     for dap_thread in &stopped_threads {
-        let thread_id = ThreadId(dap_thread.id);
-        let top_has_source = session
-            .update(cx, |session, _| session.agent_fetch_stack_frames(thread_id, 1))
-            .await
-            .ok()
-            .as_ref()
-            .and_then(|frames| frames.first())
-            .and_then(|frame| frame.source.as_ref())
-            .and_then(|source| source.path.as_ref())
-            .is_some();
+        // The synthetic `Dummy` placeholder thread has no stack; probing it
+        // would ask the adapter for a `stackTrace` it can't answer.
+        let top_has_source = if dap_thread.name == "Dummy" {
+            false
+        } else {
+            let thread_id = ThreadId(dap_thread.id);
+            session
+                .update(cx, |session, _| session.agent_fetch_stack_frames(thread_id, 1))
+                .await
+                .ok()
+                .as_ref()
+                .and_then(|frames| frames.first())
+                .and_then(|frame| frame.source.as_ref())
+                .and_then(|source| source.path.as_ref())
+                .is_some()
+        };
         source_bearing.push(top_has_source);
     }
 
