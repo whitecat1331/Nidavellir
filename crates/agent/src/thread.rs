@@ -5,7 +5,7 @@ use crate::{
     FindReferencesTool, GetCodeActionsTool, GitTool, GoToDefinitionTool, GraphTool, GrepTool,
     ListAgentsAndModelsTool, ListDirectoryTool, MemoryStore, MemoryTool, MovePathTool, NetworkTool,
     ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SecretTool, SpawnAgentTool,
-    SystemPromptTemplate, Template, Templates, TerminalTool, ThreadSearchTool,
+    SwitchRoleTool, SystemPromptTemplate, Template, Templates, TerminalTool, ThreadSearchTool,
     ToolPermissionDecision, VmTool, WaitForReportTool, WebSearchTool, WindowControlTool,
     WriteFileTool, decide_permission_from_settings,
 };
@@ -1475,6 +1475,9 @@ pub struct Thread {
     /// Whether `graph coordinate`/`read` has run this turn, satisfying the
     /// mutation turnstile (plan 1.33 Phase 6). Reset at the start of each turn.
     graph_consulted_this_turn: bool,
+    /// Whether `switch_role` has succeeded this turn, satisfying the role
+    /// turnstile (this plan, Phase 7). Reset at the start of each turn.
+    role_switched_this_turn: bool,
     /// The per-thread REA MCP server, spawned when `rea_mode` is turned on and
     /// stopped when it is turned off or the thread is dropped. Thread-scoped so
     /// two REA threads never share an MCP session.
@@ -1649,6 +1652,7 @@ impl Thread {
             driver: false,
             tool_allowlist: None,
             graph_consulted_this_turn: false,
+            role_switched_this_turn: false,
             rea_server: None,
             rea_tools: BTreeMap::default(),
             profile_downgraded_for_restricted_workspace,
@@ -2054,6 +2058,7 @@ impl Thread {
             driver: db_thread.driver,
             tool_allowlist: None,
             graph_consulted_this_turn: false,
+            role_switched_this_turn: false,
             rea_server: None,
             rea_tools: BTreeMap::default(),
             profile_downgraded_for_restricted_workspace: false,
@@ -2500,6 +2505,7 @@ impl Thread {
             self.id().to_string(),
             cx.entity().downgrade(),
         ));
+        self.add_tool(SwitchRoleTool::new(cx.entity().downgrade()));
         self.add_tool(RenameTool::new(self.project.clone()));
 
         if self.depth() < MAX_SUBAGENT_DEPTH {
@@ -2562,17 +2568,15 @@ impl Thread {
 
     /// The dev-flow role this thread is currently assuming, for the visible role
     /// badge: the researcher when plan mode is on, otherwise the role the linked
-    /// plan's ready node requires. `None` when neither planning nor executing a plan.
-    pub fn current_role(&self) -> &'static str {
+    /// plan's ready node requires. `None` when neither planning nor executing a
+    /// plan (including when the linked plan's `progress.json` is missing or
+    /// unreadable), so the badge can hide instead of claiming a fallback role.
+    pub fn current_role(&self) -> Option<&'static str> {
         if self.planning {
-            return "researcher";
+            return Some("researcher");
         }
-        self.plan_path
-            .as_deref()
-            .and_then(crate::next_plan_node)
-            .as_deref()
-            .map(crate::role_for_node)
-            .unwrap_or("researcher")
+        let next = self.plan_path.as_deref().and_then(crate::next_plan_node)?;
+        Some(crate::role_for_node(&next))
     }
 
     /// Records (or clears) the dev-flow plan this thread is executing, so the
@@ -2611,6 +2615,12 @@ impl Thread {
     /// turn, satisfying the mutation turnstile (plan 1.33 Phase 6).
     pub fn record_graph_consulted(&mut self) {
         self.graph_consulted_this_turn = true;
+    }
+
+    /// Records that `switch_role` succeeded this turn, satisfying the role
+    /// turnstile (this plan, Phase 7).
+    pub fn record_role_switched(&mut self) {
+        self.role_switched_this_turn = true;
     }
 
     /// Whether REA mode is on for this thread.
@@ -3299,6 +3309,7 @@ impl Thread {
     ) -> Result<mpsc::UnboundedReceiver<Result<ThreadEvent>>> {
         // A new turn must consult the graph again before mutating.
         self.graph_consulted_this_turn = false;
+        self.role_switched_this_turn = false;
         // Flush the old pending message synchronously before cancelling,
         // to avoid a race where the detached cancel task might flush the NEW
         // turn's pending message instead of the old one.
@@ -4486,6 +4497,26 @@ impl Thread {
         }
 
         log::debug!("Running tool {}", tool_use.name);
+        // A degenerate file-tool call (e.g. `{"path": null}`) is surfaced here as
+        // an actionable error before the dev-flow gates deny it generically, so
+        // the model learns its `path` was null instead of looping on the same call.
+        if matches!(
+            kind,
+            acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move
+        ) {
+            if let Some(reason) = crate::null_input_guard(&input) {
+                return Some(Task::ready((
+                    owning_message_ix,
+                    LanguageModelToolResult {
+                        content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
+                        tool_use_id: tool_use.id,
+                        tool_name: tool_use.name,
+                        is_error: true,
+                        output: None,
+                    },
+                )));
+            }
+        }
         let tool_input = ToolInput::ready(input);
         Some(self.run_tool(
             tool,
@@ -4533,10 +4564,34 @@ impl Thread {
             ));
         }
 
+        // Delegation turnstile: the driver thread (not a sub-agent) does not
+        // mutate files itself — it delegates each agent-run node's work to a
+        // role-scoped sub-agent. This is what makes the driver an orchestrator
+        // rather than a doer.
+        if let Some(reason) = crate::driver_delegation_gate(
+            self.plan_path.as_deref(),
+            self.is_subagent(),
+            tool_name.as_ref(),
+            tool.kind(),
+        ) {
+            return Task::ready((
+                owning_message_ix,
+                LanguageModelToolResult {
+                    tool_use_id,
+                    tool_name,
+                    is_error: true,
+                    content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
+                    output: None,
+                },
+            ));
+        }
+
         // Phase 6 mutation turnstile: while a plan is active, the first
         // source-mutating tool of a turn is refused until `graph coordinate`/
-        // `read` has run this turn.
+        // `read` has run this turn. Scoped to the driver; a sub-agent is already
+        // role-scoped by its allowlist and does its work without this dance.
         if self.plan_path.is_some()
+            && !self.is_subagent()
             && !self.graph_consulted_this_turn
             && matches!(
                 tool.kind(),
@@ -4557,22 +4612,50 @@ impl Thread {
             ));
         }
 
-        if let Some(ToolPermissionDecision::Deny(reason)) = crate::plan_gate(
-            tool_name.as_ref(),
-            tool.kind(),
-            &[],
-            self.plan_path.as_deref(),
-        ) {
-            return Task::ready((
-                owning_message_ix,
-                LanguageModelToolResult {
-                    tool_use_id,
-                    tool_name,
-                    is_error: true,
-                    content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
-                    output: None,
-                },
-            ));
+        // Role turnstile (this plan, Phase 7): the same source-mutating tools
+        // also require a successful `switch_role` this turn, so the model cannot
+        // mutate out of role. Scoped to the driver for the same reason as above.
+        if !self.is_subagent() {
+            if let Some(reason) = crate::role_switch_gate(
+                self.plan_path.as_deref(),
+                self.role_switched_this_turn,
+                tool.kind(),
+            ) {
+                return Task::ready((
+                    owning_message_ix,
+                    LanguageModelToolResult {
+                        tool_use_id,
+                        tool_name,
+                        is_error: true,
+                        content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
+                        output: None,
+                    },
+                ));
+            }
+        }
+
+        // The Layer 2 tool-permission gate is scoped to the driver like the
+        // Phase 6/7 turnstiles above: a sub-agent performs the node's mutation
+        // itself, bounded by its role allowlist and the driver's coordination
+        // rather than this graph-advance requirement.
+        if !self.is_subagent() {
+            if let Some(ToolPermissionDecision::Deny(reason)) = crate::plan_gate(
+                tool_name.as_ref(),
+                tool.kind(),
+                &[],
+                self.plan_path.as_deref(),
+            ) {
+                return Task::ready((
+                    owning_message_ix,
+                    LanguageModelToolResult {
+                        tool_use_id,
+                        tool_name,
+                        is_error: true,
+                        content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
+                        output: None,
+                    },
+                ));
+            }
         }
 
         // Role-scoped allowlist (plan 1.33 Phase 6): a subagent restricted to a
@@ -5413,7 +5496,7 @@ impl Thread {
         if self.planning {
             system_prompt = format!("{}\n\n{system_prompt}", crate::plan_framing());
         }
-        if self.driver {
+        if self.plan_path.is_some() {
             system_prompt = format!("{}\n\n{system_prompt}", crate::plan_driver_framing());
         }
         if let Some(banner) = crate::plan_state_banner(self.plan_path.as_deref()) {
@@ -9257,6 +9340,59 @@ mod tests {
 
             (thread, event_stream, fake)
         })
+    }
+
+    #[gpui::test]
+    async fn test_current_role_is_none_without_a_plan(cx: &mut TestAppContext) {
+        let (thread, _events, _fake) = setup_thread_for_test(cx).await;
+        let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
+        assert_eq!(role, None);
+    }
+
+    #[gpui::test]
+    async fn test_current_role_is_researcher_when_planning(cx: &mut TestAppContext) {
+        let (thread, _events, _fake) = setup_thread_for_test(cx).await;
+        cx.update(|cx| thread.update(cx, |thread, cx| thread.set_planning(true, cx)));
+        let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
+        assert_eq!(role, Some("researcher"));
+    }
+
+    #[gpui::test]
+    async fn test_current_role_is_none_for_a_dangling_plan_path(cx: &mut TestAppContext) {
+        let (thread, _events, _fake) = setup_thread_for_test(cx).await;
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.set_plan_path(Some("/nonexistent/progress.json".to_string()), cx);
+            })
+        });
+        let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
+        assert_eq!(role, None);
+    }
+
+    #[gpui::test]
+    async fn test_current_role_tracks_the_linked_plan_node(cx: &mut TestAppContext) {
+        let (thread, _events, _fake) = setup_thread_for_test(cx).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let state = r#"{
+            "plan": "x",
+            "repo": "zed",
+            "done": [
+                {"node": "plan", "artifact": "x", "at": ""},
+                {"node": "promote", "artifact": "x", "at": ""},
+                {"node": "claim", "artifact": "x", "at": ""},
+                {"node": "fork", "artifact": "x", "at": ""}
+            ],
+            "next": [],
+            "blocker": null
+        }"#;
+        std::fs::write(&path, state).unwrap();
+        let path_string = path.to_string_lossy().into_owned();
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| thread.set_plan_path(Some(path_string), cx))
+        });
+        let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
+        assert_eq!(role, Some("implementer"));
     }
 
     fn set_auto_compact_settings(cx: &mut App, auto_compact: agent_settings::AutoCompactSettings) {

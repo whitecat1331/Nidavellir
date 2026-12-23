@@ -868,10 +868,74 @@ fn plan_markdown_path(progress_path: &str) -> Option<PathBuf> {
     Some(path.with_file_name(format!("{stem}.md")))
 }
 
+/// The `plans/` bank folders a plan markdown file can live in, searched in
+/// this order so a live plan resolves to its in-progress file first.
+const PLAN_BANK_FOLDERS: [&str; 4] = [
+    "in-progress-plans",
+    "initial-plans",
+    "completed-plans",
+    "rejected-plans",
+];
+
+fn plan_markdown_file_name(name: &str) -> String {
+    if name.ends_with(".md") {
+        name.to_string()
+    } else {
+        format!("{name}.md")
+    }
+}
+
+fn plan_markdown_candidates(file_name: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(PLAN_BANK_FOLDERS.len() + 1);
+    for folder in PLAN_BANK_FOLDERS {
+        candidates.push(PathBuf::from("plans").join(folder).join(file_name));
+    }
+    candidates.push(PathBuf::from("plans").join(file_name));
+    candidates
+}
+
+fn markdown_path_from_progress_path(progress_path: &str) -> PathBuf {
+    let markdown_path = if progress_path.ends_with(".md") {
+        PathBuf::from(progress_path)
+    } else {
+        plan_markdown_path(progress_path).unwrap_or_else(|| PathBuf::from(progress_path))
+    };
+    // The graph tool records paths with a `~` prefix (unexpanded); expand it
+    // before opening, since `open_abs_path` does not expand `~`.
+    match markdown_path.to_string_lossy().strip_prefix("~/") {
+        Some(rest) => paths::home_dir().join(rest),
+        None => markdown_path,
+    }
+}
+
+/// Resolve a plan's markdown file path for `RevealPlan` (plain click). Prefers
+/// the graph tool's recorded `progress.json` path (deriving its sibling `.md`);
+/// a plan the graph tool has not yet driven has no `progress.json` on record,
+/// so fall back to locating `<name>.md` under a visible worktree's `plans/`
+/// bank.
+fn resolve_plan_markdown_path(
+    store: &PlanStore,
+    workspace: &Workspace,
+    plan_id: &str,
+    cx: &App,
+) -> Option<PathBuf> {
+    if let Ok(Some(path)) = store.plan_path(plan_id) {
+        return Some(markdown_path_from_progress_path(&path));
+    }
+
+    let file_name = plan_markdown_file_name(&store.plan(plan_id).ok().flatten()?.name);
+    let project = workspace.project().read(cx);
+    for candidate in plan_markdown_candidates(&file_name) {
+        if let Some(project_path) = project.find_project_path(&candidate, cx) {
+            return project.absolute_path(&project_path, cx);
+        }
+    }
+    None
+}
+
 /// Open a plan's markdown file in the editor (the file-explorer "select the
 /// plan" view) so a plain click on a plan deep link lands on the raw plan rather
-/// than the structured graph. Falls back to no-op when the plan has no recorded
-/// file path (a plan the graph tool has not yet driven).
+/// than the structured graph.
 fn reveal_plan_file(
     workspace: &mut Workspace,
     plan_id: &str,
@@ -879,19 +943,8 @@ fn reveal_plan_file(
     cx: &mut Context<Workspace>,
 ) {
     let store = PlanGraph::open_store();
-    let Some(path) = store.plan_path(plan_id).ok().flatten() else {
+    let Some(markdown_path) = resolve_plan_markdown_path(&store, workspace, plan_id, cx) else {
         return;
-    };
-    let markdown_path = if path.ends_with(".md") {
-        PathBuf::from(&path)
-    } else {
-        plan_markdown_path(&path).unwrap_or_else(|| PathBuf::from(&path))
-    };
-    // The graph tool records paths with a `~` prefix (unexpanded); expand it
-    // before opening, since `open_abs_path` does not expand `~`.
-    let markdown_path = match markdown_path.to_string_lossy().strip_prefix("~/") {
-        Some(rest) => paths::home_dir().join(rest),
-        None => markdown_path,
     };
     let project = workspace.project().clone();
     let entry_id = project.update(cx, |project, cx| {
@@ -1490,13 +1543,19 @@ impl PlanGraph {
     fn driver_brief(plan_id: &str) -> String {
         format!(
             "You are the driver thread for plan `{plan_id}`. Drive its dev-flow to \
-             acceptance-ready: run `implement` → `verify` → `compile` yourself, using the \
-             `graph` tool to `coordinate` before each step and `advance` each gate only once \
-             its artifact is produced and verified. Stop when `accept` is the ready node — \
-             never advance `accept` yourself, it is a human gate. If the plan itself is wrong \
-             (a missing step, a wrong acceptance criterion, a bad re-slice), propose the \
-             amendment as an edit-file diff the operator accepts — never rewrite or complete \
-             the plan unilaterally. When you stop, report the plan's current node and spend."
+             acceptance-ready by orchestrating, not doing: use the `graph` tool to \
+             `coordinate` before each step, and for each agent-run node (`plan`, \
+             `claim`/`fork`, `implement`, `accept`) delegate the work to a role-scoped \
+             sub-agent via `spawn_agent` — set the sub-agent's `tools` to the role's \
+             allowlist, put the full task in the message, and wait for its final message, \
+             which is the node's artifact. Validate the artifact, then `advance` the gate. \
+             Run `verify` and `compile` yourself on the compiler VM; do not spawn a \
+             sub-agent for them. `merge`, `release`, and `complete` are human gates — \
+             stop and ask, never advance past them. If the plan itself is wrong (a \
+             missing step, a wrong acceptance criterion, a bad re-slice), propose the \
+             amendment as an edit-file diff the operator accepts — never rewrite or \
+             complete the plan unilaterally. When you stop, report the plan's current \
+             node and spend."
         )
     }
 
@@ -3057,6 +3116,30 @@ mod tests {
         assert_eq!(plan_markdown_path("no-suffix"), None);
     }
 
+    #[test]
+    fn plan_markdown_file_name_appends_or_keeps_md() {
+        assert_eq!(
+            plan_markdown_file_name("ROLE_BADGE_VISIBILITY_AND_SWITCHING"),
+            "ROLE_BADGE_VISIBILITY_AND_SWITCHING.md"
+        );
+        assert_eq!(plan_markdown_file_name("already.md"), "already.md");
+    }
+
+    #[test]
+    fn plan_markdown_candidates_cover_banks_and_root() {
+        let plans = PathBuf::from("plans");
+        assert_eq!(
+            plan_markdown_candidates("X.md"),
+            vec![
+                plans.join("in-progress-plans").join("X.md"),
+                plans.join("initial-plans").join("X.md"),
+                plans.join("completed-plans").join("X.md"),
+                plans.join("rejected-plans").join("X.md"),
+                plans.join("X.md"),
+            ]
+        );
+    }
+
     fn row(id: &str, current: &str, spent: u64) -> FleetPlanRow {
         FleetPlanRow {
             id: id.to_string(),
@@ -3311,5 +3394,15 @@ mod tests {
         assert!(expanded.contains("project:zed/sub:feature/agent-core"));
         assert!(expanded.contains("project:zed/plan:parent"));
         assert!(expanded.contains("project:zed/slices:parent"));
+    }
+
+    #[test]
+    fn driver_brief_instructs_delegation_not_doing() {
+        let brief = PlanGraph::driver_brief("SOME_PLAN");
+        assert!(brief.contains("orchestrating, not doing"));
+        assert!(brief.contains("spawn_agent"));
+        assert!(brief.contains("human gates"));
+        assert!(brief.contains("SOME_PLAN"));
+        assert!(!brief.contains("run `implement`"));
     }
 }

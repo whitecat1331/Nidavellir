@@ -32,6 +32,7 @@ mod rename_tool;
 mod secret_tool;
 mod skill_tool;
 mod spawn_agent_tool;
+mod switch_role_tool;
 mod symbol_locator;
 mod terminal_tool;
 mod thread_search_tool;
@@ -114,6 +115,7 @@ pub use rename_tool::*;
 pub use secret_tool::*;
 pub use skill_tool::*;
 pub use spawn_agent_tool::*;
+pub use switch_role_tool::*;
 pub use symbol_locator::*;
 
 pub use terminal_tool::*;
@@ -250,6 +252,7 @@ tools! {
     SecretTool,
     SkillTool,
     SpawnAgentTool,
+    SwitchRoleTool,
     TerminalTool,
     ThreadSearchTool,
     VmTool,

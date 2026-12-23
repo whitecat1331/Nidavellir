@@ -118,7 +118,7 @@ pub fn mode_framing(profile_id: &str) -> Option<&'static str> {
 /// model may author plan files with the editor tools its base profile grants.
 pub fn plan_framing() -> &'static str {
     "## Plan mode\n\n\
-     You are in plan mode, assuming the **researcher** role. Always load the `plan-manager` skill and draft or \
+     You are in plan mode, assuming the **researcher** role. Call `switch_role` with `role: \"researcher\"` so the switch is recorded in the thread. Always load the `plan-manager` skill and draft or \
      edit plans in `plans/`. Your base-mode permissions still apply, so you \
      may write plan files with whatever editor tools your base profile grants. \
      Before finalizing a plan, state which crate tags it touches (e.g. `dap`, \
@@ -135,21 +135,149 @@ pub fn plan_framing() -> &'static str {
 }
 
 /// The execution overlay for a plan's driver thread. Unlike the coordinator
-/// (which only manages plans), the driver also executes: it loads `plan-manager`
-/// for amendment and `## Checklist` conventions plus `dev-flow` for the
-/// end-to-end route, and follows the forced plan-state banner for the next node.
-pub fn plan_driver_framing() -> &'static str {
-    "## Plan driver\n\n\
-     You are the driver thread executing a plan. Always load the `plan-manager` \
-     and `dev-flow` skills: `plan-manager` for amendment and `## Checklist` \
-     conventions, `dev-flow` for the end-to-end route. Drive the route the \
-     forced plan-state banner names and assume the role each node requires. \
-     Mark the plan's `## Checklist` items as each completes (in the same edit, \
-     never in bulk), and never merge or release before every gate has actually \
-     run and passed. Propose plan amendments as edit-file diffs the operator \
-     accepts — never rewrite or complete the plan unilaterally. Route write and \
-     network git operations through the `git` tool where available; its \
-     per-operation permissions gate merges and pushes into protected refs."
+/// (which only manages plans), the driver also executes: it orchestrates each
+/// node by spawning a role-scoped sub-agent and validating its artifact.
+pub fn plan_driver_framing() -> String {
+    let mut framing = String::from(
+        "## Plan driver\n\n\
+         You are the driver thread executing a plan. Always load the `plan-manager`, \
+         `dev-flow`, and `plan-driver` skills. Your job is to orchestrate, not to do \
+         the work yourself. Drive the route the forced plan-state banner names:\n\n\
+         - `graph coordinate` decides the next node and role.\n\
+         - For an agent-run node (`plan`, `claim`/`fork`, `implement`, `accept`), \
+         delegate the work to a role-scoped sub-agent via `spawn_agent`: set the \
+         sub-agent's `tools` to the role's allowlist below, put the full task and \
+         plan context in the message, and wait for its final message — that message \
+         is the node's artifact.\n\
+         - Validate the artifact, then `graph advance <node> <artifact>` and loop.\n\
+         - `verify`/`compile` are deterministic: run `zed-verify`/`remote-compiler` \
+         yourself on the compiler VM — do not spawn a sub-agent for them.\n\
+         - `merge`/`release`/`complete` are human gates: STOP and ask the operator; \
+         never auto-advance past them.\n\
+         Mark the plan's `## Checklist` items as each completes (in the same edit, \
+         never in bulk). Propose plan amendments as edit-file diffs the operator \
+         accepts — never rewrite or complete the plan unilaterally. Route write and \
+         network git operations through the `git` tool where available; its \
+         per-operation permissions gate merges and pushes into protected refs.\n\n\
+         Role-scoped sub-agent tool allowlists:\n",
+    );
+    for role in [
+        "researcher",
+        "thread-coordinator",
+        "implementer",
+        "deterministic-verifier",
+        "agent-verifier",
+    ] {
+        framing.push_str(&format!("- {role}: {}\n", role_tool_allowlist(role).join(", ")));
+    }
+    framing
+}
+
+/// The tool names a role-scoped sub-agent may use, for driver-thread
+/// orchestration (this plan, Phase 8). A sub-agent spawned with this allowlist
+/// can only invoke the listed tools (plan 1.33 Phase 6).
+pub fn role_tool_allowlist(role: &str) -> &'static [&'static str] {
+    match role {
+        "researcher" => &[
+            "read_file",
+            "grep",
+            "list_directory",
+            "find_path",
+            "find_references",
+            "get_code_actions",
+            "go_to_definition",
+            "list_agents_and_models",
+            "diagnostics",
+            "thread_search",
+            "memory",
+            "fetch",
+            "skill",
+            "search_web",
+            "graph",
+            "switch_role",
+            "write_file",
+            "edit_file",
+            "create_directory",
+            "move_path",
+            "copy_path",
+            "spawn_agent",
+            "ask_user",
+        ],
+        "orchestrator" | "thread-coordinator" => &[
+            "read_file",
+            "grep",
+            "list_directory",
+            "find_path",
+            "list_agents_and_models",
+            "thread_search",
+            "memory",
+            "graph",
+            "switch_role",
+            "terminal",
+            "git",
+            "create_directory",
+            "write_file",
+            "spawn_agent",
+        ],
+        "implementer" => &[
+            "read_file",
+            "grep",
+            "list_directory",
+            "find_path",
+            "find_references",
+            "get_code_actions",
+            "go_to_definition",
+            "list_agents_and_models",
+            "diagnostics",
+            "thread_search",
+            "memory",
+            "skill",
+            "search_web",
+            "graph",
+            "switch_role",
+            "write_file",
+            "edit_file",
+            "create_directory",
+            "delete_path",
+            "move_path",
+            "copy_path",
+            "rename_symbol",
+            "apply_code_action",
+            "git",
+            "terminal",
+            "debugger",
+            "spawn_agent",
+        ],
+        "deterministic-verifier" => &[
+            "read_file",
+            "grep",
+            "list_directory",
+            "find_path",
+            "list_agents_and_models",
+            "thread_search",
+            "memory",
+            "graph",
+            "switch_role",
+            "terminal",
+            "wait_for_report",
+            "diagnostics",
+        ],
+        "agent-verifier" => &[
+            "read_file",
+            "grep",
+            "list_directory",
+            "find_path",
+            "list_agents_and_models",
+            "thread_search",
+            "memory",
+            "graph",
+            "switch_role",
+            "terminal",
+            "wait_for_report",
+            "spawn_agent",
+        ],
+        _ => &["read_file", "grep", "list_directory", "graph", "switch_role"],
+    }
 }
 
 /// The role a dev-flow node requires (1.23's taxonomy, consumed by 1.31's forced
@@ -164,6 +292,31 @@ pub fn role_for_node(node: &str) -> &'static str {
         "accept" => "agent-verifier",
         "merge" | "release" | "complete" => "human-in-the-loop",
         _ => "implementer",
+    }
+}
+
+/// The badge's human-facing label for a role: a lower-kebab role like
+/// `thread-coordinator` becomes title case (`Thread Coordinator`).
+pub fn role_display_name(role: &str) -> String {
+    role.split('-')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The always-visible badge label for an optional role: the role's display
+/// name, or a neutral placeholder when the thread has no active role.
+pub fn role_label(role: Option<&str>) -> String {
+    match role {
+        Some(role) => role_display_name(role),
+        None => "\u{2014}".to_string(),
     }
 }
 
@@ -190,9 +343,9 @@ pub fn plan_state_framing(next_node: &str, done: &[String], status: Option<&str>
          - Role to assume: {role}\n\
          {status_line}\n\
          Before any non-read tool, call `graph coordinate` on the plan's \
-         `progress.json`. Assume the role the node names, then `graph advance` \
-         with the artifact. Pause only at a human gate (`merge`/`release`/`complete`) \
-         or a `pause`/`stop` from `coordinate`.",
+         `progress.json`. Call `switch_role` with the role the node names (and `node` \
+         set to `{next_node}`), then `graph advance` with the artifact. Pause only at a \
+         human gate (`merge`/`release`/`complete`) or a `pause`/`stop` from `coordinate`.",
         role = role_for_node(next_node),
     )
 }
@@ -305,6 +458,75 @@ mod tests {
 
         let with_status = plan_state_framing("accept", &["plan".to_string()], Some("retry it"));
         assert!(with_status.contains("- Status: retry it"));
+    }
+
+    #[test]
+    fn test_role_display_name() {
+        assert_eq!(role_display_name("researcher"), "Researcher");
+        assert_eq!(role_display_name("thread-coordinator"), "Thread Coordinator");
+        assert_eq!(role_display_name("deterministic-verifier"), "Deterministic Verifier");
+        assert_eq!(role_display_name("human-in-the-loop"), "Human In The Loop");
+        assert_eq!(role_display_name("implementer"), "Implementer");
+        assert_eq!(role_label(Some("implementer")), "Implementer");
+        assert_eq!(role_label(None), "\u{2014}");
+    }
+
+    #[test]
+    fn test_role_tool_allowlist_is_valid_and_role_appropriate() {
+        for role in [
+            "researcher",
+            "thread-coordinator",
+            "implementer",
+            "deterministic-verifier",
+            "agent-verifier",
+        ] {
+            let tools = role_tool_allowlist(role);
+            assert!(!tools.is_empty(), "{role} has an empty allowlist");
+            for tool in tools {
+                assert!(
+                    crate::ALL_TOOL_NAMES.contains(tool),
+                    "unknown tool {tool:?} in {role} allowlist"
+                );
+            }
+        }
+
+        // An implementer mutates source; a verifier does not.
+        assert!(role_tool_allowlist("implementer").contains(&"edit_file"));
+        assert!(role_tool_allowlist("implementer").contains(&"git"));
+        assert!(role_tool_allowlist("implementer").contains(&"write_file"));
+        assert!(!role_tool_allowlist("deterministic-verifier").contains(&"edit_file"));
+        assert!(!role_tool_allowlist("deterministic-verifier").contains(&"git"));
+    }
+
+    #[test]
+    fn test_plan_driver_framing_guides_orchestration() {
+        let framing = plan_driver_framing();
+
+        // The driver delegates agent-run nodes instead of doing them itself.
+        assert!(framing.contains("spawn_agent"), "framing must instruct delegation");
+        assert!(framing.contains("graph advance"), "framing must instruct graph advancement");
+        assert!(framing.contains("human gates"), "framing must halt at human gates");
+        assert!(framing.contains("wait for its final message"), "framing must await the sub-agent");
+        assert!(framing.contains("plan-driver"), "framing must load the plan-driver skill");
+
+        // Every role's allowlist is spelled out so the driver can scope sub-agents.
+        for role in [
+            "researcher",
+            "thread-coordinator",
+            "implementer",
+            "deterministic-verifier",
+            "agent-verifier",
+        ] {
+            assert!(
+                framing.contains(&format!("- {role}: ")),
+                "framing must list the {role} allowlist"
+            );
+        }
+
+        // The implementer allowlist must include source mutation; the verifier
+        // allowlist must include report waiting, never mutation.
+        assert!(framing.contains("edit_file"));
+        assert!(framing.contains("wait_for_report"));
     }
 
     #[test]

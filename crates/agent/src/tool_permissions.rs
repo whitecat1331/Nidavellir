@@ -620,6 +620,96 @@ pub fn plan_gate(
     None
 }
 
+/// The role-switch turnstile (this plan, Phase 7). While a plan is active, a
+/// source-mutating tool is refused until `switch_role` has succeeded this turn
+/// — so the model cannot edit/move/delete out of role. Returns the denial text,
+/// or `None` when the tool may proceed (no plan, already switched, kill switch,
+/// or not a mutation). Shares the `ZED_PLAN_GATE=off` kill switch with
+/// `plan_gate`.
+pub fn role_switch_gate(
+    plan_path: Option<&str>,
+    role_switched_this_turn: bool,
+    kind: acp::ToolKind,
+) -> Option<&'static str> {
+    if plan_path.is_none() || role_switched_this_turn {
+        return None;
+    }
+    if matches!(std::env::var("ZED_PLAN_GATE"), Ok(value) if value.eq_ignore_ascii_case("off")) {
+        return None;
+    }
+    match kind {
+        acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move => {
+            Some("call `switch_role` with the node's role before mutating")
+        }
+        _ => None,
+    }
+}
+
+/// The delegation turnstile: while a plan is active, the driver thread (not a
+/// sub-agent) does not mutate files itself — it delegates each agent-run node's
+/// work to a role-scoped `spawn_agent` sub-agent. Returns the denial text, or
+/// `None` when the tool may proceed (no plan, a sub-agent, the kill switch, or
+/// not a driver mutation). Shares the `ZED_PLAN_GATE=off` kill switch with
+/// `role_switch_gate` and `plan_gate`.
+///
+/// `Edit`/`Delete`/`Move` are always delegated. `terminal` is the one
+/// `Execute`-kind tool that can mutate files, so the driver may run it only on
+/// the deterministic nodes (`claim`/`fork`/`verify`/`compile`) and the human
+/// gates — on the delegate-only nodes (`plan`/`promote`/`implement`/`accept`)
+/// it is refused so the driver cannot bypass delegation with a shell edit.
+pub fn driver_delegation_gate(
+    plan_path: Option<&str>,
+    is_subagent: bool,
+    tool_name: &str,
+    kind: acp::ToolKind,
+) -> Option<&'static str> {
+    let Some(plan_path) = plan_path else {
+        return None;
+    };
+    if is_subagent {
+        return None;
+    }
+    if matches!(std::env::var("ZED_PLAN_GATE"), Ok(value) if value.eq_ignore_ascii_case("off")) {
+        return None;
+    }
+    match kind {
+        acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move => {
+            Some("you are the driver, not the doer — delegate this file change to a role-scoped sub-agent via `spawn_agent` (set the sub-agent's `tools` to the node's role allowlist)")
+        }
+        _ if tool_name == "terminal" => {
+            let delegate_only = crate::next_plan_node(plan_path)
+                .is_some_and(|next| matches!(next.as_str(), "plan" | "promote" | "implement" | "accept"));
+            if delegate_only {
+                Some("you are the driver, not the doer — `terminal` on this node would mutate files the node's sub-agent owns; delegate to a role-scoped sub-agent via `spawn_agent`")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Detects the degenerate tool-call input the model occasionally emits for file
+/// tools — a `{"path": null}` or a truncated call with an empty field name — so
+/// it can be surfaced as an actionable error instead of falling through to a
+/// generic dev-flow gate denial (which tells the model nothing about *why* its
+/// call was rejected and leaves it looping on the same malformed call).
+/// Returns the message, or `None` when the input looks normal.
+pub fn null_input_guard(input: &serde_json::Value) -> Option<&'static str> {
+    let serde_json::Value::Object(object) = input else {
+        return None;
+    };
+    if object.get("path") == Some(&serde_json::Value::Null) {
+        return Some("the `path` argument was null — provide the actual file path");
+    }
+    if object.keys().any(|key| key.is_empty()) {
+        return Some(
+            "the tool call arguments were truncated (an empty field name) — re-emit the call with the full `path` and arguments",
+        );
+    }
+    None
+}
+
 /// Normalizes a path by collapsing `.` and `..` segments without touching the filesystem.
 pub fn normalize_path(raw: &str) -> String {
     let is_absolute = Path::new(raw).has_root();
@@ -2836,5 +2926,72 @@ mod tests {
         let inputs = vec![target.to_string_lossy().into_owned()];
 
         assert!(plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)).is_none());
+    }
+
+    #[test]
+    fn role_switch_gate_requires_a_switch_before_mutating() {
+        let plan_path = Some("plans/any/progress.json");
+
+        // Mutating kinds need a successful `switch_role` this turn.
+        assert!(role_switch_gate(plan_path, false, acp::ToolKind::Edit).is_some());
+        assert!(role_switch_gate(plan_path, false, acp::ToolKind::Delete).is_some());
+        assert!(role_switch_gate(plan_path, false, acp::ToolKind::Move).is_some());
+
+        // Once switched, and for non-mutating kinds, the gate falls through.
+        assert!(role_switch_gate(plan_path, true, acp::ToolKind::Edit).is_none());
+        assert!(role_switch_gate(plan_path, false, acp::ToolKind::Other).is_none());
+        assert!(role_switch_gate(plan_path, false, acp::ToolKind::Execute).is_none());
+
+        // No plan → never gated (a fresh/scratch thread is unblocked).
+        assert!(role_switch_gate(None, false, acp::ToolKind::Edit).is_none());
+    }
+
+    #[test]
+    fn driver_delegation_gate_refuses_driver_mutation_but_not_subagents() {
+        let plan_path = Some("plans/any/progress.json");
+
+        // The driver (not a sub-agent) may not mutate files itself — it must
+        // delegate to a role-scoped sub-agent.
+        assert!(driver_delegation_gate(plan_path, false, "edit_file", acp::ToolKind::Edit).is_some());
+        assert!(driver_delegation_gate(plan_path, false, "delete_path", acp::ToolKind::Delete).is_some());
+        assert!(driver_delegation_gate(plan_path, false, "move_path", acp::ToolKind::Move).is_some());
+
+        // A sub-agent may mutate (its role allowlist scopes its tools).
+        assert!(driver_delegation_gate(plan_path, true, "edit_file", acp::ToolKind::Edit).is_none());
+
+        // Non-mutating kinds, a non-terminal Execute tool, and a missing plan
+        // fall through.
+        assert!(driver_delegation_gate(plan_path, false, "read_file", acp::ToolKind::Other).is_none());
+        assert!(driver_delegation_gate(plan_path, false, "git", acp::ToolKind::Execute).is_none());
+        assert!(driver_delegation_gate(None, false, "edit_file", acp::ToolKind::Edit).is_none());
+
+        // `terminal` with an unreadable progress.json (the fake path above)
+        // falls through — no node, no delegation target.
+        assert!(driver_delegation_gate(plan_path, false, "terminal", acp::ToolKind::Execute).is_none());
+    }
+
+    #[test]
+    fn driver_delegation_gate_blocks_driver_terminal_on_delegate_only_nodes() {
+        let worktree = tempfile::tempdir().unwrap();
+
+        // `terminal` is the driver's deterministic-action tool only on
+        // claim/fork/verify/compile and the human gates; on the delegate-only
+        // nodes it is a shell-edit bypass and is refused.
+        let plan_path = ready_at(worktree.path(), &[]); // next = plan
+        assert!(driver_delegation_gate(Some(&plan_path), false, "terminal", acp::ToolKind::Execute).is_some());
+
+        let plan_path = ready_at(worktree.path(), &["plan", "promote"]); // next = claim
+        assert!(driver_delegation_gate(Some(&plan_path), false, "terminal", acp::ToolKind::Execute).is_none());
+
+        let plan_path = ready_at(worktree.path(), &["plan", "promote", "claim", "fork"]); // next = implement
+        assert!(driver_delegation_gate(Some(&plan_path), false, "terminal", acp::ToolKind::Execute).is_some());
+    }
+
+    #[test]
+    fn null_input_guard_flags_degenerate_path_and_truncated_calls() {
+        assert!(null_input_guard(&serde_json::json!({"path": null})).is_some());
+        assert!(null_input_guard(&serde_json::json!({"": null})).is_some());
+        assert!(null_input_guard(&serde_json::json!({"path": "src/main.rs", "content": "x"})).is_none());
+        assert!(null_input_guard(&serde_json::json!("not-an-object")).is_none());
     }
 }
