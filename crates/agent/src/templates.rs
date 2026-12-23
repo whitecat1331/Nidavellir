@@ -140,9 +140,9 @@ pub fn plan_framing() -> &'static str {
 pub fn plan_driver_framing() -> String {
     let mut framing = String::from(
         "## Plan driver\n\n\
-         You are the driver thread executing a plan. Always load the `plan-manager` \
-         and `dev-flow` skills. Your job is to orchestrate, not to do the work \
-         yourself. Drive the route the forced plan-state banner names:\n\n\
+         You are the driver thread executing a plan. Always load the `plan-manager`, \
+         `dev-flow`, and `plan-driver` skills. Your job is to orchestrate, not to do \
+         the work yourself. Drive the route the forced plan-state banner names:\n\n\
          - `graph coordinate` decides the next node and role.\n\
          - For an agent-run node (`plan`, `claim`/`fork`, `implement`, `accept`), \
          delegate the work to a role-scoped sub-agent via `spawn_agent`: set the \
@@ -507,6 +507,7 @@ mod tests {
         assert!(framing.contains("graph advance"), "framing must instruct graph advancement");
         assert!(framing.contains("human gates"), "framing must halt at human gates");
         assert!(framing.contains("wait for its final message"), "framing must await the sub-agent");
+        assert!(framing.contains("plan-driver"), "framing must load the plan-driver skill");
 
         // Every role's allowlist is spelled out so the driver can scope sub-agents.
         for role in [
