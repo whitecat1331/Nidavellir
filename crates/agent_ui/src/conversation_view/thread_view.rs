@@ -13788,7 +13788,13 @@ pub(crate) fn open_link(
                 }
             }
             MentionUri::Plan { id, .. } => {
-                if modifiers.secondary() {
+                log::error!(
+                    "[PLAN-LINK] open_link event={modifiers:?} window={:?} secondary={} window_secondary={}",
+                    window.modifiers(),
+                    modifiers.secondary(),
+                    window.modifiers().secondary(),
+                );
+                if modifiers.secondary() || window.modifiers().secondary() {
                     window.dispatch_action(
                         Box::new(zed_actions::plan_graph::OpenPlan { plan_id: id.into() }),
                         cx,
