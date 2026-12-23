@@ -3395,4 +3395,14 @@ mod tests {
         assert!(expanded.contains("project:zed/plan:parent"));
         assert!(expanded.contains("project:zed/slices:parent"));
     }
+
+    #[test]
+    fn driver_brief_instructs_delegation_not_doing() {
+        let brief = PlanGraph::driver_brief("SOME_PLAN");
+        assert!(brief.contains("orchestrating, not doing"));
+        assert!(brief.contains("spawn_agent"));
+        assert!(brief.contains("human gates"));
+        assert!(brief.contains("SOME_PLAN"));
+        assert!(!brief.contains("run `implement`"));
+    }
 }
