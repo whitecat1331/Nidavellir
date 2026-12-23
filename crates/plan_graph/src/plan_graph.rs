@@ -1543,13 +1543,19 @@ impl PlanGraph {
     fn driver_brief(plan_id: &str) -> String {
         format!(
             "You are the driver thread for plan `{plan_id}`. Drive its dev-flow to \
-             acceptance-ready: run `implement` → `verify` → `compile` yourself, using the \
-             `graph` tool to `coordinate` before each step and `advance` each gate only once \
-             its artifact is produced and verified. Stop when `accept` is the ready node — \
-             never advance `accept` yourself, it is a human gate. If the plan itself is wrong \
-             (a missing step, a wrong acceptance criterion, a bad re-slice), propose the \
-             amendment as an edit-file diff the operator accepts — never rewrite or complete \
-             the plan unilaterally. When you stop, report the plan's current node and spend."
+             acceptance-ready by orchestrating, not doing: use the `graph` tool to \
+             `coordinate` before each step, and for each agent-run node (`plan`, \
+             `claim`/`fork`, `implement`, `accept`) delegate the work to a role-scoped \
+             sub-agent via `spawn_agent` — set the sub-agent's `tools` to the role's \
+             allowlist, put the full task in the message, and wait for its final message, \
+             which is the node's artifact. Validate the artifact, then `advance` the gate. \
+             Run `verify` and `compile` yourself on the compiler VM; do not spawn a \
+             sub-agent for them. `merge`, `release`, and `complete` are human gates — \
+             stop and ask, never advance past them. If the plan itself is wrong (a \
+             missing step, a wrong acceptance criterion, a bad re-slice), propose the \
+             amendment as an edit-file diff the operator accepts — never rewrite or \
+             complete the plan unilaterally. When you stop, report the plan's current \
+             node and spend."
         )
     }
 
