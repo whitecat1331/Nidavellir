@@ -689,6 +689,27 @@ pub fn driver_delegation_gate(
     }
 }
 
+/// Detects the degenerate tool-call input the model occasionally emits for file
+/// tools — a `{"path": null}` or a truncated call with an empty field name — so
+/// it can be surfaced as an actionable error instead of falling through to a
+/// generic dev-flow gate denial (which tells the model nothing about *why* its
+/// call was rejected and leaves it looping on the same malformed call).
+/// Returns the message, or `None` when the input looks normal.
+pub fn null_input_guard(input: &serde_json::Value) -> Option<&'static str> {
+    let serde_json::Value::Object(object) = input else {
+        return None;
+    };
+    if object.get("path") == Some(&serde_json::Value::Null) {
+        return Some("the `path` argument was null — provide the actual file path");
+    }
+    if object.keys().any(|key| key.is_empty()) {
+        return Some(
+            "the tool call arguments were truncated (an empty field name) — re-emit the call with the full `path` and arguments",
+        );
+    }
+    None
+}
+
 /// Normalizes a path by collapsing `.` and `..` segments without touching the filesystem.
 pub fn normalize_path(raw: &str) -> String {
     let is_absolute = Path::new(raw).has_root();
@@ -2964,5 +2985,13 @@ mod tests {
 
         let plan_path = ready_at(worktree.path(), &["plan", "promote", "claim", "fork"]); // next = implement
         assert!(driver_delegation_gate(Some(&plan_path), false, "terminal", acp::ToolKind::Execute).is_some());
+    }
+
+    #[test]
+    fn null_input_guard_flags_degenerate_path_and_truncated_calls() {
+        assert!(null_input_guard(&serde_json::json!({"path": null})).is_some());
+        assert!(null_input_guard(&serde_json::json!({"": null})).is_some());
+        assert!(null_input_guard(&serde_json::json!({"path": "src/main.rs", "content": "x"})).is_none());
+        assert!(null_input_guard(&serde_json::json!("not-an-object")).is_none());
     }
 }

@@ -4497,6 +4497,26 @@ impl Thread {
         }
 
         log::debug!("Running tool {}", tool_use.name);
+        // A degenerate file-tool call (e.g. `{"path": null}`) is surfaced here as
+        // an actionable error before the dev-flow gates deny it generically, so
+        // the model learns its `path` was null instead of looping on the same call.
+        if matches!(
+            kind,
+            acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move
+        ) {
+            if let Some(reason) = crate::null_input_guard(&input) {
+                return Some(Task::ready((
+                    owning_message_ix,
+                    LanguageModelToolResult {
+                        content: vec![LanguageModelToolResultContent::Text(Arc::from(reason))],
+                        tool_use_id: tool_use.id,
+                        tool_name: tool_use.name,
+                        is_error: true,
+                        output: None,
+                    },
+                )));
+            }
+        }
         let tool_input = ToolInput::ready(input);
         Some(self.run_tool(
             tool,
