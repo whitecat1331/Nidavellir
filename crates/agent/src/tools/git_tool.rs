@@ -32,59 +32,6 @@ use crate::{AgentTool, ToolCallEventStream, ToolInput, ToolPermissionContext};
 ///
 /// Read-only git inspection (`status`, `log`, `diff`, `show`) is not modeled
 /// here; run it through the `terminal` tool as usual.
-///
-/// ### Operations
-/// - `commit` — commit staged changes. Requires `message`.
-/// - `checkout` / `switch` — switch to an existing ref. Requires `ref`.
-/// - `branch` — create a branch at the current HEAD (`ref` = new branch
-///   name), list branches without `ref`, or delete one (`delete` passes
-///   `-d`; `force` upgrades to `-D`; the deleted ref's protected
-///   boundary applies).
-/// - `fetch` / `pull` — update from a remote. `remote` and `ref` optional;
-///   `refspec` passes an explicit refspec (flag refspecs are refused).
-/// - `merge` — merge `ref` into the current branch. `no_ff` and `message`
-///   optional.
-/// - `push` — push to a remote. `remote` and `ref` optional; `delete`
-///   passes `--delete` (requires `ref`; the protected-ref boundary
-///   applies to the ref being deleted).
-/// - `tag` — create a lightweight tag. Requires `tag`; `ref` is an optional
-///   start point.
-/// - `add` — stage changes. Requires `pathspecs`; only the non-interactive
-///   flags `-A`/`--all` and `-u`/`--update` are accepted.
-/// - `reset` — reset HEAD to an optional `ref`, with an optional `mode`
-///   (`soft`/`mixed`/`hard`). Prompted while HEAD is a protected branch.
-/// - `restore` — restore working-tree files. Requires `pathspecs`; `staged`
-///   passes `--staged`, `source` passes `--source=<ref>`. Prompted while HEAD
-///   is a protected branch.
-/// - `stash` — stash changes (`push` with an optional `message`, `pop`, or
-///   `apply`).
-/// - `worktree` — manage worktrees (`add`/`remove`/`list`/`prune`). `add`
-///   requires `ref` (the new branch, passed with `-b`) and `destination`
-///   (an absolute path), with `source` as the optional start point;
-///   `remove` requires `destination`, and `force` passes `--force`;
-///   `list` lists worktrees; `prune` prunes stale worktree records.
-/// - `clone` — clone `url` into `destination` (both required; `destination`
-///   absolute). External-facing: joins `fetch`/`pull`/`push` in the
-///   restricted-mode set.
-/// - `init` — initialize a repository at `destination` (required,
-///   absolute); `bare` passes `--bare`.
-/// - `remote` — manage remotes (`add`/`remove`/`rename`/`set-url`/`list`).
-///   `remote` is the remote name; `url` for `add`/`set-url`; `new_name`
-///   for `rename`; `list` prints the remote names.
-/// - `rebase` — rebase the current branch onto `ref` (required). Interactive
-///   forms are refused; prompted while HEAD is a protected branch.
-/// - `cherry-pick` — apply the commit `ref` onto the current branch
-///   (required). Prompted while HEAD is a protected branch.
-/// - `revert` — revert the commit `ref` on the current branch (required;
-///   `--no-edit` is always passed). Prompted while HEAD is a protected
-///   branch.
-/// - `status` — working-tree status (`--short --branch`). Read-only.
-/// - `log` — commit history (`--oneline -n <count>`, default 20; optional
-///   `ref` as the start point). Read-only.
-/// - `diff` — working-tree diff (optional `staged`, `ref`, `pathspecs`;
-///   flag pathspecs are refused). Read-only.
-/// - `show` — show a commit (optional `ref`; HEAD when omitted).
-///   Read-only.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GitToolInput {
     /// The git operation to perform.
