@@ -825,10 +825,19 @@ async fn test_agent_api_snapshot_frame_budget_prioritizes_stop_thread(
         })
     });
 
-    let frame = |id: u64| StackFrame {
+    let frame = |id: u64, source_path: Option<String>| StackFrame {
         id,
         name: format!("Frame {id}"),
-        source: None,
+        source: source_path.map(|path| dap::Source {
+            name: None,
+            path: Some(path),
+            source_reference: None,
+            presentation_hint: None,
+            origin: None,
+            sources: None,
+            adapter_data: None,
+            checksums: None,
+        }),
         line: 1,
         column: 1,
         end_line: None,
@@ -840,9 +849,9 @@ async fn test_agent_api_snapshot_frame_budget_prioritizes_stop_thread(
     };
     client.on_request::<StackTrace, _>(move |_, args| {
         let frames = match args.thread_id {
-            1 => vec![frame(101), frame(102), frame(103)],
-            2 => vec![frame(201)],
-            3 => vec![frame(301)],
+            1 => vec![frame(101, None), frame(102, None), frame(103, None)],
+            2 => vec![frame(201, Some("/project/main.js".into()))],
+            3 => vec![frame(301, None)],
             thread_id => panic!("unexpected thread id {thread_id}"),
         };
         Ok(dap::StackTraceResponse {
@@ -883,7 +892,7 @@ async fn test_agent_api_snapshot_frame_budget_prioritizes_stop_thread(
         .await
         .unwrap();
 
-    // The stop-reported thread is listed first and always gets frames; the
+    // The stop-reported thread has source frames and is listed first; the
     // remaining budget is spread across the other stopped threads instead of
     // being consumed entirely by the first worker thread in adapter order.
     let thread_ids = snapshot
@@ -904,6 +913,117 @@ async fn test_agent_api_snapshot_frame_budget_prioritizes_stop_thread(
         "expected a budget-exhausted note, got {:?}",
         snapshot.notes
     );
+}
+
+#[gpui::test]
+async fn test_agent_api_snapshot_prefers_source_frames_under_budget(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor.clone());
+    fs.insert_tree(path!("/project"), json!({ "main.js": "debugger;\n" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    let client = session.update(cx, |session, _| session.adapter_client().unwrap());
+
+    client.on_request::<Threads, _>(move |_, _| {
+        Ok(dap::ThreadsResponse {
+            threads: vec![
+                dap::Thread {
+                    id: 1,
+                    name: "Worker (interrupt)".into(),
+                },
+                dap::Thread {
+                    id: 2,
+                    name: "Main".into(),
+                },
+            ],
+        })
+    });
+
+    let frame = |id: u64, source_path: Option<String>| StackFrame {
+        id,
+        name: format!("Frame {id}"),
+        source: source_path.map(|path| dap::Source {
+            name: None,
+            path: Some(path),
+            source_reference: None,
+            presentation_hint: None,
+            origin: None,
+            sources: None,
+            adapter_data: None,
+            checksums: None,
+        }),
+        line: 1,
+        column: 1,
+        end_line: None,
+        end_column: None,
+        can_restart: None,
+        instruction_pointer_reference: None,
+        module_id: None,
+        presentation_hint: None,
+    };
+    client.on_request::<StackTrace, _>(move |_, args| {
+        let frames = match args.thread_id {
+            1 => vec![frame(101, None)],
+            2 => vec![frame(201, Some("/project/main.js".into()))],
+            thread_id => panic!("unexpected thread id {thread_id}"),
+        };
+        Ok(dap::StackTraceResponse {
+            stack_frames: frames,
+            total_frames: None,
+        })
+    });
+
+    client.on_request::<Scopes, _>(move |_, _| Ok(dap::ScopesResponse { scopes: Vec::new() }));
+
+    client
+        .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
+            reason: dap::StoppedEventReason::Pause,
+            description: None,
+            thread_id: Some(1),
+            preserve_focus_hint: None,
+            text: None,
+            all_threads_stopped: Some(true),
+            hit_breakpoint_ids: None,
+        }))
+        .await;
+    cx.run_until_parked();
+
+    let api = agent_api(&project, cx);
+    let session_id = session.read_with(cx, |session, _| session.session_id());
+    let snapshot = cx
+        .update(|cx| {
+            api.snapshot(
+                session_id,
+                AgentDebuggerSnapshotLimits {
+                    max_frames: 1,
+                    ..Default::default()
+                },
+                Some(ThreadId(1)),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+
+    // The stop-reported thread (1) is a system-only interrupt thread; the
+    // source-bearing Main thread (2) must win the single frame slot under a
+    // tight budget.
+    let thread_ids = snapshot
+        .threads
+        .iter()
+        .map(|thread| thread.thread_id.0)
+        .collect::<Vec<_>>();
+    assert_eq!(thread_ids, vec![2, 1]);
+    assert_eq!(snapshot.threads[0].frames.len(), 1);
+    assert_eq!(snapshot.threads[0].frames[0].frame_id, 201);
+    assert!(snapshot.threads[1].frames.is_empty());
 }
 
 #[gpui::test]
