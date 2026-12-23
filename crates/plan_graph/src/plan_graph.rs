@@ -3145,7 +3145,7 @@ mod tests {
         std::fs::write(&markdown, "# plan").unwrap();
         assert_eq!(
             recorded_markdown_path(progress.to_str().unwrap()),
-            Some(markdown.clone())
+            Some(markdown)
         );
         std::fs::remove_dir_all(&base).unwrap();
     }
