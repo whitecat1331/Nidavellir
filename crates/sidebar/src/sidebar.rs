@@ -6474,7 +6474,12 @@ impl Sidebar {
 
         let plan_badge = thread.metadata.plan_path.as_ref().map(|plan_path| {
             let plan_id: SharedString = plan_id_from_path(plan_path).into();
-            div()
+            let role = agent::next_plan_node(plan_path)
+                .as_deref()
+                .map(agent::role_for_node)
+                .map(agent::role_display_name);
+            h_flex()
+                .gap_1()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     IconButton::new(("open-plan", ix), IconName::ListTodo)
@@ -6490,6 +6495,9 @@ impl Sidebar {
                             );
                         }),
                 )
+                .when_some(role, |this, role| {
+                    this.child(Label::new(role).size(LabelSize::Small).color(Color::Muted))
+                })
                 .into_any_element()
         });
 
