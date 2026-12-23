@@ -1332,11 +1332,14 @@ async fn snapshot_session(
         notes.push("Stack frames omitted because max_frames is 0".to_string());
     }
 
-    // Collect the stopped threads, prioritizing the thread that reported the
-    // stop. Adapters list worker threads before the main thread, and a single
-    // global frame budget consumed in adapter order would let workers starve
-    // the thread the model actually cares about.
-    let mut stopped_threads = dap_threads
+    // Collect the stopped threads, then order them so the frame budget is
+    // allocated to source-bearing (user-code) threads first. Adapters list
+    // worker threads before the main thread, and after a `pause` the stopped
+    // event's thread is often an interrupt/worker/loader thread with no source
+    // frames while the thread actually spinning in user code is listed later.
+    // A single global frame budget consumed in adapter order would let that
+    // noise starve the thread the model actually cares about.
+    let stopped_threads = dap_threads
         .iter()
         .filter(|dap_thread| {
             session.read_with(cx, |session, _| {
@@ -1344,14 +1347,49 @@ async fn snapshot_session(
             }) == ThreadStatus::Stopped
         })
         .collect::<Vec<_>>();
-    if let Some(preferred_thread_id) = preferred_thread_id
-        && let Some(index) = stopped_threads
-            .iter()
-            .position(|dap_thread| ThreadId(dap_thread.id) == preferred_thread_id)
-    {
-        let preferred = stopped_threads.remove(index);
-        stopped_threads.insert(0, preferred);
+
+    // Probe each stopped thread's top frame to classify whether it resolves to
+    // a source file. One shallow `stackTrace` per thread; the budget loop below
+    // fetches the real frames afterwards.
+    let mut source_bearing = Vec::with_capacity(stopped_threads.len());
+    for dap_thread in &stopped_threads {
+        let thread_id = ThreadId(dap_thread.id);
+        let top_has_source = session
+            .update(cx, |session, _| session.agent_fetch_stack_frames(thread_id, 1))
+            .await
+            .ok()
+            .as_ref()
+            .and_then(|frames| frames.first())
+            .and_then(|frame| frame.source.as_ref())
+            .and_then(|source| source.path.as_ref())
+            .is_some();
+        source_bearing.push(top_has_source);
     }
+
+    // Order: the preferred (stop-reported) thread first when it has source
+    // frames, then the remaining source-bearing threads, then system-only
+    // threads. `sort_by_key` is stable, so adapter order is preserved within
+    // each tier.
+    let mut ranked = stopped_threads
+        .into_iter()
+        .zip(source_bearing)
+        .map(|(dap_thread, has_source)| {
+            let is_preferred = preferred_thread_id
+                .map(|preferred| ThreadId(dap_thread.id) == preferred)
+                .unwrap_or(false);
+            let rank = match (is_preferred, has_source) {
+                (true, true) => 0,
+                (_, true) => 1,
+                _ => 2,
+            };
+            (rank, dap_thread)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let stopped_threads = ranked
+        .into_iter()
+        .map(|(_, dap_thread)| dap_thread)
+        .collect::<Vec<_>>();
 
     let mut skipped_thread_names = Vec::new();
     for (index, dap_thread) in stopped_threads.iter().enumerate() {
