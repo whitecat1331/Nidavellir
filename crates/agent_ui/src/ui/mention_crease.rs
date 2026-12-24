@@ -202,12 +202,6 @@ fn open_mention_uri(
             open_thread(workspace, id, name, window, cx);
         }
         MentionUri::Plan { id, .. } => {
-            log::error!(
-                "[PLAN-LINK] open_mention_uri event={modifiers:?} window={:?} secondary={} window_secondary={}",
-                window.modifiers(),
-                modifiers.secondary(),
-                window.modifiers().secondary(),
-            );
             if modifiers.secondary() || window.modifiers().secondary() {
                 window.dispatch_action(
                     Box::new(zed_actions::plan_graph::OpenPlan { plan_id: id.into() }),
