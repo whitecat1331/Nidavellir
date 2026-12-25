@@ -41,6 +41,11 @@ pub enum GraphOperation {
     /// Propose an edit to the plan file as a pending amendment the operator
     /// accepts or rejects (Phase J / D17); never edits the plan file directly.
     ProposeAmendment,
+    /// Import every `*.progress.json` under a plans directory into the store.
+    /// Idempotent: `apply_graph_snapshot` replaces by plan id, so a re-run
+    /// rewrites the same rows rather than duplicating them. The directory is
+    /// the `path` input, which `backfill` treats as a directory.
+    Backfill,
 }
 
 /// Read, advance, and coordinate a plan's dev-flow progress state.
@@ -77,7 +82,8 @@ pub enum GraphOperation {
 pub struct GraphToolInput {
     /// Which operation to perform.
     pub operation: GraphOperation,
-    /// Path to the plan's `progress.json`.
+    /// Path to the plan's `progress.json` (for `backfill`: the plans
+    /// directory to scan for `*.progress.json` files).
     pub path: String,
     /// Plan file name (required for `init`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,6 +216,7 @@ impl AgentTool for GraphTool {
                 GraphOperation::Coordinate => "Computing the next dev-flow decision".into(),
                 GraphOperation::Resume => "Resuming a stopped dev-flow plan".into(),
                 GraphOperation::ProposeAmendment => "Proposing a plan amendment".into(),
+                GraphOperation::Backfill => "Backfilling plan progress into the store".into(),
             },
             Err(_) => "Dev-flow graph".into(),
         }
@@ -1122,7 +1129,7 @@ fn run_operation(
             let new_text = input.new_text.ok_or_else(|| GraphToolOutput::Error {
                 error: "new_text is required for propose_amendment".to_string(),
             })?;
-            let plan_id = plan_id_from_progress_path(&path);
+            let plan_id = plan_id_from_graph_path(&path);
             let id = format!("amend-{plan_id}-{}", Utc::now().timestamp_micros());
             with_plan_store(|store| {
                 store.upsert_amendment(&plan_store::AmendmentRow {
@@ -1142,7 +1149,76 @@ fn run_operation(
                     .to_string(),
             })
         }
+        GraphOperation::Backfill => backfill_plans(&path),
     }
+}
+
+/// Import every `*.progress.json` under `plans_dir` into the store. Each file
+/// is read as a `GraphState`, projected through the same `graph_snapshot`
+/// mapper the tool's writes use, and applied with `apply_graph_snapshot`, which
+/// upserts by plan id — so a second run replaces the same rows instead of
+/// duplicating them. Returns the number of plans imported.
+fn backfill_plans(plans_dir: &Path) -> Result<GraphToolOutput, GraphToolOutput> {
+    if !plans_dir.is_dir() {
+        return Err(GraphToolOutput::Error {
+            error: format!(
+                "backfill needs a plans directory; {} is not a directory.",
+                plans_dir.display()
+            ),
+        });
+    }
+    let mut files = Vec::new();
+    collect_progress_files(plans_dir, &mut files).map_err(|error| GraphToolOutput::Error {
+        error: format!("failed to walk {}: {error:#}", plans_dir.display()),
+    })?;
+    files.sort();
+    let mut imported = 0usize;
+    for file in files {
+        let state = load_progress_json(&file).map_err(|error| GraphToolOutput::Error {
+            error: format!("failed to read {}: {error}", file.display()),
+        })?;
+        plan_store_save(&state, &file).map_err(|error| GraphToolOutput::Error { error })?;
+        imported += 1;
+    }
+    Ok(GraphToolOutput::Success {
+        message: format!("Imported {imported} plan(s) into the plan store."),
+    })
+}
+
+/// Recursively collect every `*.progress.json` file under `dir`, matching the
+/// glob `dir/**/*.progress.json` (hidden directories are skipped, as a glob
+/// would).
+fn collect_progress_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            let hidden = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with('.'));
+            if !hidden {
+                collect_progress_files(&path, out)?;
+            }
+        } else if file_type.is_file() {
+            let is_progress = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".progress.json"));
+            if is_progress {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read a legacy on-disk `progress.json` as a `GraphState`. This is the only
+/// reader of the file format left in the fork (Phase 5, D1=A retires it).
+fn load_progress_json(path: &Path) -> Result<GraphState, String> {
+    let contents = std::fs::read_to_string(path).map_err(|error| format!("{error:#}"))?;
+    serde_json::from_str(&contents).map_err(|error| format!("{error:#}"))
 }
 
 #[cfg(test)]
@@ -3150,5 +3226,89 @@ mod tests {
 
     fn derived_next(state: &GraphState) -> Vec<String> {
         derive_next(state)
+    }
+
+    /// The Phase 5 backfill imports a legacy `progress.json` into the store
+    /// idempotently: the state round-trips through `progress_state`, and a
+    /// second run replaces the row instead of duplicating it.
+    #[test]
+    fn backfill_imports_progress_json_idempotently() {
+        let store_guard = test_store_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("in-progress-plans");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("BACKFILL_DEMO.progress.json");
+
+        let mut state = fresh();
+        state.plan = "BACKFILL_DEMO".to_string();
+        step(&mut state, "plan");
+        step(&mut state, "promote");
+        state.blocker = Some(Blocker {
+            edge: "human_gate".to_string(),
+            reason: "awaiting operator approval".to_string(),
+            spent_tokens: 0,
+            last_failure: None,
+            node: None,
+        });
+        let json = serde_json::to_string_pretty(&state).unwrap();
+        std::fs::write(&file, json).unwrap();
+
+        let run = || {
+            let mut input = graph_input(GraphOperation::Backfill, dir.path());
+            input.path = dir.path().to_string_lossy().into_owned();
+            success_message(run_operation(input, dir.path().to_path_buf(), None).unwrap())
+        };
+
+        assert!(run().contains("Imported 1 plan(s)"));
+        let plan_id = plan_id_from_graph_path(&file);
+        assert_eq!(plan_id, "backfill-demo");
+
+        let stored = store_guard
+            .store()
+            .progress_state(&plan_id)
+            .unwrap()
+            .expect("backfilled plan stored");
+        assert_eq!(stored.plan, "BACKFILL_DEMO");
+        assert_eq!(stored.repo.as_deref(), Some("zed"));
+        assert_eq!(stored.current.as_deref(), Some("promote"));
+        assert_eq!(
+            stored
+                .done
+                .iter()
+                .map(|entry| entry.node.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plan", "promote"]
+        );
+        let blocker = stored.blocker.as_ref().expect("blocker round-trips");
+        assert_eq!(blocker.edge, "human_gate");
+        assert_eq!(blocker.reason, "awaiting operator approval");
+        assert_eq!(
+            stored
+                .next
+                .iter()
+                .map(|cursor| cursor.value.as_str())
+                .collect::<Vec<_>>(),
+            state.next.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            stored.path.as_deref(),
+            Some(file.to_string_lossy().as_ref())
+        );
+
+        // Re-running is idempotent: same count, same single plan row, same
+        // state (not a duplicate, not an error).
+        assert!(run().contains("Imported 1 plan(s)"));
+        let plans = store_guard.store().fleet_plans().unwrap();
+        assert_eq!(
+            plans.len(),
+            1,
+            "backfill must not duplicate plans on re-run"
+        );
+        let replayed = store_guard
+            .store()
+            .progress_state(&plan_id)
+            .unwrap()
+            .expect("plan still stored after re-run");
+        assert_eq!(replayed, stored);
     }
 }
