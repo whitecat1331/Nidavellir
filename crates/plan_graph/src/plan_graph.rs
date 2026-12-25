@@ -3138,10 +3138,8 @@ mod tests {
 
     #[test]
     fn recorded_markdown_path_ignores_stale_progress_path() {
-        let base = std::env::temp_dir().join(format!(
-            "plan-graph-stale-path-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("plan-graph-stale-path-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         let progress = base.join("PLAN_X.progress.json");
         std::fs::write(&progress, "{}").unwrap();

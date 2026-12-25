@@ -75,9 +75,11 @@ impl AgentTool for SwitchRoleTool {
             Err(value) => value.get("role").and_then(|role| role.as_str()),
         };
         match role {
-            Some(role) => {
-                format!("Switch role: {}", crate::role_display_name(&normalize_role(role))).into()
-            }
+            Some(role) => format!(
+                "Switch role: {}",
+                crate::role_display_name(&normalize_role(role))
+            )
+            .into(),
             None => "Switch role".into(),
         }
     }
@@ -89,9 +91,12 @@ impl AgentTool for SwitchRoleTool {
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
         cx.spawn(async move |cx| {
-            let input = input.recv().await.map_err(|error| SwitchRoleToolOutput::Error {
-                error: format!("Failed to receive switch_role tool input: {error}"),
-            })?;
+            let input = input
+                .recv()
+                .await
+                .map_err(|error| SwitchRoleToolOutput::Error {
+                    error: format!("Failed to receive switch_role tool input: {error}"),
+                })?;
             let requested = normalize_role(&input.role);
             let derived = self
                 .thread
@@ -102,8 +107,9 @@ impl AgentTool for SwitchRoleTool {
 
             match derived {
                 None => Err(SwitchRoleToolOutput::Error {
-                    error: "No active role: enable plan mode or link a plan before switching roles."
-                        .to_string(),
+                    error:
+                        "No active role: enable plan mode or link a plan before switching roles."
+                            .to_string(),
                 }),
                 Some(role) if normalize_role(role) == requested => {
                     // Record the successful switch so the role turnstile in
@@ -165,8 +171,14 @@ mod tests {
         assert_eq!(normalize_role("implementer"), "implementer");
         assert_eq!(normalize_role("Implementer"), "implementer");
         assert_eq!(normalize_role("Switching to Implementor"), "implementer");
-        assert_eq!(normalize_role("switch to thread coordinator"), "thread-coordinator");
+        assert_eq!(
+            normalize_role("switch to thread coordinator"),
+            "thread-coordinator"
+        );
         assert_eq!(normalize_role("role: agent-verifier"), "agent-verifier");
-        assert_eq!(normalize_role("deterministic_verifier"), "deterministic-verifier");
+        assert_eq!(
+            normalize_role("deterministic_verifier"),
+            "deterministic-verifier"
+        );
     }
 }
