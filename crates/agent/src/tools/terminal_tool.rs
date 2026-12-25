@@ -3196,12 +3196,12 @@ mod tests {
         let description = <TerminalTool as crate::AgentTool>::description().to_string();
 
         assert!(
-            description.contains("$VAR"),
-            "missing $VAR example: {description}"
+            description.contains("shell substitutions"),
+            "missing shell substitutions rule: {description}"
         );
         assert!(
-            description.contains("${VAR}"),
-            "missing ${{VAR}} example: {description}"
+            description.contains("$VAR"),
+            "missing $VAR example: {description}"
         );
         assert!(
             description.contains("$(...)"),
@@ -3210,14 +3210,6 @@ mod tests {
         assert!(
             description.contains("backticks"),
             "missing backticks example: {description}"
-        );
-        assert!(
-            description.contains("$((...))"),
-            "missing $((...)) example: {description}"
-        );
-        assert!(
-            description.contains("<(...)") && description.contains(">(...)"),
-            "missing process substitution examples: {description}"
         );
     }
 
@@ -3252,17 +3244,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_terminal_tool_description_mentions_head_and_tail_parameters() {
-        let description = <TerminalTool as crate::AgentTool>::description().to_string();
-
-        assert!(description.contains("head_lines"));
-        assert!(description.contains("tail_lines"));
-        assert!(description.contains("Do not pipe output to `head`, `tail`, or similar"));
-        assert!(description.contains("visible to the user in real time"));
-        assert!(description.contains("waste tokens or exceed the context window"));
-    }
-
+    // The head/tail guidance was trimmed from the tool description; the per-field
+    // input schema guidance is asserted by
+    // `test_terminal_tool_input_schema_mentions_head_and_tail_parameters`.
     #[test]
     fn test_terminal_tool_input_schema_mentions_head_and_tail_parameters() {
         let schema_json = <TerminalTool as crate::AgentTool>::input_schema().to_value();
