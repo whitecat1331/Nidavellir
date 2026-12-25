@@ -632,17 +632,24 @@ pub fn authorize_file_edit(
     cx: &mut App,
 ) -> Task<Result<()>> {
     let path_str = path.to_string_lossy();
+    let is_subagent = thread
+        .read_with(cx, |thread, _| thread.is_subagent())
+        .unwrap_or(false);
 
     // Plan 1.31 Layer 2 — apply the plan gate before the path-based Allow
     // shortcut, so a mutating edit is refused while a verification gate is the
-    // unadvanced ready node.
-    if let Some(ToolPermissionDecision::Deny(reason)) = crate::plan_gate(
-        tool_name,
-        acp::ToolKind::Edit,
-        &[path_str.to_string()],
-        event_stream.plan_path(),
-    ) {
-        return Task::ready(Err(anyhow!("{}", reason)));
+    // unadvanced ready node. Scoped to the driver: a role-scoped sub-agent
+    // performs the node's edit itself, bounded by its allowlist and the
+    // driver's coordination rather than this graph-advance requirement.
+    if !is_subagent {
+        if let Some(ToolPermissionDecision::Deny(reason)) = crate::plan_gate(
+            tool_name,
+            acp::ToolKind::Edit,
+            &[path_str.to_string()],
+            event_stream.plan_path(),
+        ) {
+            return Task::ready(Err(anyhow!("{}", reason)));
+        }
     }
 
     let settings = agent_settings::AgentSettings::get_global(cx);

@@ -1464,6 +1464,9 @@ mod tests {
             "spawn_agent",
             // Local plan-progress state read/write; no project or command access.
             "graph",
+            // Validates a requested dev-flow role against the thread's plan state;
+            // no project or command access, so no permission checks.
+            "switch_role",
         ];
 
         let tool_info_ids: Vec<&str> = TOOLS.iter().map(|t| t.id).collect();

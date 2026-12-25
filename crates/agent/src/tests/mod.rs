@@ -10703,3 +10703,72 @@ impl SubagentCompactionTest {
             .read_with(cx, |thread, _| assert!(thread.is_turn_complete()));
     }
 }
+
+/// Phase 6 measurement: dumps each default tool's description length and
+/// normalized input-schema length (the bytes sent in the request `tools` array
+/// every turn). Run with `cargo test -p agent test_dump_tool_schema_sizes
+/// -- --nocapture` and read the `TOOL_SCHEMA` lines from stderr.
+#[gpui::test]
+async fn test_dump_tool_schema_sizes(cx: &mut TestAppContext) {
+    let fake = init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/test"), json!({})).await;
+    let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+    let project_context = cx.new(|_cx| ProjectContext::default());
+    let context_server_store = project.read_with(cx, |project, _| project.context_server_store());
+    let context_server_registry =
+        cx.new(|cx| ContextServerRegistry::new(context_server_store.clone(), cx));
+    let model = fake.model("fake");
+
+    cx.update(|cx| {
+        release_channel::init_test(
+            semver::Version::new(0, 0, 0),
+            release_channel::ReleaseChannel::Stable,
+            cx,
+        );
+    });
+    let environment = Rc::new(cx.update(|cx| {
+        FakeThreadEnvironment::default().with_terminal(FakeTerminalHandle::new_never_exits(cx))
+    }));
+
+    let thread = cx.new(|cx| {
+        let mut thread = Thread::new(
+            project.clone(),
+            project_context.clone(),
+            context_server_registry.clone(),
+            Templates::new(),
+            Some(model.clone()),
+            cx,
+        );
+        thread.add_default_tools(environment, cx);
+        thread
+    });
+
+    let mut rows = thread.read_with(cx, |thread, _| {
+        thread
+            .tools
+            .iter()
+            .map(|(name, tool)| {
+                (
+                    name.to_string(),
+                    tool.description().len(),
+                    tool.input_schema().to_string().len(),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    rows.sort_by_key(|(_, _, schema_len)| std::cmp::Reverse(*schema_len));
+
+    let mut total_schema = 0usize;
+    let mut total_desc = 0usize;
+    for (name, desc, schema) in &rows {
+        total_schema += *schema;
+        total_desc += *desc;
+        eprintln!("TOOL_SCHEMA\t{name}\tdesc={desc}\tschema={schema}");
+    }
+    eprintln!(
+        "TOOL_SCHEMA_TOTAL\ttools={}\tdesc={total_desc}\tschema={total_schema}",
+        rows.len()
+    );
+}

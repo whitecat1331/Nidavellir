@@ -973,6 +973,13 @@ impl ThreadView {
                         }
                     },
                 ));
+                // The role badge is derived from the native thread's plan state
+                // (`planning`/`plan_path`), which is mutated on the native entity
+                // rather than the ACP thread this view otherwise observes. Without
+                // this observation a plan-mode toggle or a graph-tool
+                // `set_plan_path` would leave the badge stale until the next
+                // unrelated re-render.
+                subscriptions.push(cx.observe(&native_thread, |_, _, cx| cx.notify()));
             }
         }
 
@@ -5509,18 +5516,7 @@ impl ThreadView {
 
     fn render_role_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let role = self.as_native_thread(cx)?.read(cx).current_role();
-        let display = role
-            .split('-')
-            .filter(|word| !word.is_empty())
-            .map(|word| {
-                let mut chars = word.chars();
-                match chars.next() {
-                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                    None => String::new(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let display = agent::role_label(role);
         Some(
             h_flex()
                 .gap_1()
@@ -13788,7 +13784,7 @@ pub(crate) fn open_link(
                 }
             }
             MentionUri::Plan { id, .. } => {
-                if modifiers.secondary() {
+                if modifiers.secondary() || window.modifiers().secondary() {
                     window.dispatch_action(
                         Box::new(zed_actions::plan_graph::OpenPlan { plan_id: id.into() }),
                         cx,
