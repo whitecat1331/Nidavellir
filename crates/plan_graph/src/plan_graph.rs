@@ -908,11 +908,20 @@ fn markdown_path_from_progress_path(progress_path: &str) -> PathBuf {
     }
 }
 
+/// Derive the markdown sibling of a recorded `progress.json` path, but only
+/// when that file exists: the store keeps the path recorded when the plan was
+/// first driven, so moving the plan between `plans/` banks leaves it stale.
+fn recorded_markdown_path(progress_path: &str) -> Option<PathBuf> {
+    let markdown_path = markdown_path_from_progress_path(progress_path);
+    markdown_path.is_file().then_some(markdown_path)
+}
+
 /// Resolve a plan's markdown file path for `RevealPlan` (plain click). Prefers
-/// the graph tool's recorded `progress.json` path (deriving its sibling `.md`);
-/// a plan the graph tool has not yet driven has no `progress.json` on record,
-/// so fall back to locating `<name>.md` under a visible worktree's `plans/`
-/// bank.
+/// the graph tool's recorded `progress.json` path (deriving its sibling `.md`)
+/// when that file exists; when the recorded path is missing or stale (the plan
+/// moved between `plans/` banks), or a plan the graph tool has not yet driven
+/// has no `progress.json` on record, fall back to locating `<name>.md` under a
+/// visible worktree's `plans/` bank.
 fn resolve_plan_markdown_path(
     store: &PlanStore,
     workspace: &Workspace,
@@ -920,7 +929,9 @@ fn resolve_plan_markdown_path(
     cx: &App,
 ) -> Option<PathBuf> {
     if let Ok(Some(path)) = store.plan_path(plan_id) {
-        return Some(markdown_path_from_progress_path(&path));
+        if let Some(markdown_path) = recorded_markdown_path(&path) {
+            return Some(markdown_path);
+        }
     }
 
     let file_name = plan_markdown_file_name(&store.plan(plan_id).ok().flatten()?.name);
@@ -3123,6 +3134,26 @@ mod tests {
             "ROLE_BADGE_VISIBILITY_AND_SWITCHING.md"
         );
         assert_eq!(plan_markdown_file_name("already.md"), "already.md");
+    }
+
+    #[test]
+    fn recorded_markdown_path_ignores_stale_progress_path() {
+        let base = std::env::temp_dir().join(format!(
+            "plan-graph-stale-path-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let progress = base.join("PLAN_X.progress.json");
+        std::fs::write(&progress, "{}").unwrap();
+        // The progress file exists but its markdown sibling is gone (stale path).
+        assert_eq!(recorded_markdown_path(progress.to_str().unwrap()), None);
+        let markdown = base.join("PLAN_X.md");
+        std::fs::write(&markdown, "# plan").unwrap();
+        assert_eq!(
+            recorded_markdown_path(progress.to_str().unwrap()),
+            Some(markdown)
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
