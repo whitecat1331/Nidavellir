@@ -2716,12 +2716,8 @@ mod tests {
         std::fs::write(&log, "VERIFY_EXIT 101\n").unwrap();
         let progress = dir.path().join("PLAN.progress.json");
 
-        let reality = compute_artifact_reality(
-            &progress,
-            &fresh(),
-            "verify",
-            log.to_str().unwrap(),
-        );
+        let reality =
+            compute_artifact_reality(&progress, &fresh(), "verify", log.to_str().unwrap());
         assert!(
             reality.verify_vm_written,
             "a failed verify log is still VM-written"
@@ -2735,12 +2731,8 @@ mod tests {
         std::fs::write(&log, "the agent wrote this\n").unwrap();
         let progress = dir.path().join("PLAN.progress.json");
 
-        let reality = compute_artifact_reality(
-            &progress,
-            &fresh(),
-            "verify",
-            log.to_str().unwrap(),
-        );
+        let reality =
+            compute_artifact_reality(&progress, &fresh(), "verify", log.to_str().unwrap());
         assert!(!reality.verify_vm_written);
     }
 
