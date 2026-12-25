@@ -264,7 +264,7 @@ pub fn classify_lifecycle(
 }
 
 /// A structured failure record for a failed attempt (D12).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FailureRecord {
     pub what_failed: String,
     pub why: String,
@@ -272,7 +272,7 @@ pub struct FailureRecord {
 }
 
 /// Per-node token usage and wall-clock captured for one attempt (D13).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeCost {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -294,7 +294,7 @@ pub struct BurnWarning {
 }
 
 /// A plan's stated budget (D13) — inert data; nothing enforces it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CostBudget {
     pub max_tokens: u64,
     pub max_wall_clock_ms: u64,
@@ -330,7 +330,7 @@ pub struct DoneNode {
 }
 
 /// The full `blocker` object `progress.json` carries, not only its reason text.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlockerRow {
     pub edge: String,
     pub reason: String,
@@ -418,55 +418,87 @@ pub struct TraversalState {
     pub path: Option<String>,
 }
 
-/// The failure record columns are nullable as a group — all three are `None`
-/// when the attempt carries no failure, and all three are present otherwise.
-fn failure_from_columns(
-    what_failed: Option<String>,
-    why: Option<String>,
-    suggestion: Option<String>,
-) -> Option<FailureRecord> {
-    match (what_failed, why, suggestion) {
-        (Some(what_failed), Some(why), Some(suggestion)) => Some(FailureRecord {
-            what_failed,
-            why,
-            suggestion,
-        }),
-        _ => None,
-    }
+/// The slice of `BlockerRow` that lives in its own `plans` columns. The reason
+/// text is the exception: `blocked_reason` (a fleet-view column that predates
+/// the full blocker object) already carries it, so the blocker JSON omits it
+/// and `blocker()` recombines the two.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BlockerFields {
+    edge: String,
+    spent_tokens: u64,
+    last_failure: Option<FailureRecord>,
+    node: Option<String>,
 }
 
-fn failure_columns(failure: Option<&FailureRecord>) -> (Option<&str>, Option<&str>, Option<&str>) {
-    match failure {
-        Some(failure) => (
-            Some(failure.what_failed.as_str()),
-            Some(failure.why.as_str()),
-            Some(failure.suggestion.as_str()),
-        ),
-        None => (None, None, None),
-    }
+/// The `blocker` object and the stated budget are each one JSON column rather
+/// than flattened scalar columns. They are stored and read as a unit, and the
+/// flattened form pushes the `plans` upsert past `sqlez`'s 16-tuple `Bind`
+/// ceiling.
+fn encode_blocker(blocker: &BlockerRow) -> Result<String> {
+    let fields = BlockerFields {
+        edge: blocker.edge.clone(),
+        spent_tokens: blocker.spent_tokens,
+        last_failure: blocker.last_failure.clone(),
+        node: blocker.node.clone(),
+    };
+    serde_json::to_string(&fields).context("Failed to encode blocker")
 }
 
-fn cost_from_optional_columns(
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cache_creation_input_tokens: Option<u64>,
-    cache_read_input_tokens: Option<u64>,
-    wall_clock_ms: Option<u64>,
-    executor: Option<String>,
-    active_ms: Option<u64>,
-) -> Option<NodeCost> {
-    // `input_tokens` is the discriminator: an attempt with no cost envelope has
-    // it NULL, while a cost envelope that simply recorded zero tokens still
-    // has a zero-valued row.
-    input_tokens.map(|input_tokens| NodeCost {
-        input_tokens,
-        output_tokens: output_tokens.unwrap_or_default(),
-        cache_creation_input_tokens: cache_creation_input_tokens.unwrap_or_default(),
-        cache_read_input_tokens: cache_read_input_tokens.unwrap_or_default(),
-        wall_clock_ms: wall_clock_ms.unwrap_or_default(),
-        executor,
-        active_ms,
+fn parse_blocker(raw: &str, reason: String) -> Result<BlockerRow> {
+    let fields: BlockerFields =
+        serde_json::from_str(raw).context("Failed to decode blocker")?;
+    Ok(BlockerRow {
+        edge: fields.edge,
+        reason,
+        spent_tokens: fields.spent_tokens,
+        last_failure: fields.last_failure,
+        node: fields.node,
     })
+}
+
+fn encode_budget(budget: &CostBudget) -> Result<String> {
+    serde_json::to_string(budget).context("Failed to encode budget")
+}
+
+fn parse_budget(raw: &str) -> Result<CostBudget> {
+    serde_json::from_str(raw).context("Failed to decode budget")
+}
+
+fn encode_failure(failure: Option<&FailureRecord>) -> Result<Option<String>> {
+    failure
+        .map(|failure| {
+            serde_json::to_string(failure).context("Failed to encode failure record")
+        })
+        .transpose()
+}
+
+fn parse_failure(raw: Option<&str>) -> Result<Option<FailureRecord>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str::<FailureRecord>(raw)
+        .map(Some)
+        .context("Failed to decode failure record")
+}
+
+fn encode_cost(cost: Option<&NodeCost>) -> Result<Option<String>> {
+    cost.map(|cost| serde_json::to_string(cost).context("Failed to encode cost"))
+        .transpose()
+}
+
+fn parse_cost(raw: Option<&str>) -> Result<Option<NodeCost>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str::<NodeCost>(raw)
+        .map(Some)
+        .context("Failed to decode cost")
 }
 
 /// The per-attempt history is carried flat in `GraphSnapshot.attempts`; a
@@ -492,9 +524,9 @@ fn flatten_attempts(snapshot: &GraphSnapshot) -> Vec<AttemptRow> {
 }
 
 /// The burn warnings recorded on one attempt are a small `Vec` carried as a
-/// JSON array in the `attempts.warnings` column: they are read and written as
-/// a unit per attempt, and keeping them inline avoids a second table keyed on
-/// `(plan_id, node, ordinal)`.
+/// JSON array in the `attempts.warnings_json` column: they are read and written
+/// as a unit per attempt, and keeping them inline avoids a second table keyed
+/// on `(plan_id, node, ordinal)`.
 fn encode_attempt_warnings(warnings: &[BurnWarning]) -> Result<String> {
     serde_json::to_string(warnings).context("Failed to encode attempt warnings")
 }
@@ -579,15 +611,8 @@ impl PlanStore {
                 order_rank INTEGER,
                 scope TEXT,
                 active_started_at TEXT,
-                blocker_edge TEXT,
-                blocker_spent_tokens INTEGER NOT NULL DEFAULT 0,
-                blocker_last_failure_what_failed TEXT,
-                blocker_last_failure_why TEXT,
-                blocker_last_failure_suggestion TEXT,
-                blocker_node TEXT,
-                budget_set INTEGER NOT NULL DEFAULT 0,
-                budget_max_tokens INTEGER NOT NULL DEFAULT 0,
-                budget_max_wall_clock_ms INTEGER NOT NULL DEFAULT 0,
+                blocker_json TEXT,
+                budget_json TEXT,
                 updated_at TEXT NOT NULL
             )
         "})?()?;
@@ -598,13 +623,7 @@ impl PlanStore {
                 completed_at TEXT NOT NULL,
                 artifact TEXT,
                 failed INTEGER NOT NULL DEFAULT 0,
-                cost_input_tokens INTEGER,
-                cost_output_tokens INTEGER,
-                cost_cache_creation_input_tokens INTEGER,
-                cost_cache_read_input_tokens INTEGER,
-                cost_wall_clock_ms INTEGER,
-                cost_executor TEXT,
-                cost_active_ms INTEGER,
+                cost_json TEXT,
                 PRIMARY KEY (plan_id, node)
             )
         "})?()?;
@@ -627,17 +646,9 @@ impl PlanStore {
                 at TEXT NOT NULL,
                 artifact TEXT,
                 failed INTEGER NOT NULL DEFAULT 0,
-                what_failed TEXT,
-                why TEXT,
-                suggestion TEXT,
-                input_tokens INTEGER,
-                output_tokens INTEGER,
-                cache_creation_input_tokens INTEGER,
-                cache_read_input_tokens INTEGER,
-                wall_clock_ms INTEGER,
-                executor TEXT,
-                active_ms INTEGER,
-                warnings TEXT,
+                failure_json TEXT,
+                cost_json TEXT,
+                warnings_json TEXT,
                 PRIMARY KEY (plan_id, node, ordinal)
             )
         "})?()?;
@@ -795,17 +806,66 @@ impl PlanStore {
             ("surfaces", "TEXT"),
             ("scope", "TEXT"),
             ("active_started_at", "TEXT"),
-            ("blocker_edge", "TEXT"),
-            ("blocker_spent_tokens", "INTEGER NOT NULL DEFAULT 0"),
-            ("blocker_last_failure_what_failed", "TEXT"),
-            ("blocker_last_failure_why", "TEXT"),
-            ("blocker_last_failure_suggestion", "TEXT"),
-            ("blocker_node", "TEXT"),
-            ("budget_set", "INTEGER NOT NULL DEFAULT 0"),
-            ("budget_max_tokens", "INTEGER NOT NULL DEFAULT 0"),
-            ("budget_max_wall_clock_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("blocker_json", "TEXT"),
+            ("budget_json", "TEXT"),
         ] {
             Self::ensure_column(connection, "plans", column, ddl)?;
+        }
+        Self::migrate_plan_json_columns(connection)
+    }
+
+    /// A store written before `blocker_json`/`budget_json` existed carries the
+    /// flattened `blocker_*`/`budget_*` columns; fold them into the JSON
+    /// columns once, then drop the old columns so nothing reads a stale flat
+    /// copy after a rewrite.
+    fn migrate_plan_json_columns(connection: &Connection) -> Result<()> {
+        let mut select = connection.select::<(i64, String, String, i64, Option<String>, i64)>(
+            "PRAGMA table_info(plans)",
+        )?;
+        let columns: HashSet<String> = select()?.into_iter().map(|(_, name, ..)| name).collect();
+        let legacy_columns = [
+            "blocker_edge",
+            "blocker_spent_tokens",
+            "blocker_last_failure_what_failed",
+            "blocker_last_failure_why",
+            "blocker_last_failure_suggestion",
+            "blocker_node",
+            "budget_set",
+            "budget_max_tokens",
+            "budget_max_wall_clock_ms",
+        ];
+        if !legacy_columns.iter().any(|column| columns.contains(*column)) {
+            return Ok(());
+        }
+        connection.exec(indoc! {"
+            UPDATE plans SET
+                blocker_json = CASE
+                    WHEN blocker_edge IS NULL AND blocker_last_failure_what_failed IS NULL
+                         AND blocker_node IS NULL THEN blocker_json
+                    ELSE json_object(
+                        'edge', COALESCE(blocker_edge, ''),
+                        'spent_tokens', blocker_spent_tokens,
+                        'last_failure', CASE
+                            WHEN blocker_last_failure_what_failed IS NULL THEN NULL
+                            ELSE json_object(
+                                'what_failed', blocker_last_failure_what_failed,
+                                'why', COALESCE(blocker_last_failure_why, ''),
+                                'suggestion', COALESCE(blocker_last_failure_suggestion, '')
+                            )
+                        END,
+                        'node', blocker_node
+                    )
+                END,
+                budget_json = CASE
+                    WHEN budget_set = 0 THEN budget_json
+                    ELSE json_object(
+                        'max_tokens', budget_max_tokens,
+                        'max_wall_clock_ms', budget_max_wall_clock_ms
+                    )
+                END
+        "})?()?;
+        for column in legacy_columns {
+            connection.exec(&format!("ALTER TABLE plans DROP COLUMN {column}"))?()?;
         }
         Ok(())
     }
@@ -814,15 +874,47 @@ impl PlanStore {
         for (column, ddl) in [
             ("artifact", "TEXT"),
             ("failed", "INTEGER NOT NULL DEFAULT 0"),
-            ("cost_input_tokens", "INTEGER"),
-            ("cost_output_tokens", "INTEGER"),
-            ("cost_cache_creation_input_tokens", "INTEGER"),
-            ("cost_cache_read_input_tokens", "INTEGER"),
-            ("cost_wall_clock_ms", "INTEGER"),
-            ("cost_executor", "TEXT"),
-            ("cost_active_ms", "INTEGER"),
+            ("cost_json", "TEXT"),
         ] {
             Self::ensure_column(connection, "plan_nodes", column, ddl)?;
+        }
+        Self::migrate_node_json_columns(connection)
+    }
+
+    fn migrate_node_json_columns(connection: &Connection) -> Result<()> {
+        let mut select = connection.select::<(i64, String, String, i64, Option<String>, i64)>(
+            "PRAGMA table_info(plan_nodes)",
+        )?;
+        let columns: HashSet<String> = select()?.into_iter().map(|(_, name, ..)| name).collect();
+        let legacy_columns = [
+            "cost_input_tokens",
+            "cost_output_tokens",
+            "cost_cache_creation_input_tokens",
+            "cost_cache_read_input_tokens",
+            "cost_wall_clock_ms",
+            "cost_executor",
+            "cost_active_ms",
+        ];
+        if !legacy_columns.iter().any(|column| columns.contains(*column)) {
+            return Ok(());
+        }
+        connection.exec(indoc! {"
+            UPDATE plan_nodes SET
+                cost_json = CASE
+                    WHEN cost_input_tokens IS NULL THEN cost_json
+                    ELSE json_object(
+                        'input_tokens', cost_input_tokens,
+                        'output_tokens', COALESCE(cost_output_tokens, 0),
+                        'cache_creation_input_tokens', COALESCE(cost_cache_creation_input_tokens, 0),
+                        'cache_read_input_tokens', COALESCE(cost_cache_read_input_tokens, 0),
+                        'wall_clock_ms', COALESCE(cost_wall_clock_ms, 0),
+                        'executor', cost_executor,
+                        'active_ms', cost_active_ms
+                    )
+                END
+        "})?()?;
+        for column in legacy_columns {
+            connection.exec(&format!("ALTER TABLE plan_nodes DROP COLUMN {column}"))?()?;
         }
         Ok(())
     }
@@ -856,17 +948,9 @@ impl PlanStore {
                 at TEXT NOT NULL,
                 artifact TEXT,
                 failed INTEGER NOT NULL DEFAULT 0,
-                what_failed TEXT,
-                why TEXT,
-                suggestion TEXT,
-                input_tokens INTEGER,
-                output_tokens INTEGER,
-                cache_creation_input_tokens INTEGER,
-                cache_read_input_tokens INTEGER,
-                wall_clock_ms INTEGER,
-                executor TEXT,
-                active_ms INTEGER,
-                warnings TEXT,
+                failure_json TEXT,
+                cost_json TEXT,
+                warnings_json TEXT,
                 PRIMARY KEY (plan_id, node, ordinal)
             )
         "})?()?;
@@ -1172,26 +1256,15 @@ impl PlanStore {
     /// node, preserving each node's recorded `ordinal` order.
     pub fn done_entries(&self, plan_id: &str) -> Result<Vec<DoneNode>> {
         let plan_id = normalize_plan_id(plan_id);
-        let mut select = self.connection.select_bound::<String, (
-            String,
-            Option<String>,
-            String,
-            bool,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<String>,
-            Option<u64>,
-        )>(indoc! {"
-            SELECT node, artifact, completed_at, failed,
-                   cost_input_tokens, cost_output_tokens,
-                   cost_cache_creation_input_tokens, cost_cache_read_input_tokens,
-                   cost_wall_clock_ms, cost_executor, cost_active_ms
+        let mut select = self
+            .connection
+            .select_bound::<String, (String, Option<String>, String, bool, Option<String>)>(
+                indoc! {"
+            SELECT node, artifact, completed_at, failed, cost_json
             FROM plan_nodes WHERE plan_id = ?1 ORDER BY rowid
-        "})?;
-        let rows = select(plan_id)?;
+        "},
+            )?;
+        let rows = select(plan_id.clone())?;
         let mut attempts_by_node: BTreeMap<String, Vec<AttemptRow>> = BTreeMap::new();
         for attempt in self.attempts(&plan_id)? {
             attempts_by_node
@@ -1199,43 +1272,20 @@ impl PlanStore {
                 .or_default()
                 .push(attempt);
         }
-        Ok(rows
-            .into_iter()
-            .map(
-                |(
-                    node,
-                    artifact,
-                    at,
-                    failed,
-                    cost_input_tokens,
-                    cost_output_tokens,
-                    cost_cache_creation_input_tokens,
-                    cost_cache_read_input_tokens,
-                    cost_wall_clock_ms,
-                    cost_executor,
-                    cost_active_ms,
-                )| {
-                    let attempts = attempts_by_node.remove(&node).unwrap_or_default();
-                    let cost = cost_from_optional_columns(
-                        cost_input_tokens,
-                        cost_output_tokens,
-                        cost_cache_creation_input_tokens,
-                        cost_cache_read_input_tokens,
-                        cost_wall_clock_ms,
-                        cost_executor,
-                        cost_active_ms,
-                    );
-                    DoneNode {
-                        node,
-                        artifact,
-                        at,
-                        failed,
-                        attempts,
-                        cost,
-                    }
-                },
-            )
-            .collect())
+        let mut done = Vec::with_capacity(rows.len());
+        for (node, artifact, at, failed, cost_json) in rows {
+            let attempts = attempts_by_node.remove(&node).unwrap_or_default();
+            let cost = parse_cost(cost_json.as_deref())?;
+            done.push(DoneNode {
+                node,
+                artifact,
+                at,
+                failed,
+                attempts,
+                cost,
+            });
+        }
+        Ok(done)
     }
 
     /// The derived ready-set `plan_flow::derive_next` computes, in order.
@@ -1252,62 +1302,38 @@ impl PlanStore {
     /// record, cost, and the burn warnings recorded on that attempt.
     pub fn attempts(&self, plan_id: &str) -> Result<Vec<AttemptRow>> {
         let plan_id = normalize_plan_id(plan_id);
-        let mut select = self.connection.select_bound::<String, (
-            String,
-            i64,
-            String,
-            Option<String>,
-            bool,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<String>,
-            Option<u64>,
-            Option<String>,
-        )>(indoc! {"
+        let mut select = self
+            .connection
+            .select_bound::<String, (
+                String,
+                i64,
+                String,
+                Option<String>,
+                bool,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )>(indoc! {"
             SELECT node, ordinal, at, artifact, failed,
-                   what_failed, why, suggestion,
-                   input_tokens, output_tokens, cache_creation_input_tokens,
-                   cache_read_input_tokens, wall_clock_ms, executor, active_ms, warnings
+                   failure_json, cost_json, warnings_json
             FROM attempts WHERE plan_id = ?1 ORDER BY rowid
         "})?;
-        let rows = select(plan_id)?;
+        let rows = select(plan_id.clone())?;
         let mut attempts = Vec::with_capacity(rows.len());
-        for row in rows {
-            let (
-                node,
-                ordinal,
-                at,
-                artifact,
-                failed,
-                what_failed,
-                why,
-                suggestion,
-                input_tokens,
-                output_tokens,
-                cache_creation_input_tokens,
-                cache_read_input_tokens,
-                wall_clock_ms,
-                executor,
-                active_ms,
-                warnings,
-            ) = row;
-            let failure = failure_from_columns(what_failed, why, suggestion);
-            let cost = cost_from_optional_columns(
-                input_tokens,
-                output_tokens,
-                cache_creation_input_tokens,
-                cache_read_input_tokens,
-                wall_clock_ms,
-                executor,
-                active_ms,
-            );
-            let warnings = parse_attempt_warnings(warnings.as_deref())?;
+        for (
+            node,
+            ordinal,
+            at,
+            artifact,
+            failed,
+            failure_json,
+            cost_json,
+            warnings_json,
+        ) in rows
+        {
+            let failure = parse_failure(failure_json.as_deref())?;
+            let cost = parse_cost(cost_json.as_deref())?;
+            let warnings = parse_attempt_warnings(warnings_json.as_deref())?;
             attempts.push(AttemptRow {
                 plan_id: plan_id.clone(),
                 node,
@@ -1378,51 +1404,34 @@ impl PlanStore {
     /// blocker, no budget, or does not exist.
     pub fn blocker(&self, plan_id: &str) -> Result<Option<BlockerRow>> {
         let plan_id = normalize_plan_id(plan_id);
-        let mut select = self.connection.select_bound::<String, (
-            Option<String>,
-            Option<String>,
-            u64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )>(indoc! {"
-            SELECT blocked_reason, blocker_edge, blocker_spent_tokens,
-                   blocker_last_failure_what_failed, blocker_last_failure_why,
-                   blocker_last_failure_suggestion, blocker_node
-            FROM plans WHERE id = ?1
+        let mut select = self
+            .connection
+            .select_bound::<String, (Option<String>, Option<String>)>(indoc! {"
+            SELECT blocked_reason, blocker_json FROM plans WHERE id = ?1
         "})?;
         let rows = select(plan_id)?;
-        let Some((Some(reason), edge, spent_tokens, what_failed, why, suggestion, node)) =
-            rows.into_iter().next()
-        else {
+        let Some((blocked_reason, blocker_json)) = rows.into_iter().next() else {
             return Ok(None);
         };
-        Ok(Some(BlockerRow {
-            edge: edge.unwrap_or_default(),
-            reason,
-            spent_tokens,
-            last_failure: failure_from_columns(what_failed, why, suggestion),
-            node,
-        }))
+        let Some(blocker_json) = blocker_json else {
+            return Ok(None);
+        };
+        let reason = blocked_reason.unwrap_or_default();
+        parse_blocker(&blocker_json, reason).map(Some)
     }
 
     pub fn budget(&self, plan_id: &str) -> Result<Option<CostBudget>> {
         let plan_id = normalize_plan_id(plan_id);
         let mut select = self
             .connection
-            .select_bound::<String, (bool, u64, u64)>(indoc! {"
-            SELECT budget_set, budget_max_tokens, budget_max_wall_clock_ms
-            FROM plans WHERE id = ?1
+            .select_bound::<String, Option<String>>(indoc! {"
+            SELECT budget_json FROM plans WHERE id = ?1
         "})?;
         let rows = select(plan_id)?;
-        let Some((is_set, max_tokens, max_wall_clock_ms)) = rows.into_iter().next() else {
+        let Some(budget_json) = rows.into_iter().next().flatten() else {
             return Ok(None);
         };
-        Ok(is_set.then_some(CostBudget {
-            max_tokens,
-            max_wall_clock_ms,
-        }))
+        parse_budget(&budget_json).map(Some)
     }
 
     pub fn scope(&self, plan_id: &str) -> Result<Option<String>> {
@@ -1857,9 +1866,12 @@ impl PlanStore {
     fn upsert_plan(&self, plan_id: &str, snapshot: &GraphSnapshot) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
         let blocker = snapshot.blocker.as_ref();
-        let (what_failed, why, suggestion) =
-            failure_columns(blocker.and_then(|blocker| blocker.last_failure.as_ref()));
-        let budget = snapshot.budget.as_ref();
+        let blocker_json = blocker.map(encode_blocker).transpose()?;
+        let budget_json = snapshot
+            .budget
+            .as_ref()
+            .map(encode_budget)
+            .transpose()?;
         // The fleet view reads `blocked_reason`; a `GraphState`-shaped snapshot
         // only carries the reason inside the `blocker` object, so fall back to
         // that when the flat column was not set explicitly.
@@ -1879,27 +1891,15 @@ impl PlanStore {
             Option<String>,
             Option<String>,
             Option<String>,
-            u64,
             Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            bool,
-            u64,
-            u64,
             u64,
             String,
         )>(indoc! {"
             INSERT INTO plans (id, name, repo, scope, current_node, active_node,
                                holder, heartbeat, active_started_at,
-                               blocked_reason, blocker_edge, blocker_spent_tokens,
-                               blocker_last_failure_what_failed,
-                               blocker_last_failure_why,
-                               blocker_last_failure_suggestion, blocker_node,
-                               budget_set, budget_max_tokens, budget_max_wall_clock_ms,
+                               blocked_reason, blocker_json, budget_json,
                                spent_tokens, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 repo = excluded.repo,
@@ -1910,15 +1910,8 @@ impl PlanStore {
                 heartbeat = excluded.heartbeat,
                 active_started_at = excluded.active_started_at,
                 blocked_reason = excluded.blocked_reason,
-                blocker_edge = excluded.blocker_edge,
-                blocker_spent_tokens = excluded.blocker_spent_tokens,
-                blocker_last_failure_what_failed = excluded.blocker_last_failure_what_failed,
-                blocker_last_failure_why = excluded.blocker_last_failure_why,
-                blocker_last_failure_suggestion = excluded.blocker_last_failure_suggestion,
-                blocker_node = excluded.blocker_node,
-                budget_set = excluded.budget_set,
-                budget_max_tokens = excluded.budget_max_tokens,
-                budget_max_wall_clock_ms = excluded.budget_max_wall_clock_ms,
+                blocker_json = excluded.blocker_json,
+                budget_json = excluded.budget_json,
                 spent_tokens = excluded.spent_tokens,
                 updated_at = excluded.updated_at
         "})?;
@@ -1933,19 +1926,8 @@ impl PlanStore {
             snapshot.heartbeat.clone(),
             snapshot.started_at.clone(),
             blocked_reason,
-            blocker.map(|blocker| blocker.edge.clone()),
-            blocker
-                .map(|blocker| blocker.spent_tokens)
-                .unwrap_or_default(),
-            what_failed.map(str::to_string),
-            why.map(str::to_string),
-            suggestion.map(str::to_string),
-            blocker.and_then(|blocker| blocker.node.clone()),
-            budget.is_some(),
-            budget.map(|budget| budget.max_tokens).unwrap_or_default(),
-            budget
-                .map(|budget| budget.max_wall_clock_ms)
-                .unwrap_or_default(),
+            blocker_json,
+            budget_json,
             snapshot.spent_tokens,
             now,
         ))
@@ -1977,42 +1959,22 @@ impl PlanStore {
         } else {
             snapshot.done.clone()
         };
-        let mut insert = self.connection.exec_bound::<(
-            String,
-            String,
-            String,
-            Option<String>,
-            bool,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<String>,
-            Option<u64>,
-        )>(indoc! {"
-                INSERT INTO plan_nodes (plan_id, node, completed_at, artifact, failed,
-                                        cost_input_tokens, cost_output_tokens,
-                                        cost_cache_creation_input_tokens,
-                                        cost_cache_read_input_tokens, cost_wall_clock_ms,
-                                        cost_executor, cost_active_ms)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-            "})?;
+        let mut insert = self
+            .connection
+            .exec_bound::<(String, String, String, Option<String>, bool, Option<String>)>(
+                indoc! {"
+                INSERT INTO plan_nodes (plan_id, node, completed_at, artifact, failed, cost_json)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "},
+            )?;
         for entry in entries {
-            let cost = entry.cost.as_ref();
             insert((
                 plan_id.to_string(),
                 entry.node,
                 entry.at,
                 entry.artifact,
                 entry.failed,
-                cost.map(|cost| cost.input_tokens),
-                cost.map(|cost| cost.output_tokens),
-                cost.map(|cost| cost.cache_creation_input_tokens),
-                cost.map(|cost| cost.cache_read_input_tokens),
-                cost.map(|cost| cost.wall_clock_ms),
-                cost.and_then(|cost| cost.executor.clone()),
-                cost.and_then(|cost| cost.active_ms),
+                encode_cost(entry.cost.as_ref())?,
             ))?;
         }
         Ok(())
@@ -2052,27 +2014,15 @@ impl PlanStore {
             Option<String>,
             Option<String>,
             Option<String>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<String>,
-            Option<u64>,
-            Option<String>,
         )>(indoc! {"
             INSERT INTO attempts (plan_id, node, ordinal, at, artifact, failed,
-                                  what_failed, why, suggestion,
-                                  input_tokens, output_tokens,
-                                  cache_creation_input_tokens, cache_read_input_tokens,
-                                  wall_clock_ms, executor, active_ms, warnings)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16, ?17)
+                                  failure_json, cost_json, warnings_json)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         "})?;
         for attempt in attempts {
-            let (what_failed, why, suggestion) = failure_columns(attempt.failure.as_ref());
-            let cost = attempt.cost.as_ref();
-            let warnings = encode_attempt_warnings(&attempt.warnings)?;
+            let failure_json = encode_failure(attempt.failure.as_ref())?;
+            let cost_json = encode_cost(attempt.cost.as_ref())?;
+            let warnings_json = encode_attempt_warnings(&attempt.warnings)?;
             insert((
                 plan_id.to_string(),
                 attempt.node.clone(),
@@ -2080,17 +2030,9 @@ impl PlanStore {
                 attempt.at.clone(),
                 attempt.artifact.clone(),
                 attempt.failed,
-                what_failed.map(str::to_string),
-                why.map(str::to_string),
-                suggestion.map(str::to_string),
-                cost.map(|cost| cost.input_tokens),
-                cost.map(|cost| cost.output_tokens),
-                cost.map(|cost| cost.cache_creation_input_tokens),
-                cost.map(|cost| cost.cache_read_input_tokens),
-                cost.map(|cost| cost.wall_clock_ms),
-                cost.and_then(|cost| cost.executor.clone()),
-                cost.and_then(|cost| cost.active_ms),
-                Some(warnings),
+                failure_json,
+                cost_json,
+                Some(warnings_json),
             ))?;
         }
         Ok(())
