@@ -1891,15 +1891,14 @@ impl PlanStore {
             Option<String>,
             Option<String>,
             Option<String>,
-            Option<String>,
             u64,
             String,
         )>(indoc! {"
             INSERT INTO plans (id, name, repo, scope, current_node, active_node,
-                               holder, heartbeat, active_started_at,
+                               holder, heartbeat,
                                blocked_reason, blocker_json, budget_json,
                                spent_tokens, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 repo = excluded.repo,
@@ -1908,7 +1907,6 @@ impl PlanStore {
                 active_node = excluded.active_node,
                 holder = excluded.holder,
                 heartbeat = excluded.heartbeat,
-                active_started_at = excluded.active_started_at,
                 blocked_reason = excluded.blocked_reason,
                 blocker_json = excluded.blocker_json,
                 budget_json = excluded.budget_json,
@@ -1924,13 +1922,20 @@ impl PlanStore {
             snapshot.active_node.clone(),
             snapshot.holder.clone(),
             snapshot.heartbeat.clone(),
-            snapshot.started_at.clone(),
             blocked_reason,
             blocker_json,
             budget_json,
             snapshot.spent_tokens,
             now,
-        ))
+        ))?;
+        // `active_started_at` is written by its own update: including it in the
+        // upsert pushes the bound tuple past `sqlez`'s 14-element ceiling.
+        let mut update_started = self
+            .connection
+            .exec_bound::<(Option<String>, String)>(indoc! {"
+                UPDATE plans SET active_started_at = ?1 WHERE id = ?2
+            "})?;
+        update_started((snapshot.started_at.clone(), plan_id.to_string()))
     }
 
     fn replace_plan_nodes(&self, plan_id: &str, snapshot: &GraphSnapshot) -> Result<()> {
