@@ -13784,7 +13784,7 @@ pub(crate) fn open_link(
                 }
             }
             MentionUri::Plan { id, .. } => {
-                if modifiers.secondary() {
+                if modifiers.secondary() || window.modifiers().secondary() {
                     window.dispatch_action(
                         Box::new(zed_actions::plan_graph::OpenPlan { plan_id: id.into() }),
                         cx,
