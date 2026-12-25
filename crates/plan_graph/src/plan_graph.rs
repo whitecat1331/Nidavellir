@@ -3201,6 +3201,7 @@ mod tests {
             spent_tokens: 0,
             done_nodes: vec!["plan".to_string(), "promote".to_string()],
             evidence: Vec::new(),
+            ..Default::default()
         }
     }
 
