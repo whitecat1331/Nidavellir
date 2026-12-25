@@ -962,7 +962,7 @@ fn compute_artifact_reality(
     // structured verdict written by a non-author identity (a JSON verdict with
     // a `provenance` field).
     let verify_vm_written = node == "verify"
-        && std::fs::read_to_string(artifact).is_ok_and(|content| content.contains("VERIFY_EXIT 0"));
+        && std::fs::read_to_string(artifact).is_ok_and(|content| content.contains("VERIFY_EXIT"));
     let accept_provenance = if node == "accept" {
         std::fs::read_to_string(artifact)
             .ok()
@@ -2629,6 +2629,41 @@ mod tests {
         assert!(reality.plan_file_exists);
         assert!(reality.claim_exists);
         assert!(reality.fork_exists);
+    }
+
+    #[test]
+    fn verify_vm_written_accepts_a_failed_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("VERIFY_FAILED.md");
+        std::fs::write(&log, "VERIFY_EXIT 101\n").unwrap();
+        let progress = dir.path().join("PLAN.progress.json");
+
+        let reality = compute_artifact_reality(
+            &progress,
+            &fresh(),
+            "verify",
+            log.to_str().unwrap(),
+        );
+        assert!(
+            reality.verify_vm_written,
+            "a failed verify log is still VM-written"
+        );
+    }
+
+    #[test]
+    fn verify_without_exit_marker_is_not_vm_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("report.md");
+        std::fs::write(&log, "the agent wrote this\n").unwrap();
+        let progress = dir.path().join("PLAN.progress.json");
+
+        let reality = compute_artifact_reality(
+            &progress,
+            &fresh(),
+            "verify",
+            log.to_str().unwrap(),
+        );
+        assert!(!reality.verify_vm_written);
     }
 
     #[test]
