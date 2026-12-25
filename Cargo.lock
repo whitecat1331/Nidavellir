@@ -13575,6 +13575,8 @@ dependencies = [
  "chrono",
  "indoc",
  "paths",
+ "serde",
+ "serde_json",
  "sqlez",
  "zed_env_vars",
 ]
