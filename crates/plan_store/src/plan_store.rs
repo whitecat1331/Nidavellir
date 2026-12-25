@@ -1879,6 +1879,9 @@ impl PlanStore {
             .blocked_reason
             .clone()
             .or_else(|| blocker.map(|blocker| blocker.reason.clone()));
+        // `sqlez` impls `Bind` for tuples up to 11 elements, so the plan
+        // upsert is split in two: identity/holder/cursor columns first, then
+        // the blocker/budget/spend columns.
         let mut upsert = self.connection.exec_bound::<(
             String,
             String,
@@ -1888,17 +1891,11 @@ impl PlanStore {
             Option<String>,
             Option<String>,
             Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            u64,
             String,
         )>(indoc! {"
             INSERT INTO plans (id, name, repo, scope, current_node, active_node,
-                               holder, heartbeat,
-                               blocked_reason, blocker_json, budget_json,
-                               spent_tokens, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                               holder, heartbeat, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 repo = excluded.repo,
@@ -1907,10 +1904,6 @@ impl PlanStore {
                 active_node = excluded.active_node,
                 holder = excluded.holder,
                 heartbeat = excluded.heartbeat,
-                blocked_reason = excluded.blocked_reason,
-                blocker_json = excluded.blocker_json,
-                budget_json = excluded.budget_json,
-                spent_tokens = excluded.spent_tokens,
                 updated_at = excluded.updated_at
         "})?;
         upsert((
@@ -1922,20 +1915,32 @@ impl PlanStore {
             snapshot.active_node.clone(),
             snapshot.holder.clone(),
             snapshot.heartbeat.clone(),
+            now,
+        ))?;
+        let mut upsert_status = self.connection.exec_bound::<(
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            u64,
+            String,
+        )>(indoc! {"
+            UPDATE plans SET
+                active_started_at = ?1,
+                blocked_reason = ?2,
+                blocker_json = ?3,
+                budget_json = ?4,
+                spent_tokens = ?5
+            WHERE id = ?6
+        "})?;
+        upsert_status((
+            snapshot.started_at.clone(),
             blocked_reason,
             blocker_json,
             budget_json,
             snapshot.spent_tokens,
-            now,
-        ))?;
-        // `active_started_at` is written by its own update: including it in the
-        // upsert pushes the bound tuple past `sqlez`'s 14-element ceiling.
-        let mut update_started = self
-            .connection
-            .exec_bound::<(Option<String>, String)>(indoc! {"
-                UPDATE plans SET active_started_at = ?1 WHERE id = ?2
-            "})?;
-        update_started((snapshot.started_at.clone(), plan_id.to_string()))
+            plan_id.to_string(),
+        ))
     }
 
     fn replace_plan_nodes(&self, plan_id: &str, snapshot: &GraphSnapshot) -> Result<()> {
