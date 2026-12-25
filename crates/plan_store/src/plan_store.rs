@@ -445,8 +445,7 @@ fn encode_blocker(blocker: &BlockerRow) -> Result<String> {
 }
 
 fn parse_blocker(raw: &str, reason: String) -> Result<BlockerRow> {
-    let fields: BlockerFields =
-        serde_json::from_str(raw).context("Failed to decode blocker")?;
+    let fields: BlockerFields = serde_json::from_str(raw).context("Failed to decode blocker")?;
     Ok(BlockerRow {
         edge: fields.edge,
         reason,
@@ -466,9 +465,7 @@ fn parse_budget(raw: &str) -> Result<CostBudget> {
 
 fn encode_failure(failure: Option<&FailureRecord>) -> Result<Option<String>> {
     failure
-        .map(|failure| {
-            serde_json::to_string(failure).context("Failed to encode failure record")
-        })
+        .map(|failure| serde_json::to_string(failure).context("Failed to encode failure record"))
         .transpose()
 }
 
@@ -834,7 +831,10 @@ impl PlanStore {
             "budget_max_tokens",
             "budget_max_wall_clock_ms",
         ];
-        if !legacy_columns.iter().any(|column| columns.contains(*column)) {
+        if !legacy_columns
+            .iter()
+            .any(|column| columns.contains(*column))
+        {
             return Ok(());
         }
         connection.exec(indoc! {"
@@ -895,7 +895,10 @@ impl PlanStore {
             "cost_executor",
             "cost_active_ms",
         ];
-        if !legacy_columns.iter().any(|column| columns.contains(*column)) {
+        if !legacy_columns
+            .iter()
+            .any(|column| columns.contains(*column))
+        {
             return Ok(());
         }
         connection.exec(indoc! {"
@@ -1302,35 +1305,23 @@ impl PlanStore {
     /// record, cost, and the burn warnings recorded on that attempt.
     pub fn attempts(&self, plan_id: &str) -> Result<Vec<AttemptRow>> {
         let plan_id = normalize_plan_id(plan_id);
-        let mut select = self
-            .connection
-            .select_bound::<String, (
-                String,
-                i64,
-                String,
-                Option<String>,
-                bool,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            )>(indoc! {"
+        let mut select = self.connection.select_bound::<String, (
+            String,
+            i64,
+            String,
+            Option<String>,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>(indoc! {"
             SELECT node, ordinal, at, artifact, failed,
                    failure_json, cost_json, warnings_json
             FROM attempts WHERE plan_id = ?1 ORDER BY rowid
         "})?;
         let rows = select(plan_id.clone())?;
         let mut attempts = Vec::with_capacity(rows.len());
-        for (
-            node,
-            ordinal,
-            at,
-            artifact,
-            failed,
-            failure_json,
-            cost_json,
-            warnings_json,
-        ) in rows
-        {
+        for (node, ordinal, at, artifact, failed, failure_json, cost_json, warnings_json) in rows {
             let failure = parse_failure(failure_json.as_deref())?;
             let cost = parse_cost(cost_json.as_deref())?;
             let warnings = parse_attempt_warnings(warnings_json.as_deref())?;
@@ -1867,11 +1858,7 @@ impl PlanStore {
         let now = chrono::Utc::now().to_rfc3339();
         let blocker = snapshot.blocker.as_ref();
         let blocker_json = blocker.map(encode_blocker).transpose()?;
-        let budget_json = snapshot
-            .budget
-            .as_ref()
-            .map(encode_budget)
-            .transpose()?;
+        let budget_json = snapshot.budget.as_ref().map(encode_budget).transpose()?;
         // The fleet view reads `blocked_reason`; a `GraphState`-shaped snapshot
         // only carries the reason inside the `blocker` object, so fall back to
         // that when the flat column was not set explicitly.
@@ -1969,14 +1956,14 @@ impl PlanStore {
         } else {
             snapshot.done.clone()
         };
-        let mut insert = self
-            .connection
-            .exec_bound::<(String, String, String, Option<String>, bool, Option<String>)>(
-                indoc! {"
+        let mut insert =
+            self.connection
+                .exec_bound::<(String, String, String, Option<String>, bool, Option<String>)>(
+                    indoc! {"
                 INSERT INTO plan_nodes (plan_id, node, completed_at, artifact, failed, cost_json)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             "},
-            )?;
+                )?;
         for entry in entries {
             insert((
                 plan_id.to_string(),
