@@ -1455,8 +1455,12 @@ impl PlanStore {
         let Some(plan) = self.plan(&plan_id)? else {
             return Ok(None);
         };
+        // The graph tool's `progress.json` carried the raw `state.plan` value
+        // (e.g. the plan filename); the graph snapshot writes it to `name` and
+        // keys the row by the normalized `id`. Return the original `name` so the
+        // read-back is field-lossless.
         Ok(Some(TraversalState {
-            plan: plan.id,
+            plan: plan.name,
             repo: plan.repo,
             scope: self.scope(&plan_id)?,
             current: plan.current_node,
