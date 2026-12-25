@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -679,19 +681,19 @@ fn with_plan_store<T>(f: impl FnOnce(&plan_store::PlanStore) -> Result<T>) -> Re
 #[cfg(test)]
 mod test_store {
     use std::cell::RefCell;
-    use std::sync::Arc;
+    use std::rc::Rc;
 
     use super::*;
 
     thread_local! {
-        static CURRENT: RefCell<Option<Arc<plan_store::PlanStore>>> = const { RefCell::new(None) };
+        static CURRENT: RefCell<Option<Rc<plan_store::PlanStore>>> = const { RefCell::new(None) };
     }
 
     /// A fresh, isolated `PlanStore` for one test. Installed thread-locally so
     /// sibling tests on other threads never share a database, and dropped by
     /// the guard when the test ends.
     pub(super) struct TestStore {
-        store: Arc<plan_store::PlanStore>,
+        store: Rc<plan_store::PlanStore>,
     }
 
     impl TestStore {
@@ -704,7 +706,7 @@ mod test_store {
                 id
             ));
             std::fs::create_dir_all(&dir).expect("create test store dir");
-            let store = Arc::new(
+            let store = Rc::new(
                 plan_store::PlanStore::open_at(&dir.join("plans.db"))
                     .expect("open test plan store"),
             );
@@ -724,11 +726,11 @@ mod test_store {
         }
     }
 
-    pub(super) fn install(store: Arc<plan_store::PlanStore>) {
+    pub(super) fn install(store: Rc<plan_store::PlanStore>) {
         CURRENT.with(|current| *current.borrow_mut() = Some(store));
     }
 
-    pub(super) fn current() -> Option<Arc<plan_store::PlanStore>> {
+    pub(super) fn current() -> Option<Rc<plan_store::PlanStore>> {
         CURRENT.with(|current| current.borrow().clone())
     }
 
@@ -736,15 +738,15 @@ mod test_store {
     // one (the legacy in-module state-machine tests). Thread-local because
     // `PlanStore` holds a raw SQLite pointer and is not `Sync`.
     thread_local! {
-        static FALLBACK: RefCell<Option<Arc<plan_store::PlanStore>>> = const { RefCell::new(None) };
+        static FALLBACK: RefCell<Option<Rc<plan_store::PlanStore>>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn fallback() -> Arc<plan_store::PlanStore> {
+    pub(super) fn fallback() -> Rc<plan_store::PlanStore> {
         FALLBACK.with(|fallback| {
             fallback
                 .borrow_mut()
                 .get_or_insert_with(|| {
-                    Arc::new(
+                    Rc::new(
                         plan_store::PlanStore::open_in_memory()
                             .expect("open in-memory fallback plan store"),
                     )
@@ -755,7 +757,7 @@ mod test_store {
 }
 
 #[cfg(test)]
-fn test_plan_store() -> Arc<plan_store::PlanStore> {
+fn test_plan_store() -> Rc<plan_store::PlanStore> {
     test_store::current().unwrap_or_else(test_store::fallback)
 }
 
