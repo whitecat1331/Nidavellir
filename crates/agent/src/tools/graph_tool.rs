@@ -782,6 +782,16 @@ fn load_state_for_plan_path(plan_path: &str) -> Result<GraphState, String> {
         .ok_or_else(|| format!("no dev-flow state for {plan_path}"))
 }
 
+/// Seed the plan store for `path` with a `progress.json`-shaped fixture. Used by
+/// the plan-gate / thread tests (Phase 3 consumers) that used to write a
+/// `progress.json` file on disk and read it back through `next_plan_node` /
+/// `plan_state_banner`. Test-only.
+#[cfg(test)]
+pub(crate) fn seed_plan_state_for_test(path: &Path, json: &str) {
+    let state: GraphState = serde_json::from_str(json).expect("parse plan state fixture");
+    plan_store_save(&state, path).expect("seed plan store");
+}
+
 fn state_json(state: &GraphState) -> String {
     serde_json::to_string(state).unwrap_or_else(|_| "{}".to_string())
 }

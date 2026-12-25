@@ -2675,7 +2675,7 @@ mod tests {
             "next": ["verify"],
             "blocker": null
         }"#;
-        std::fs::write(&plan, state).unwrap();
+        crate::seed_plan_state_for_test(&plan, state);
         plan.to_string_lossy().into_owned()
     }
 
@@ -2764,7 +2764,7 @@ mod tests {
             r#"{{"plan": "GATE_FIXTURE", "repo": "zed", "done": [{}], "current": "", "next": [], "blocker": null}}"#,
             done_json.join(",")
         );
-        std::fs::write(&plan, state).unwrap();
+        crate::seed_plan_state_for_test(&plan, &state);
         plan.to_string_lossy().into_owned()
     }
 
@@ -2812,7 +2812,7 @@ mod tests {
             r#"{{"plan": "GATE_FIXTURE", "repo": "zed", "done": [{}], "current": "", "next": ["implement"], "blocker": null}}"#,
             done_json
         );
-        std::fs::write(&plan, state).unwrap();
+        crate::seed_plan_state_for_test(&plan, &state);
         plan.to_string_lossy().into_owned()
     }
 

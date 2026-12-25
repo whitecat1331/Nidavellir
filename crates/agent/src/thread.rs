@@ -9386,7 +9386,7 @@ mod tests {
             "next": [],
             "blocker": null
         }"#;
-        std::fs::write(&path, state).unwrap();
+        crate::seed_plan_state_for_test(&path, state);
         let path_string = path.to_string_lossy().into_owned();
         cx.update(|cx| thread.update(cx, |thread, cx| thread.set_plan_path(Some(path_string), cx)));
         let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
