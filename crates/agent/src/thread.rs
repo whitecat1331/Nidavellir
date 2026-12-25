@@ -2576,7 +2576,10 @@ impl Thread {
         if self.planning {
             return Some("researcher");
         }
-        let next = self.plan_identity.as_deref().and_then(crate::next_plan_node)?;
+        let next = self
+            .plan_identity
+            .as_deref()
+            .and_then(crate::next_plan_node)?;
         Some(crate::role_for_node(&next))
     }
 
@@ -9376,6 +9379,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_current_role_tracks_the_linked_plan_node(cx: &mut TestAppContext) {
+        let _store = crate::isolated_plan_store_for_test();
         let (thread, _events, _fake) = setup_thread_for_test(cx).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("progress.json");
@@ -9396,6 +9400,15 @@ mod tests {
         cx.update(|cx| thread.update(cx, |thread, cx| thread.set_plan_path(Some(path_string), cx)));
         let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
         assert_eq!(role, Some("implementer"));
+        // The thread persists the plan *identity* (the store plan id), not the
+        // `progress.json` path, and the store is the only source of that role.
+        let identity = cx
+            .update(|cx| thread.read_with(cx, |thread, _| thread.plan_path().map(str::to_string)));
+        assert_eq!(identity.as_deref(), Some("progress"));
+        assert!(
+            !path.exists(),
+            "the role must derive from the store without a progress.json file on disk"
+        );
     }
 
     fn set_auto_compact_settings(cx: &mut App, auto_compact: agent_settings::AutoCompactSettings) {

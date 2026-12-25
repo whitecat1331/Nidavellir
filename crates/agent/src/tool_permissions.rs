@@ -2686,6 +2686,7 @@ mod tests {
 
     #[test]
     fn plan_gate_allows_edits_in_the_plan_worktree() {
+        let _store = crate::isolated_plan_store_for_test();
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at_verify_progress(worktree.path());
         let target = worktree
@@ -2697,8 +2698,50 @@ mod tests {
         assert!(plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)).is_none());
     }
 
+    /// The Layer-2 gate derives from the plan store: with no `progress.json`
+    /// file anywhere on disk (the Phase 2 fixture only seeds the store), the
+    /// gate still denies a mutation at a non-implement node and allows one at
+    /// `implement`. Falsifying condition for Phase 3: a gate that needed a
+    /// `progress.json` file on disk would fall through (or deny wrongly).
+    #[test]
+    fn plan_gate_works_without_a_progress_json_file_on_disk() {
+        let _store = crate::isolated_plan_store_for_test();
+        let plan_worktree = tempfile::tempdir().unwrap();
+        let code_worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
+        let target = code_worktree.path().join("src").join("main.rs");
+        let inputs = vec![target.to_string_lossy().into_owned()];
+
+        // Next = verify (not implement): the edit is denied.
+        let plan_path = ready_at_verify_progress(plan_worktree.path());
+        assert!(
+            !plan_worktree
+                .path()
+                .join("plans")
+                .join("progress.json")
+                .exists(),
+            "the fixture must not create a progress.json file on disk"
+        );
+        assert!(matches!(
+            plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)),
+            Some(ToolPermissionDecision::Deny(_))
+        ));
+
+        // Next = implement: the edit is allowed, still with no file on disk.
+        let plan_path = ready_at(plan_worktree.path(), &["plan", "promote", "claim", "fork"]);
+        assert!(
+            !plan_worktree
+                .path()
+                .join("plans")
+                .join("progress.json")
+                .exists()
+        );
+        assert!(plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)).is_none());
+    }
+
     #[test]
     fn plan_gate_still_denies_edits_in_the_code_worktree() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         let code_worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
@@ -2714,6 +2757,7 @@ mod tests {
 
     #[test]
     fn plan_gate_still_denies_git_operations() {
+        let _store = crate::isolated_plan_store_for_test();
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at_verify_progress(worktree.path());
         let inputs = vec!["operation:commit protected:false".to_string()];
@@ -2726,6 +2770,7 @@ mod tests {
 
     #[test]
     fn plan_gate_allows_merge_at_merge_node() {
+        let _store = crate::isolated_plan_store_for_test();
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at(
             worktree.path(),
@@ -2747,6 +2792,7 @@ mod tests {
 
     #[test]
     fn plan_gate_allows_wip_branch_push() {
+        let _store = crate::isolated_plan_store_for_test();
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at_verify_progress(worktree.path());
         let inputs = vec!["operation:push ref:wip/graph-gate-push-fix protected:false".to_string()];
@@ -2775,6 +2821,7 @@ mod tests {
 
     #[test]
     fn edit_refused_before_implement() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         let code_worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
@@ -2790,6 +2837,7 @@ mod tests {
 
     #[test]
     fn edit_allowed_at_implement() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         let code_worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
@@ -2841,6 +2889,7 @@ mod tests {
 
     #[test]
     fn edit_refused_on_feature() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         write_claim_ledger(
             plan_worktree.path(),
@@ -2866,6 +2915,7 @@ mod tests {
 
     #[test]
     fn edit_refused_on_foreign_wip_branch() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         write_claim_ledger(
             plan_worktree.path(),
@@ -2891,6 +2941,7 @@ mod tests {
 
     #[test]
     fn edit_refused_outside_claim() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         write_claim_ledger(
             plan_worktree.path(),
@@ -2916,6 +2967,7 @@ mod tests {
 
     #[test]
     fn edit_allowed_on_own_wip_branch_within_claim() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         write_claim_ledger(
             plan_worktree.path(),
@@ -2993,6 +3045,7 @@ mod tests {
 
     #[test]
     fn driver_delegation_gate_blocks_driver_terminal_on_delegate_only_nodes() {
+        let _store = crate::isolated_plan_store_for_test();
         let worktree = tempfile::tempdir().unwrap();
 
         // `terminal` is the driver's deterministic-action tool only on

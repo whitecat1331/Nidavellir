@@ -908,12 +908,10 @@ pub fn active_claim(plan_identity: &Path) -> Option<ClaimRecord> {
         .map(PathBuf::from);
     // Walk up from the recorded plan path (the ledger sits at the harness root
     // that owns the plan file); if the identity is not a path, fall back to it.
-    let ledger_start = store_path
-        .as_deref()
-        .or_else(|| {
-            let candidate = Path::new(plan_identity.as_ref());
-            candidate.is_absolute().then_some(candidate)
-        })?;
+    let ledger_start = store_path.as_deref().or_else(|| {
+        let candidate = Path::new(plan_identity.as_ref());
+        candidate.is_absolute().then_some(candidate)
+    })?;
     load_claims(ledger_start)?
         .into_iter()
         .find(|claim| claim.id == claim_id && claim.status == "active")
@@ -1409,6 +1407,10 @@ mod tests {
             .map(done_entry)
             .collect();
         save_state(&path, &state).unwrap();
+        assert!(
+            !path.exists(),
+            "the banner must derive from the store, not a progress.json file"
+        );
 
         let banner = plan_state_banner(path.to_str()).expect("banner for an active plan");
         assert!(banner.contains("Next node: `implement`"));
