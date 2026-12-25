@@ -549,7 +549,11 @@ fn branch_scope_denial(plan_identity: &str, target: &str) -> Option<ToolPermissi
         )));
     }
     let relative = Path::new(target).strip_prefix(toplevel).ok()?;
-    let relative = relative.to_string_lossy();
+    let relative = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
     if !in_claim_scope(&relative, &claim.scope) {
         return Some(ToolPermissionDecision::Deny(format!(
             "`{relative}` is outside the claim's declared scope; narrow the edit or re-declare \
