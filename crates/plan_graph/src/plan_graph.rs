@@ -1346,11 +1346,9 @@ impl PlanGraph {
     }
 
     fn refresh_threads(&mut self, cx: &mut Context<Self>) {
-        let Some(plan_path) = self
-            .page
-            .as_ref()
-            .and_then(|page| page.path.clone().or_else(|| Some(page.id.clone())))
-        else {
+        // A thread's plan identity is the normalized store plan id, so match
+        // on `page.id` rather than the recorded `progress.json` path.
+        let Some(plan_id) = self.page.as_ref().map(|page| page.id.clone()) else {
             self.threads.clear();
             return;
         };
@@ -1358,7 +1356,7 @@ impl PlanGraph {
         self.threads = thread_store
             .read(cx)
             .entries()
-            .filter(|thread| thread.plan_path == Some(plan_path.clone()))
+            .filter(|thread| thread.plan_path == Some(plan_id.clone()))
             .collect();
     }
 
