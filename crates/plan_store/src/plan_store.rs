@@ -507,13 +507,11 @@ fn flatten_attempts(snapshot: &GraphSnapshot) -> Vec<AttemptRow> {
     }
     let mut attempts = Vec::new();
     for done in &snapshot.done {
-        let mut ordinal = 0;
-        for attempt in &done.attempts {
+        for (ordinal, attempt) in done.attempts.iter().enumerate() {
             let mut row = attempt.clone();
             row.plan_id = snapshot.plan_id.clone();
             row.node = done.node.clone();
-            row.ordinal = ordinal;
-            ordinal += 1;
+            row.ordinal = ordinal as i64;
             attempts.push(row);
         }
     }
