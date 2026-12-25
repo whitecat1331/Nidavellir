@@ -1360,7 +1360,9 @@ async fn snapshot_session(
         } else {
             let thread_id = ThreadId(dap_thread.id);
             session
-                .update(cx, |session, _| session.agent_fetch_stack_frames(thread_id, 1))
+                .update(cx, |session, _| {
+                    session.agent_fetch_stack_frames(thread_id, 1)
+                })
                 .await
                 .ok()
                 .as_ref()

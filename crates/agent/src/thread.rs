@@ -9388,9 +9388,7 @@ mod tests {
         }"#;
         std::fs::write(&path, state).unwrap();
         let path_string = path.to_string_lossy().into_owned();
-        cx.update(|cx| {
-            thread.update(cx, |thread, cx| thread.set_plan_path(Some(path_string), cx))
-        });
+        cx.update(|cx| thread.update(cx, |thread, cx| thread.set_plan_path(Some(path_string), cx)));
         let role = cx.update(|cx| thread.read_with(cx, |thread, _| thread.current_role()));
         assert_eq!(role, Some("implementer"));
     }

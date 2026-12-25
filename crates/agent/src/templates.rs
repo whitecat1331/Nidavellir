@@ -168,7 +168,10 @@ pub fn plan_driver_framing() -> String {
         "deterministic-verifier",
         "agent-verifier",
     ] {
-        framing.push_str(&format!("- {role}: {}\n", role_tool_allowlist(role).join(", ")));
+        framing.push_str(&format!(
+            "- {role}: {}\n",
+            role_tool_allowlist(role).join(", ")
+        ));
     }
     framing
 }
@@ -276,7 +279,13 @@ pub fn role_tool_allowlist(role: &str) -> &'static [&'static str] {
             "wait_for_report",
             "spawn_agent",
         ],
-        _ => &["read_file", "grep", "list_directory", "graph", "switch_role"],
+        _ => &[
+            "read_file",
+            "grep",
+            "list_directory",
+            "graph",
+            "switch_role",
+        ],
     }
 }
 
@@ -463,8 +472,14 @@ mod tests {
     #[test]
     fn test_role_display_name() {
         assert_eq!(role_display_name("researcher"), "Researcher");
-        assert_eq!(role_display_name("thread-coordinator"), "Thread Coordinator");
-        assert_eq!(role_display_name("deterministic-verifier"), "Deterministic Verifier");
+        assert_eq!(
+            role_display_name("thread-coordinator"),
+            "Thread Coordinator"
+        );
+        assert_eq!(
+            role_display_name("deterministic-verifier"),
+            "Deterministic Verifier"
+        );
         assert_eq!(role_display_name("human-in-the-loop"), "Human In The Loop");
         assert_eq!(role_display_name("implementer"), "Implementer");
         assert_eq!(role_label(Some("implementer")), "Implementer");
@@ -503,11 +518,26 @@ mod tests {
         let framing = plan_driver_framing();
 
         // The driver delegates agent-run nodes instead of doing them itself.
-        assert!(framing.contains("spawn_agent"), "framing must instruct delegation");
-        assert!(framing.contains("graph advance"), "framing must instruct graph advancement");
-        assert!(framing.contains("human gates"), "framing must halt at human gates");
-        assert!(framing.contains("wait for its final message"), "framing must await the sub-agent");
-        assert!(framing.contains("plan-driver"), "framing must load the plan-driver skill");
+        assert!(
+            framing.contains("spawn_agent"),
+            "framing must instruct delegation"
+        );
+        assert!(
+            framing.contains("graph advance"),
+            "framing must instruct graph advancement"
+        );
+        assert!(
+            framing.contains("human gates"),
+            "framing must halt at human gates"
+        );
+        assert!(
+            framing.contains("wait for its final message"),
+            "framing must await the sub-agent"
+        );
+        assert!(
+            framing.contains("plan-driver"),
+            "framing must load the plan-driver skill"
+        );
 
         // Every role's allowlist is spelled out so the driver can scope sub-agents.
         for role in [
