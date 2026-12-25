@@ -537,8 +537,8 @@ fn in_claim_scope(relative: &str, scope: &crate::ClaimScope) -> bool {
 /// Phase 7 — the branch + claim-scoped half of the gate. At `implement`, a
 /// gated-repo edit must be on the claim's own `wip/<slug>` branch and inside its
 /// declared scope; otherwise it is refused.
-fn branch_scope_denial(plan_path: &str, target: &str) -> Option<ToolPermissionDecision> {
-    let claim = crate::active_claim(Path::new(plan_path))?;
+fn branch_scope_denial(plan_identity: &str, target: &str) -> Option<ToolPermissionDecision> {
+    let claim = crate::active_claim(Path::new(plan_identity))?;
     let claim_branch = claim.branch.as_deref()?;
     let toplevel = git_toplevel(Path::new(target))?;
     let head = git_head_branch(toplevel)?;
@@ -565,14 +565,19 @@ fn branch_scope_denial(plan_path: &str, target: &str) -> Option<ToolPermissionDe
 /// source is `implement`. Returns `Some(Deny(..))` to block and `None` to fall
 /// through to the normal rule.
 ///
+/// `plan_identity` is the thread's recorded plan identity — a store plan id or
+/// a legacy `progress.json` path. It is resolved to the store's plan id and the
+/// next node is read from the plan store (the shared read path with
+/// `graph_tool`); no `progress.json` file is consulted.
+///
 /// Kill switch (D3): `ZED_PLAN_GATE=off` disables the gate.
 pub fn plan_gate(
     tool_name: &str,
     kind: acp::ToolKind,
     inputs: &[String],
-    plan_path: Option<&str>,
+    plan_identity: Option<&str>,
 ) -> Option<ToolPermissionDecision> {
-    let plan_path = plan_path?;
+    let plan_identity = plan_identity?;
     if matches!(std::env::var("ZED_PLAN_GATE"), Ok(value) if value.eq_ignore_ascii_case("off")) {
         return None;
     }
@@ -589,14 +594,14 @@ pub fn plan_gate(
     {
         if let (Some(target_root), Some(plan_root)) = (
             git_toplevel(Path::new(target)),
-            git_toplevel(Path::new(plan_path)),
+            git_toplevel(Path::new(plan_identity)),
         ) {
             if target_root == plan_root {
                 return None;
             }
         }
     }
-    let next = crate::next_plan_node(plan_path)?;
+    let next = crate::next_plan_node(plan_identity)?;
     // Source/git mutations are frozen while a non-implement node is ready,
     // except at the `merge`/`release` human gates, where the git merge/push
     // into the protected ref is the node's action and the human's out-of-band
@@ -613,7 +618,7 @@ pub fn plan_gate(
         .first()
         .filter(|value| !value.starts_with("operation:"))
     {
-        if let Some(denial) = branch_scope_denial(plan_path, target) {
+        if let Some(denial) = branch_scope_denial(plan_identity, target) {
             return Some(denial);
         }
     }

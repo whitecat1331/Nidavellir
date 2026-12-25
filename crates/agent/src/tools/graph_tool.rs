@@ -238,12 +238,14 @@ impl AgentTool for GraphTool {
                 .await;
             if output.is_ok() {
                 if let Err(error) = thread.update(cx, |thread, cx| {
+                    // Record the plan *identity* (the store plan id), not the
+                    // `progress.json` path: the store is the state-of-record.
                     thread.set_plan_path(Some(path_string), cx);
                     if consulted {
                         thread.record_graph_consulted();
                     }
                 }) {
-                    log::error!("[GRAPH] failed to record plan path on thread: {error:#}");
+                    log::error!("[GRAPH] failed to record plan identity on thread: {error:#}");
                 }
             }
             output
@@ -321,6 +323,14 @@ pub fn plan_state_banner(path: Option<&str>) -> Option<String> {
 pub fn next_plan_node(plan_path: &str) -> Option<String> {
     let state = load_state_for_plan_path(plan_path).ok()?;
     next_decision_node(&state)
+}
+
+/// The canonical plan id for a thread's recorded plan identity. Accepts either a
+/// store plan id (`my-plan-slug`) or a legacy recorded path (`…/MY_PLAN.progress.json`,
+/// `…/MY_PLAN.md`) and normalizes it the way the store keys plans (lowercased,
+/// dash-separated filename stem), so every consumer agrees on one plan identity.
+pub fn plan_id_for_identity(identity: &str) -> String {
+    plan_store::normalize_plan_id(&plan_id_from_progress_path(Path::new(identity)))
 }
 
 /// Git operations that mutate the working tree or the integration line. `git`
@@ -754,6 +764,15 @@ fn test_store_guard() -> test_store::TestStore {
     test_store::TestStore::new()
 }
 
+/// Install a fresh, isolated plan store for a test outside this module (the
+/// `tool_permissions` plan-gate fixtures and the `thread` role tests). The
+/// returned guard clears the thread-local on drop; the fixture's state must be
+/// seeded while the guard is alive.
+#[cfg(test)]
+pub(crate) fn isolated_plan_store_for_test() -> impl Drop {
+    test_store_guard()
+}
+
 fn plan_store_load(plan_id: &str) -> Result<Option<plan_store::TraversalState>, GraphToolOutput> {
     with_plan_store(|store| store.progress_state(plan_id)).map_err(|error| GraphToolOutput::Error {
         error: format!("failed to read plan store: {error:#}"),
@@ -774,7 +793,7 @@ fn plan_store_save(state: &GraphState, path: &Path) -> Result<(), String> {
 /// State for the graph tool's `plan_state_banner`/`active_claim`/`next_plan_node`
 /// helpers: read the plan state from the store by the plan id derived from the
 /// linked plan path.
-fn load_state_for_plan_path(plan_path: &str) -> Result<GraphState, String> {
+pub(crate) fn load_state_for_plan_path(plan_path: &str) -> Result<GraphState, String> {
     let plan_id = plan_id_from_graph_path(Path::new(plan_path));
     with_plan_store(|store| store.progress_state(&plan_id))
         .map_err(|error| format!("failed to read plan store: {error:#}"))?
@@ -851,8 +870,8 @@ pub struct ClaimRecord {
     pub scope: ClaimScope,
 }
 
-fn load_claims(progress_path: &Path) -> Option<Vec<ClaimRecord>> {
-    for ancestor in progress_path.ancestors() {
+fn load_claims(start_path: &Path) -> Option<Vec<ClaimRecord>> {
+    for ancestor in start_path.ancestors() {
         let candidate = ancestor.join("WORKSTREAMS.json");
         if candidate.is_file() {
             let text = std::fs::read_to_string(candidate).ok()?;
@@ -868,15 +887,34 @@ fn load_claims(progress_path: &Path) -> Option<Vec<ClaimRecord>> {
 /// — resolved from the workstream ledger. `None` when the plan is unreadable,
 /// the `claim` node is absent, or no active claim matches its artifact (the
 /// claim id).
-pub fn active_claim(progress_path: &Path) -> Option<ClaimRecord> {
-    let state = load_state(progress_path).ok()?;
+///
+/// `plan_identity` is the thread's recorded plan identity (a store plan id or a
+/// legacy `progress.json` path): the state comes from the plan store, and the
+/// ledger is located by the plan's recorded path (from the store) or, failing
+/// that, the caller's identity when it is still a filesystem path.
+pub fn active_claim(plan_identity: &Path) -> Option<ClaimRecord> {
+    let plan_identity = plan_identity.to_string_lossy();
+    let plan_id = plan_id_for_identity(&plan_identity);
+    let state = load_state_for_plan_path(&plan_identity).ok()?;
     let claim_id = state
         .done
         .iter()
         .find(|entry| entry.node == "claim")?
         .artifact
         .clone();
-    load_claims(progress_path)?
+    let store_path = with_plan_store(|store| store.plan_path(&plan_id))
+        .ok()
+        .flatten()
+        .map(PathBuf::from);
+    // Walk up from the recorded plan path (the ledger sits at the harness root
+    // that owns the plan file); if the identity is not a path, fall back to it.
+    let ledger_start = store_path
+        .as_deref()
+        .or_else(|| {
+            let candidate = Path::new(plan_identity.as_ref());
+            candidate.is_absolute().then_some(candidate)
+        })?;
+    load_claims(ledger_start)?
         .into_iter()
         .find(|claim| claim.id == claim_id && claim.status == "active")
 }

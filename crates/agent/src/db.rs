@@ -85,9 +85,9 @@ pub struct DbThread {
     pub planning: bool,
     #[serde(default)]
     pub rea_mode: bool,
-    /// The `progress.json` of the dev-flow plan this thread is executing, if
-    /// any. Persisted so a restarted instance can re-inject the forced
-    /// plan-state banner instead of losing the thread's role.
+    /// The dev-flow plan identity this thread is executing, if any (the plan
+    /// store's plan id). Persisted so a restarted instance can re-inject the
+    /// forced plan-state banner instead of losing the thread's role.
     #[serde(default)]
     pub plan_path: Option<String>,
     /// Whether this thread is the plan's persistent driver thread (D15).

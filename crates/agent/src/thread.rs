@@ -1461,11 +1461,11 @@ pub struct Thread {
     /// the `rea` context server's tools are exposed regardless of the active
     /// profile's context-server settings, and REA framing is injected.
     rea_mode: bool,
-    /// The `progress.json` of the dev-flow plan this thread is executing, if
-    /// any. Persisted on the thread so a restarted instance re-injects the
-    /// forced plan-state banner, and inherited by subagents so a spawned
-    /// acceptor knows which plan it is executing too.
-    plan_path: Option<String>,
+    /// The plan identity of the dev-flow plan this thread is executing, if
+    /// any (`graph_tool`'s plan identity). Persisted on the thread so a
+    /// restarted instance re-injects the forced plan-state banner, and inherited
+    /// by subagents so a spawned acceptor knows which plan it is executing too.
+    plan_identity: Option<String>,
     /// Whether this thread is the plan's persistent driver thread (D15).
     driver: bool,
     /// Role-scoped tool allowlist for a subagent (plan 1.33 Phase 6). When set,
@@ -1648,7 +1648,7 @@ impl Thread {
             profile_id,
             planning,
             rea_mode: Self::rea_mode_from_environment(),
-            plan_path: None,
+            plan_identity: None,
             driver: false,
             tool_allowlist: None,
             graph_consulted_this_turn: false,
@@ -1702,7 +1702,7 @@ impl Thread {
         self.profile_id = parent.profile_id.clone();
         self.planning = parent.planning;
         self.rea_mode = parent.rea_mode;
-        self.plan_path = parent.plan_path.clone();
+        self.plan_identity = parent.plan_identity.clone();
         self.profile_downgraded_for_restricted_workspace =
             parent.profile_downgraded_for_restricted_workspace;
     }
@@ -1918,7 +1918,7 @@ impl Thread {
                 cancellation_rx,
                 self.sandbox_grants.clone(),
                 Some(cx.weak_entity()),
-                self.plan_path.clone(),
+                self.plan_identity.clone(),
             );
             tool.replay(input, output, tool_event_stream, cx).log_err();
         }
@@ -2054,7 +2054,7 @@ impl Thread {
             profile_id,
             planning,
             rea_mode,
-            plan_path: db_thread.plan_path,
+            plan_identity: db_thread.plan_path,
             driver: db_thread.driver,
             tool_allowlist: None,
             graph_consulted_this_turn: false,
@@ -2181,7 +2181,7 @@ impl Thread {
             profile: Some(self.profile_id.clone()),
             planning: self.planning,
             rea_mode: self.rea_mode,
-            plan_path: self.plan_path.clone(),
+            plan_path: self.plan_identity.clone(),
             subagent_context: self.subagent_context.clone(),
             speed: self.speed,
             thinking_enabled: self.thinking_enabled,
@@ -2561,21 +2561,22 @@ impl Thread {
         cx.notify();
     }
 
-    /// The dev-flow plan this thread is executing, if any.
+    /// The plan identity of the dev-flow plan this thread is executing, if any
+    /// (a store plan id).
     pub fn plan_path(&self) -> Option<&str> {
-        self.plan_path.as_deref()
+        self.plan_identity.as_deref()
     }
 
     /// The dev-flow role this thread is currently assuming, for the visible role
     /// badge: the researcher when plan mode is on, otherwise the role the linked
     /// plan's ready node requires. `None` when neither planning nor executing a
-    /// plan (including when the linked plan's `progress.json` is missing or
-    /// unreadable), so the badge can hide instead of claiming a fallback role.
+    /// plan (including when the linked plan has no state in the plan store), so
+    /// the badge can hide instead of claiming a fallback role.
     pub fn current_role(&self) -> Option<&'static str> {
         if self.planning {
             return Some("researcher");
         }
-        let next = self.plan_path.as_deref().and_then(crate::next_plan_node)?;
+        let next = self.plan_identity.as_deref().and_then(crate::next_plan_node)?;
         Some(crate::role_for_node(&next))
     }
 
@@ -2583,11 +2584,15 @@ impl Thread {
     /// request builder can inject the forced plan-state banner and a restart
     /// can recover it. Notifies so the change persists via the save observer,
     /// mirroring `set_planning`.
+    ///
+    /// The identity is normalized to the store's plan id on the way in, so the
+    /// caller may pass either the graph tool's `path` (`…/MY_PLAN.progress.json`,
+    /// `…/MY_PLAN.md`) or a bare id and every consumer keys on the same plan.
     pub fn set_plan_path(&mut self, plan_path: Option<String>, cx: &mut Context<Self>) {
-        self.plan_path = plan_path;
+        self.plan_identity = plan_path.map(|identity| crate::plan_id_for_identity(&identity));
         // Always notify: the graph tool calls this after every operation, and an
-        // `advance` keeps the same path while changing the ready node (and thus the
-        // visible role badge), so an unchanged-path early return would leave the
+        // `advance` keeps the same plan while changing the ready node (and thus the
+        // visible role badge), so an unchanged-identity early return would leave the
         // badge stale.
         cx.notify();
     }
@@ -4569,7 +4574,7 @@ impl Thread {
         // role-scoped sub-agent. This is what makes the driver an orchestrator
         // rather than a doer.
         if let Some(reason) = crate::driver_delegation_gate(
-            self.plan_path.as_deref(),
+            self.plan_identity.as_deref(),
             self.is_subagent(),
             tool_name.as_ref(),
             tool.kind(),
@@ -4590,7 +4595,7 @@ impl Thread {
         // source-mutating tool of a turn is refused until `graph coordinate`/
         // `read` has run this turn. Scoped to the driver; a sub-agent is already
         // role-scoped by its allowlist and does its work without this dance.
-        if self.plan_path.is_some()
+        if self.plan_identity.is_some()
             && !self.is_subagent()
             && !self.graph_consulted_this_turn
             && matches!(
@@ -4605,7 +4610,7 @@ impl Thread {
                     tool_name,
                     is_error: true,
                     content: vec![LanguageModelToolResultContent::Text(Arc::from(
-                        "consult `graph coordinate` on the plan's `progress.json` before mutating",
+                        "consult `graph coordinate` on the plan's plan state before mutating",
                     ))],
                     output: None,
                 },
@@ -4617,7 +4622,7 @@ impl Thread {
         // mutate out of role. Scoped to the driver for the same reason as above.
         if !self.is_subagent() {
             if let Some(reason) = crate::role_switch_gate(
-                self.plan_path.as_deref(),
+                self.plan_identity.as_deref(),
                 self.role_switched_this_turn,
                 tool.kind(),
             ) {
@@ -4643,7 +4648,7 @@ impl Thread {
                 tool_name.as_ref(),
                 tool.kind(),
                 &[],
-                self.plan_path.as_deref(),
+                self.plan_identity.as_deref(),
             ) {
                 return Task::ready((
                     owning_message_ix,
@@ -4684,7 +4689,7 @@ impl Thread {
             cancellation_rx,
             self.sandbox_grants.clone(),
             Some(cx.weak_entity()),
-            self.plan_path.clone(),
+            self.plan_identity.clone(),
         );
         tool_event_stream.update_fields(
             acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::InProgress),
@@ -5496,10 +5501,10 @@ impl Thread {
         if self.planning {
             system_prompt = format!("{}\n\n{system_prompt}", crate::plan_framing());
         }
-        if self.plan_path.is_some() {
+        if self.plan_identity.is_some() {
             system_prompt = format!("{}\n\n{system_prompt}", crate::plan_driver_framing());
         }
-        if let Some(banner) = crate::plan_state_banner(self.plan_path.as_deref()) {
+        if let Some(banner) = crate::plan_state_banner(self.plan_identity.as_deref()) {
             system_prompt = format!("{banner}\n\n{system_prompt}");
         }
         if self.rea_mode {
@@ -7697,9 +7702,9 @@ pub struct ToolCallEventStream {
     /// sandbox grant is recorded so it survives reopening. `None` in tests and
     /// for streams not tied to a live thread.
     thread: Option<WeakEntity<Thread>>,
-    /// The dev-flow plan this thread is executing (plan 1.31 Layer 2), captured
-    /// at construction so the authorization path never re-enters the thread.
-    plan_path: Option<String>,
+    /// The plan identity this thread is executing, if any (plan 1.31 Layer 2).
+    /// Read by the authorization paths without re-entering the thread.
+    plan_identity: Option<String>,
 }
 
 impl ToolCallEventStream {
@@ -7777,7 +7782,7 @@ impl ToolCallEventStream {
         cancellation_rx: watch::Receiver<bool>,
         sandbox_grants: Rc<RefCell<ThreadSandboxGrants>>,
         thread: Option<WeakEntity<Thread>>,
-        plan_path: Option<String>,
+        plan_identity: Option<String>,
     ) -> Self {
         Self {
             tool_use_id,
@@ -7787,14 +7792,14 @@ impl ToolCallEventStream {
             cancellation_rx,
             sandbox_grants,
             thread,
-            plan_path,
+            plan_identity,
         }
     }
 
     /// The plan this thread is executing, if any (plan 1.31 Layer 2). Read by the
     /// authorization paths without re-entering the thread.
     pub(crate) fn plan_path(&self) -> Option<&str> {
-        self.plan_path.as_deref()
+        self.plan_identity.as_deref()
     }
 
     /// Whether the owning thread is a subagent, so prompts can say "for this
@@ -7973,7 +7978,7 @@ impl ToolCallEventStream {
             &context.tool_name,
             acp::ToolKind::Other,
             &context.input_values,
-            self.plan_path.as_deref(),
+            self.plan_identity.as_deref(),
         ) {
             return Task::ready(Err(anyhow!(reason)));
         }
@@ -7981,7 +7986,7 @@ impl ToolCallEventStream {
 
         let tool_name = context.tool_name.clone();
         let input_values = context.input_values.clone();
-        let plan_path = self.plan_path.clone();
+        let plan_path = self.plan_identity.clone();
         let check_settings: Box<dyn Fn(&App) -> ToolPermissionDecision> =
             Box::new(move |cx: &App| {
                 if let Some(decision) = crate::plan_gate(
