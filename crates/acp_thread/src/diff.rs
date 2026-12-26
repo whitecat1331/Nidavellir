@@ -26,11 +26,21 @@ pub struct DiffPatchFile {
     pub hunks: Vec<DiffPatchHunk>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DiffPatchHunk {
     pub header: SharedString,
     pub buffer: Entity<MultiBuffer>,
     _update_diff: Task<()>,
+}
+
+impl Clone for DiffPatchHunk {
+    fn clone(&self) -> Self {
+        Self {
+            header: self.header.clone(),
+            buffer: self.buffer.clone(),
+            _update_diff: Task::ready(()),
+        }
+    }
 }
 
 impl DiffPatch {
