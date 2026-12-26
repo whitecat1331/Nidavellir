@@ -3463,7 +3463,7 @@ impl ThreadView {
     pub fn render_activity_bar(
         &self,
         window: &mut Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let thread = self.thread.read(cx);
         let action_log = thread.action_log();
@@ -4115,8 +4115,8 @@ impl ThreadView {
 
     pub(crate) fn render_main_agent_awaiting_permission(
         &self,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.is_subagent() {
             return None;
@@ -4130,6 +4130,7 @@ impl ThreadView {
 
         let thread = self.thread.read(cx);
         let (entry_ix, tool_call) = thread.tool_call(&tool_call_id)?;
+        let tool_call = tool_call.clone();
 
         let scroll_icon = if self.list_state.item_is_above_viewport(entry_ix)? {
             IconName::ArrowUp
@@ -4144,7 +4145,7 @@ impl ThreadView {
         let card = self.render_any_tool_call(
             &active_session_id,
             entry_ix,
-            tool_call,
+            &tool_call,
             &focus_handle,
             ToolCallLayout::Floating,
             window,
@@ -6804,17 +6805,20 @@ impl ThreadView {
             self.list_state.clone(),
             cx.processor(move |this, index: usize, window, cx| {
                 let entries = this.thread.read(cx).entries();
-                if let Some(entry) = entries.get(index) {
-                    let rendered = this.render_entry(index, entries.len(), entry, window, cx);
-                    centered_container(rendered.into_any_element()).into_any_element()
-                } else if this.generating_indicator_in_list {
-                    let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
-                        || this.has_pending_request_elicitation(cx);
-                    let rendered = this.render_generating(confirmation, cx);
-                    centered_container(rendered.into_any_element()).into_any_element()
-                } else {
-                    Empty.into_any()
-                }
+                let rendered = match entries.get(index) {
+                    Some(AgentThreadEntry::ToolCall(tool_call)) => {
+                        let tool_call = tool_call.clone();
+                        this.render_tool_call_entry(index, &tool_call, window, cx)
+                    }
+                    Some(entry) => this.render_entry(index, entries.len(), entry, window, cx),
+                    None if this.generating_indicator_in_list => {
+                        let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
+                            || this.has_pending_request_elicitation(cx);
+                        this.render_generating(confirmation, cx).into_any_element()
+                    }
+                    None => Empty.into_any_element(),
+                };
+                centered_container(rendered.into_any_element()).into_any_element()
             }),
         )
         .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
@@ -7095,55 +7099,7 @@ impl ThreadView {
                         .into_any()
                 }
             }
-            AgentThreadEntry::ToolCall(tool_call) => {
-                // A canceled tool call that produced visible output is still worth
-                // showing, but one that was canceled before producing anything just
-                // renders as a useless "Canceled" card — hide those entirely.
-                if matches!(tool_call.status(), ToolCallStatus::Canceled) {
-                    let has_visible_content =
-                        tool_call.content().iter().any(|content| match content {
-                            ToolCallContent::ContentBlock { block, .. } => {
-                                block.visible_content(cx)
-                            }
-                            ToolCallContent::Diff(_)
-                            | ToolCallContent::LegacyDiff { .. }
-                            | ToolCallContent::Terminal { .. } => true,
-                            ToolCallContent::DiffPatch { render, .. } => {
-                                !render.files.is_empty()
-                                    || render.fallback.as_ref().is_some_and(|markdown| {
-                                        !markdown.read(cx).source().is_empty()
-                                    })
-                            }
-                            ToolCallContent::Other { markdown, .. } => {
-                                !markdown.read(cx).source().is_empty()
-                            }
-                        });
-                    if !has_visible_content {
-                        return Empty.into_any();
-                    }
-                }
-
-                let tool_call = self.render_any_tool_call(
-                    self.thread.read(cx).session_id(),
-                    entry_ix,
-                    tool_call,
-                    &self.focus_handle(cx),
-                    ToolCallLayout::Standalone,
-                    window,
-                    cx,
-                );
-
-                if let Some(handle) = self
-                    .entry_view_state
-                    .read(cx)
-                    .entry(entry_ix)
-                    .and_then(|entry| entry.focus_handle(cx))
-                {
-                    tool_call.track_focus(&handle).into_any()
-                } else {
-                    tool_call.into_any()
-                }
-            }
+            AgentThreadEntry::ToolCall(_) => Empty.into_any(),
             AgentThreadEntry::Elicitation(elicitation_id) => {
                 let thread = self.thread.read(cx);
                 if let Some((_, elicitation)) = thread.elicitation(elicitation_id)
@@ -7318,6 +7274,64 @@ impl ThreadView {
                 .into_any_element()
         } else {
             primary
+        }
+    }
+
+    fn render_tool_call_entry(
+        &self,
+        entry_ix: usize,
+        tool_call: &ToolCall,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // A canceled tool call that produced visible output is still worth
+        // showing, but one that was canceled before producing anything just
+        // renders as a useless "Canceled" card — hide those entirely.
+        if matches!(tool_call.status(), ToolCallStatus::Canceled) {
+            let has_visible_content =
+                tool_call.content().iter().any(|content| match content {
+                    ToolCallContent::ContentBlock { block, .. } => {
+                        block.visible_content(cx)
+                    }
+                    ToolCallContent::Diff(_)
+                    | ToolCallContent::LegacyDiff { .. }
+                    | ToolCallContent::Terminal { .. } => true,
+                    ToolCallContent::DiffPatch { render, .. } => {
+                        !render.files.is_empty()
+                            || render.fallback.as_ref().is_some_and(|markdown| {
+                                !markdown.read(cx).source().is_empty()
+                            })
+                    }
+                    ToolCallContent::Other { markdown, .. } => {
+                        !markdown.read(cx).source().is_empty()
+                    }
+                });
+            if !has_visible_content {
+                return Empty.into_any();
+            }
+        }
+
+        let session_id = self.thread.read(cx).session_id().clone();
+        let focus_handle = self.focus_handle(cx);
+        let tool_call = self.render_any_tool_call(
+            &session_id,
+            entry_ix,
+            tool_call,
+            &focus_handle,
+            ToolCallLayout::Standalone,
+            window,
+            cx,
+        );
+
+        if let Some(handle) = self
+            .entry_view_state
+            .read(cx)
+            .entry(entry_ix)
+            .and_then(|entry| entry.focus_handle(cx))
+        {
+            tool_call.track_focus(&handle).into_any()
+        } else {
+            tool_call.into_any()
         }
     }
 
@@ -8941,8 +8955,8 @@ impl ThreadView {
         tool_call: &ToolCall,
         focus_handle: &FocusHandle,
         layout: ToolCallLayout,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let has_terminals = tool_call.terminals().next().is_some();
 
@@ -11609,14 +11623,14 @@ impl ThreadView {
         tool_call: &ToolCall,
         subagent_session_id: Option<acp_v1::SessionId>,
         focus_handle: &FocusHandle,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Div {
         let subagent_thread_view = subagent_session_id.and_then(|session_id| {
             self.server_view
                 .upgrade()
                 .and_then(|server_view| server_view.read(cx).as_connected())
-                .and_then(|connected| connected.threads.get(&session_id))
+                .and_then(|connected| connected.threads.get(&session_id).cloned())
         });
 
         let content = self.render_subagent_card(
@@ -11636,12 +11650,13 @@ impl ThreadView {
         &self,
         active_session_id: &acp_v1::SessionId,
         entry_ix: usize,
-        thread_view: Option<&Entity<ThreadView>>,
+        thread_view: Option<Entity<ThreadView>>,
         tool_call: &ToolCall,
         focus_handle: &FocusHandle,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        let tool_call = tool_call.clone();
         let thread = thread_view
             .as_ref()
             .map(|view| view.read(cx).thread.clone());
@@ -11940,19 +11955,28 @@ impl ThreadView {
                     }));
 
                 if is_running && let Some((_, subagent_tool_call_id, _)) = pending_tool_call {
-                    if let Some((entry_ix, tool_call)) =
-                        thread.read(cx).tool_call(&subagent_tool_call_id)
-                    {
+                    let embedded = thread
+                        .read(cx)
+                        .tool_call(&subagent_tool_call_id)
+                        .map(|(entry_ix, tool_call)| (entry_ix, tool_call.clone()))
+                        .and_then(|(entry_ix, tool_call)| {
+                            thread_view
+                                .update(cx, |view, cx| {
+                                    view.render_any_tool_call(
+                                        active_session_id,
+                                        entry_ix,
+                                        &tool_call,
+                                        focus_handle,
+                                        ToolCallLayout::Embedded,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                                .ok()
+                        });
+                    if let Some(embedded) = embedded {
                         this.child(Divider::horizontal().color(DividerColor::Border))
-                            .child(thread_view.read(cx).render_any_tool_call(
-                                active_session_id,
-                                entry_ix,
-                                tool_call,
-                                focus_handle,
-                                ToolCallLayout::Embedded,
-                                window,
-                                cx,
-                            ))
+                            .child(embedded)
                             .child(fullscreen_toggle)
                     } else {
                         this
@@ -11960,8 +11984,8 @@ impl ThreadView {
                 } else {
                     this.when(is_expanded, |this| {
                         this.child(self.render_subagent_expanded_content(
-                            thread_view,
-                            tool_call,
+                            &thread_view,
+                            &tool_call,
                             window,
                             cx,
                         ))
@@ -12002,8 +12026,8 @@ impl ThreadView {
         &self,
         thread_view: &Entity<ThreadView>,
         tool_call: &ToolCall,
-        _window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let subagent_view = (*thread_view).clone();
         let session_id = thread_view.read(cx).thread.read(cx).session_id().clone();
@@ -12076,15 +12100,31 @@ impl ThreadView {
                         list(
                             list_state,
                             cx.processor(move |_this, index: usize, window, cx| {
-                                let view = subagent_view.read(cx);
-                                let entries = view.thread.read(cx).entries();
                                 let actual_ix = start_ix + index;
-                                if let Some(entry) = entries.get(actual_ix) {
-                                    view.render_entry(actual_ix, total_entries, entry, window, cx)
-                                        .into_any_element()
-                                } else {
-                                    Empty.into_any()
-                                }
+                                subagent_view
+                                    .update(cx, move |view, cx| {
+                                        let entries = view.thread.read(cx).entries();
+                                        match entries.get(actual_ix) {
+                                            Some(AgentThreadEntry::ToolCall(tool_call)) => {
+                                                let tool_call = tool_call.clone();
+                                                view.render_tool_call_entry(
+                                                    actual_ix,
+                                                    &tool_call,
+                                                    window,
+                                                    cx,
+                                                )
+                                            }
+                                            Some(entry) => view.render_entry(
+                                                actual_ix,
+                                                entries.len(),
+                                                entry,
+                                                window,
+                                                cx,
+                                            ),
+                                            None => Empty.into_any(),
+                                        }
+                                    })
+                                    .unwrap_or_else(|_| Empty.into_any())
                             }),
                         )
                         .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
@@ -12093,6 +12133,13 @@ impl ThreadView {
             )
             .h_56()
             .child(overlay)
+            .custom_scrollbars(
+                Scrollbars::always_visible(ScrollAxes::Vertical)
+                    .tracked_scroll_handle(&list_state)
+                    .style(ScrollbarStyle::Regular),
+                window,
+                cx,
+            )
             .into_any_element()
     }
 
