@@ -601,7 +601,7 @@ fn flatten_attempts(snapshot: &GraphSnapshot) -> Vec<AttemptRow> {
     for done in &snapshot.done {
         for (ordinal, attempt) in done.attempts.iter().enumerate() {
             let mut row = attempt.clone();
-            row.plan_id = snapshot.plan_id.clone();
+            row.plan_id = snapshot.plan_id.to_string();
             row.node = done.node.clone();
             row.ordinal = ordinal as i64;
             attempts.push(row);
@@ -1364,7 +1364,7 @@ impl PlanStore {
             FROM plan_nodes WHERE plan_id = ?1 ORDER BY rowid
         "},
             )?;
-        let rows = select(plan_id.clone())?;
+        let rows = select(plan_id.to_string())?;
         let mut attempts_by_node: BTreeMap<String, Vec<AttemptRow>> = BTreeMap::new();
         for attempt in self.attempts(&plan_id)? {
             attempts_by_node
@@ -1416,14 +1416,14 @@ impl PlanStore {
                    failure_json, cost_json, warnings_json
             FROM attempts WHERE plan_id = ?1 ORDER BY rowid
         "})?;
-        let rows = select(plan_id.clone())?;
+        let rows = select(plan_id.to_string())?;
         let mut attempts = Vec::with_capacity(rows.len());
         for (node, ordinal, at, artifact, failed, failure_json, cost_json, warnings_json) in rows {
             let failure = parse_failure(failure_json.as_deref())?;
             let cost = parse_cost(cost_json.as_deref())?;
             let warnings = parse_attempt_warnings(warnings_json.as_deref())?;
             attempts.push(AttemptRow {
-                plan_id: plan_id.clone(),
+                plan_id: plan_id.to_string(),
                 node,
                 ordinal,
                 at,
@@ -1985,7 +1985,7 @@ impl PlanStore {
         // upsert is split in two: identity/traversal columns first, then the
         // blocker/budget/spend columns.
         let seeded_name = if snapshot.name.is_empty() {
-            plan_id.clone()
+            plan_id.to_string()
         } else {
             normalize_plan_id(&snapshot.name)
         };
@@ -2422,7 +2422,7 @@ impl PlanStore {
             .select_bound::<String, (Option<String>, Option<String>)>(indoc! {"
             SELECT thread, surfaces FROM plans WHERE id = ?1
         "})?;
-        let rows = select(plan_id.clone())?;
+        let rows = select(plan_id.to_string())?;
         let Some((thread, surfaces)) = rows.into_iter().next() else {
             return Ok(None);
         };
