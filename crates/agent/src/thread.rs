@@ -9366,6 +9366,54 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_switch_role_researcher_enters_plan_mode_when_no_role_is_active(
+        cx: &mut TestAppContext,
+    ) {
+        // No active role: switching to researcher turns plan mode on and
+        // succeeds, because the researcher role is defined by plan mode.
+        let (thread, _events, _fake) = setup_thread_for_test(cx).await;
+        let tool = Arc::new(SwitchRoleTool::new(thread.downgrade()));
+        let (event_stream, _receiver) = ToolCallEventStream::test();
+        let input: crate::SwitchRoleToolInput =
+            serde_json::from_value(json!({"role": "researcher"})).unwrap();
+        let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
+        let result = task.await;
+        assert!(
+            matches!(result, Ok(crate::SwitchRoleToolOutput::Success { .. })),
+            "researcher switch should succeed when no role is active: {result:?}"
+        );
+        cx.update(|cx| {
+            thread.read_with(cx, |thread, _| {
+                assert!(
+                    thread.is_planning(),
+                    "researcher switch should turn plan mode on"
+                );
+                assert_eq!(thread.current_role(), Some("researcher"));
+            })
+        });
+
+        // A non-researcher role with no active role is still refused (decision 4).
+        let (thread, _events, _fake) = setup_thread_for_test(cx).await;
+        let tool = Arc::new(SwitchRoleTool::new(thread.downgrade()));
+        let (event_stream, _receiver) = ToolCallEventStream::test();
+        let input: crate::SwitchRoleToolInput =
+            serde_json::from_value(json!({"role": "implementer"})).unwrap();
+        let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
+        let result = task.await;
+        match result {
+            Err(crate::SwitchRoleToolOutput::Error { error }) => {
+                assert!(
+                    error.contains("No active role"),
+                    "unexpected error message: {error}"
+                );
+            }
+            other => {
+                panic!("implementer switch should be refused when no role is active: {other:?}")
+            }
+        }
+    }
+
+    #[gpui::test]
     async fn test_current_role_is_none_for_a_dangling_plan_path(cx: &mut TestAppContext) {
         let (thread, _events, _fake) = setup_thread_for_test(cx).await;
         cx.update(|cx| {
