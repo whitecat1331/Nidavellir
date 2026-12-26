@@ -4,8 +4,8 @@
 Run by ``release.yml`` on the ``linux-build`` runner. All connection details and
 credentials come from the environment (GitHub Actions injects the secrets); none
 are committed. Large binaries go to the isolated ``nidavellir-releases`` MinIO
-bucket; the small manifest files (sha256sums.txt, latest, notes) land on the
-Linode feed's local disk over SSH.
+bucket; the small manifest files (sha256sums.txt, latest, notes.html,
+notes.json) land on the Linode feed's local disk over SSH.
 
 Expected inputs (env):
     NIDAVELLIR_RELEASE_CHANNEL   "stable"
@@ -123,6 +123,10 @@ def main() -> None:
         if notes.exists():
             (tmp_path / "notes.html").write_bytes(notes.read_bytes())
 
+        notes_json = Path("script/release-notes.json")
+        if notes_json.exists():
+            (tmp_path / "notes.json").write_bytes(notes_json.read_bytes())
+
         key_file = tmp_path / "deploy_key"
         key_file.write_text(DEPLOY_KEY if DEPLOY_KEY.endswith("\n") else DEPLOY_KEY + "\n", encoding="utf-8")
         os.chmod(key_file, 0o600)
@@ -135,7 +139,7 @@ def main() -> None:
             ["ssh", "-i", str(key_file), *SSH_OPTIONS, host, "mkdir", "-p", remote_dir],
             check=True,
         )
-        for name in ("sha256sums.txt", "notes.html"):
+        for name in ("sha256sums.txt", "notes.html", "notes.json"):
             src = tmp_path / name
             if src.exists():
                 subprocess.run(
