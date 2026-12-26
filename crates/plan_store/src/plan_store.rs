@@ -57,8 +57,10 @@
 //! | `from_plan`, `to_plan`, `kind`, `order_rank` | `roadmap.write_plan` /
 //!   `PlanStore::replace_edges` — replace-not-append: the plan's outgoing edge
 //!   set is deleted and re-inserted as a whole, so a removed `Blocked by:` entry
-//!   removes the edge. Both entry points refuse dangling endpoints | `edges`,
-//!   `roadmap_plans`, the roadmap panel |
+//!   removes the edge. Both entry points drop a `to_plan` endpoint that names
+//!   no plan (no dangling edge is written), and `replace_edges` refuses a
+//!   `from_plan` that names no plan | `edges`, `roadmap_plans`, the roadmap
+//!   panel |
 //!
 //! ## Per-traversal tables
 //!
@@ -2445,15 +2447,18 @@ impl PlanStore {
     /// Upsert a single `edges` row (the test/fixture seam for one edge).
     ///
     /// The production edge writer is [`PlanStore::replace_edges`], which owns
-    /// the plan's whole outgoing set with replace-not-append semantics; both
-    /// refuse dangling endpoints so the `edges` table cannot accumulate an edge
-    /// to a plan that does not exist (the `clean_dangling_edges` repair only
-    /// exists for rows that predate that check).
+    /// the plan's whole outgoing set with replace-not-append semantics. Both
+    /// writers **drop** an endpoint that names no existing plan, mirroring the
+    /// harness `roadmap.replace_edges` helper: a `Related:`/`Blocked by:` entry
+    /// that names no plan (a test artifact, a skill, prose) is not a graph edge,
+    /// so no dangling edge is written in the first place (the
+    /// `clean_dangling_edges` repair only exists for rows that predate that).
     pub fn upsert_edge(&self, edge: &EdgeRow) -> Result<()> {
         let from_plan = normalize_plan_id(&edge.from_plan);
         let to_plan = normalize_plan_id(&edge.to_plan);
-        self.require_plan(&from_plan, "edge source")?;
-        self.require_plan(&to_plan, "edge target")?;
+        if to_plan == from_plan || !self.plan_exists(&to_plan)? || !self.plan_exists(&from_plan)? {
+            return Ok(());
+        }
         let mut upsert = self
             .connection
             .exec_bound::<(String, String, String, Option<i64>)>(indoc! {"
@@ -2472,23 +2477,16 @@ impl PlanStore {
     /// source removes its edge. The harness `roadmap.write_plan` writes the same
     /// replace-not-append shape directly through SQLite.
     ///
-    /// Every endpoint (`from_plan` and each `to_plan`) must name an existing
-    /// `plans` row, or the write is refused rather than leaving a dangling edge
-    /// for `clean_dangling_edges` to repair later. (The harness `roadmap`
-    /// writer drops references that name no plan instead — see
-    /// `roadmap.write_plan` — so an un-ingested reference is not an edge.)
+    /// A `from_plan` that names no plan row is refused (there is no outgoing set
+    /// to own), but a `to_plan` endpoint that names no existing plan is
+    /// **dropped**, not written — mirroring the harness `roadmap.replace_edges`
+    /// helper, so an un-ingested reference never becomes a dangling edge and
+    /// `clean_dangling_edges` never has to repair it later.
     pub fn replace_edges(&self, from_plan: &str, edges: &[EdgeRow]) -> Result<()> {
         let from_plan = normalize_plan_id(from_plan);
-        // Validate the whole set before touching the existing rows, so a
-        // dangling endpoint refuses the write and leaves the prior set intact.
+        // Refuse before touching the existing rows, so a bad source leaves the
+        // prior set intact.
         self.require_plan(&from_plan, "edge source")?;
-        for edge in edges {
-            let to_plan = normalize_plan_id(&edge.to_plan);
-            if to_plan == from_plan {
-                continue;
-            }
-            self.require_plan(&to_plan, "edge target")?;
-        }
 
         let mut delete = self.connection.exec_bound::<String>(indoc! {"
             DELETE FROM edges WHERE from_plan = ?1
@@ -2503,7 +2501,7 @@ impl PlanStore {
         "})?;
         for edge in edges {
             let to_plan = normalize_plan_id(&edge.to_plan);
-            if to_plan == from_plan {
+            if to_plan == from_plan || !self.plan_exists(&to_plan)? {
                 continue;
             }
             insert((
@@ -2516,14 +2514,19 @@ impl PlanStore {
         Ok(())
     }
 
-    /// Refuse an edge endpoint that names no `plans` row, so a dangling edge is
-    /// rejected at write time instead of repaired later by `clean_dangling_edges`.
-    fn require_plan(&self, plan_id: &str, role: &str) -> Result<()> {
+    /// Whether a `plans` row with this normalized id exists (the endpoint
+    /// check the edge writers use to reject a dangling endpoint at write time).
+    fn plan_exists(&self, plan_id: &str) -> Result<bool> {
         let mut select = self
             .connection
             .select_bound::<String, String>("SELECT id FROM plans WHERE id = ?1")?;
         let rows = select(plan_id.to_string())?;
-        if rows.is_empty() {
+        Ok(!rows.is_empty())
+    }
+
+    /// Refuse an edge source that names no `plans` row.
+    fn require_plan(&self, plan_id: &str, role: &str) -> Result<()> {
+        if !self.plan_exists(plan_id)? {
             anyhow::bail!("{role} `{plan_id}` names no plan in the store");
         }
         Ok(())
@@ -3175,7 +3178,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_edges_refuses_dangling_endpoints() {
+    fn replace_edges_drops_dangling_targets() {
         let store = store();
         set_metadata(&store, "A");
         set_metadata(&store, "B");
@@ -3183,17 +3186,23 @@ mod tests {
             .replace_edges("A", &[edge("A", "B", "blocked_by")])
             .unwrap();
 
-        // A target that names no plan is refused, and the prior set is kept
-        // (endpoints are validated before the existing edges are deleted).
-        let err = store
-            .replace_edges("A", &[edge("A", "MISSING", "blocked_by")])
-            .expect_err("dangling target must be refused");
-        assert!(err.to_string().contains("edge target"), "{err:#}");
+        // A target that names no plan is dropped at write time (Phase 4),
+        // not written as a dangling edge; valid targets in the same set stay.
+        store
+            .replace_edges(
+                "A",
+                &[
+                    edge("A", "B", "blocked_by"),
+                    edge("A", "MISSING", "related"),
+                ],
+            )
+            .unwrap();
         let edges = store.edges().unwrap();
-        assert_eq!(edges.len(), 1);
+        assert_eq!(edges.len(), 1, "the dangling target was not written");
         assert_eq!(edges[0].to_plan, "B");
 
-        // A source that names no plan is refused too.
+        // A source that names no plan is refused (there is no outgoing set to
+        // own) and leaves the prior set intact.
         let err = store
             .replace_edges("MISSING", &[edge("MISSING", "A", "blocked_by")])
             .expect_err("dangling source must be refused");
@@ -3202,14 +3211,16 @@ mod tests {
     }
 
     #[test]
-    fn upsert_edge_refuses_a_dangling_endpoint() {
+    fn upsert_edge_drops_a_dangling_target() {
         let store = store();
         set_metadata(&store, "A");
-        let err = store
+        store
             .upsert_edge(&edge("A", "MISSING", "blocked_by"))
-            .expect_err("dangling target must be refused");
-        assert!(err.to_string().contains("edge target"), "{err:#}");
-        assert!(store.edges().unwrap().is_empty());
+            .unwrap();
+        assert!(
+            store.edges().unwrap().is_empty(),
+            "a dangling target is not written as an edge"
+        );
     }
 
     #[test]
@@ -3364,16 +3375,8 @@ mod tests {
                 order_rank: None,
             })
             .unwrap();
-        store
-            .upsert_plan_metadata(&RoadmapPlanRow {
-                id: "graph-engineering-ui-control-surface".to_string(),
-                name: "GRAPH_ENGINEERING_UI_CONTROL_SURFACE".to_string(),
-                repo: Some("zed-debugger-demo".to_string()),
-                stage: Some("plan".to_string()),
-                status: Some("in progress".to_string()),
-                order_rank: None,
-            })
-            .unwrap();
+        // A `Related:` entry that names no plan is not a graph edge (Phase 4:
+        // dropped at write time rather than left dangling).
         store
             .replace_edges(
                 "plan-of-action-2026-11-19-x",
@@ -3384,6 +3387,7 @@ mod tests {
                 )],
             )
             .unwrap();
+        assert!(store.edges().unwrap().is_empty());
 
         // The graph tool addresses the same plan by its source filename.
         store
@@ -3402,7 +3406,6 @@ mod tests {
         assert_eq!(plans[0].name, "PLAN_OF_ACTION-2026-11-19-x");
         assert_eq!(plans[0].repo.as_deref(), Some("zed-debugger-demo"));
 
-        assert_eq!(store.edges().unwrap().len(), 1);
         assert_eq!(
             store
                 .plan("PLAN_OF_ACTION-2026-11-19-x.md")
