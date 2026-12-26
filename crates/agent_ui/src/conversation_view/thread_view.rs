@@ -7289,24 +7289,20 @@ impl ThreadView {
         // showing, but one that was canceled before producing anything just
         // renders as a useless "Canceled" card — hide those entirely.
         if matches!(tool_call.status(), ToolCallStatus::Canceled) {
-            let has_visible_content =
-                tool_call.content().iter().any(|content| match content {
-                    ToolCallContent::ContentBlock { block, .. } => {
-                        block.visible_content(cx)
-                    }
-                    ToolCallContent::Diff(_)
-                    | ToolCallContent::LegacyDiff { .. }
-                    | ToolCallContent::Terminal { .. } => true,
-                    ToolCallContent::DiffPatch { render, .. } => {
-                        !render.files.is_empty()
-                            || render.fallback.as_ref().is_some_and(|markdown| {
-                                !markdown.read(cx).source().is_empty()
-                            })
-                    }
-                    ToolCallContent::Other { markdown, .. } => {
-                        !markdown.read(cx).source().is_empty()
-                    }
-                });
+            let has_visible_content = tool_call.content().iter().any(|content| match content {
+                ToolCallContent::ContentBlock { block, .. } => block.visible_content(cx),
+                ToolCallContent::Diff(_)
+                | ToolCallContent::LegacyDiff { .. }
+                | ToolCallContent::Terminal { .. } => true,
+                ToolCallContent::DiffPatch { render, .. } => {
+                    !render.files.is_empty()
+                        || render
+                            .fallback
+                            .as_ref()
+                            .is_some_and(|markdown| !markdown.read(cx).source().is_empty())
+                }
+                ToolCallContent::Other { markdown, .. } => !markdown.read(cx).source().is_empty(),
+            });
             if !has_visible_content {
                 return Empty.into_any();
             }
@@ -12105,12 +12101,7 @@ impl ThreadView {
                                     match entries.get(actual_ix) {
                                         Some(AgentThreadEntry::ToolCall(tool_call)) => {
                                             let tool_call = tool_call.clone();
-                                            view.render_tool_call_entry(
-                                                actual_ix,
-                                                &tool_call,
-                                                window,
-                                                cx,
-                                            )
+                                            view.render_tool_call_entry(actual_ix, &tool_call, window, cx)
                                         }
                                         Some(entry) => view.render_entry(
                                             actual_ix,
