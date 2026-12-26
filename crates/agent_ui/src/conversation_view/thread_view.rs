@@ -44,8 +44,8 @@ use language_model::{
 use notifications::status_toast::StatusToast;
 use settings::{update_settings_file, update_settings_file_with_completion};
 use ui::{
-    ButtonLike, CalloutBorderPosition, Checkbox, SpinnerLabel, SpinnerVariant, SplitButton,
-    SplitButtonStyle, Tab, ToggleState,
+    ButtonLike, CalloutBorderPosition, Checkbox, ScrollAxes, ScrollbarStyle, Scrollbars,
+    SpinnerLabel, SpinnerVariant, SplitButton, SplitButtonStyle, Tab, ToggleState,
 };
 use util::markdown::{source_position_from_fragment, split_local_url_fragment};
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME};
@@ -616,7 +616,7 @@ pub struct ThreadView {
     /// has explicitly acknowledged. Until a prompt's tool call is in this set,
     /// its allow buttons stay disabled. See [`Self::sandbox_confusable_findings`].
     acknowledged_confusable_warnings: HashSet<acp_v1::ToolCallId>,
-    pub subagent_scroll_handles: RefCell<HashMap<acp_v1::SessionId, ScrollHandle>>,
+    pub subagent_list_states: RefCell<HashMap<acp_v1::SessionId, ListState>>,
     pub edits_expanded: bool,
     pub plan_expanded: bool,
     pub queue_expanded: bool,
@@ -1044,7 +1044,7 @@ impl ThreadView {
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
             acknowledged_confusable_warnings: HashSet::default(),
-            subagent_scroll_handles: RefCell::new(HashMap::default()),
+            subagent_list_states: RefCell::new(HashMap::default()),
             edits_expanded: false,
             plan_expanded: false,
             queue_expanded: true,
@@ -3463,7 +3463,7 @@ impl ThreadView {
     pub fn render_activity_bar(
         &self,
         window: &mut Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let thread = self.thread.read(cx);
         let action_log = thread.action_log();
@@ -4115,8 +4115,8 @@ impl ThreadView {
 
     pub(crate) fn render_main_agent_awaiting_permission(
         &self,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.is_subagent() {
             return None;
@@ -6826,8 +6826,8 @@ impl ThreadView {
         entry_ix: usize,
         total_entries: usize,
         entry: &AgentThreadEntry,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_indented = entry.is_indented();
         let is_first_indented = is_indented
@@ -8941,8 +8941,8 @@ impl ThreadView {
         tool_call: &ToolCall,
         focus_handle: &FocusHandle,
         layout: ToolCallLayout,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let has_terminals = tool_call.terminals().next().is_some();
 
@@ -11609,8 +11609,8 @@ impl ThreadView {
         tool_call: &ToolCall,
         subagent_session_id: Option<acp_v1::SessionId>,
         focus_handle: &FocusHandle,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Div {
         let subagent_thread_view = subagent_session_id.and_then(|session_id| {
             self.server_view
@@ -11639,8 +11639,8 @@ impl ThreadView {
         thread_view: Option<&Entity<ThreadView>>,
         tool_call: &ToolCall,
         focus_handle: &FocusHandle,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let thread = thread_view
             .as_ref()
@@ -11775,6 +11775,28 @@ impl ThreadView {
                     .justify_between()
                     .when(!has_no_title_or_canceled, |this| {
                         this.bg(self.tool_card_header_bg(cx))
+                    })
+                    .when(!is_expanded && has_expandable_content, |this| {
+                        this.on_scroll_wheel(cx.listener({
+                            let tool_call_id = tool_call.id.clone();
+                            let session_id = subagent_session_id.clone();
+                            move |this, event: &gpui::ScrollWheelEvent, window, cx| {
+                                this.entry_view_state.update(cx, |state, _cx| {
+                                    state.expand_tool_call(tool_call_id.clone());
+                                });
+                                this.refresh_thread_search(window, cx);
+                                telemetry::event!("Subagent Toggled", true);
+                                if let Some(session_id) = &session_id
+                                    && let Some(list_state) =
+                                        this.subagent_list_states.borrow().get(session_id)
+                                {
+                                    let delta = event.delta.pixel_delta(window.line_height());
+                                    list_state.scroll_by(delta.y);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
                     })
                     .child(
                         h_flex()
@@ -11958,17 +11980,33 @@ impl ThreadView {
             .into_any_element()
     }
 
+    /// The full entry range a subagent preview renders: from the subagent's
+    /// message start index through its last message, with no tail-only cap —
+    /// so scrolling can reach the subagent's earliest entries inline.
+    fn subagent_preview_entry_range(
+        total_entries: usize,
+        session_info: Option<&acp_thread::SubagentSessionInfo>,
+    ) -> std::ops::Range<usize> {
+        if let Some(info) = session_info {
+            info.message_start_index
+                ..info
+                    .message_end_index
+                    .map(|i| (i + 1).min(total_entries))
+                    .unwrap_or(total_entries)
+        } else {
+            0..total_entries
+        }
+    }
+
     fn render_subagent_expanded_content(
         &self,
         thread_view: &Entity<ThreadView>,
         tool_call: &ToolCall,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        const MAX_PREVIEW_ENTRIES: usize = 8;
-
-        let subagent_view = thread_view.read(cx);
-        let session_id = subagent_view.thread.read(cx).session_id().clone();
+        let subagent_view = (*thread_view).clone();
+        let session_id = thread_view.read(cx).thread.read(cx).session_id().clone();
 
         let is_canceled_or_failed = matches!(
             tool_call.status(),
@@ -11989,42 +12027,31 @@ impl ThreadView {
                 .block_mouse_except_scroll()
         };
 
-        let entries = subagent_view.thread.read(cx).entries();
-        let total_entries = entries.len();
-        let mut entry_range = if let Some(info) = tool_call.subagent_session_info.as_ref() {
-            info.message_start_index
-                ..info
-                    .message_end_index
-                    .map(|i| (i + 1).min(total_entries))
-                    .unwrap_or(total_entries)
-        } else {
-            0..total_entries
-        };
-        entry_range.start = entry_range
-            .end
-            .saturating_sub(MAX_PREVIEW_ENTRIES)
-            .max(entry_range.start);
+        let total_entries = thread_view.read(cx).thread.read(cx).entries().len();
+        let entry_range =
+            Self::subagent_preview_entry_range(total_entries, tool_call.subagent_session_info.as_ref());
         let start_ix = entry_range.start;
+        let entry_count = entry_range.end.saturating_sub(entry_range.start);
 
-        let scroll_handle = self
-            .subagent_scroll_handles
+        let list_state = self
+            .subagent_list_states
             .borrow_mut()
-            .entry(subagent_view.session_id.clone())
-            .or_default()
+            .entry(session_id.clone())
+            .or_insert_with(|| {
+                let state = ListState::new(entry_count, gpui::ListAlignment::Top, px(2048.0));
+                state.set_follow_mode(gpui::FollowMode::Tail);
+                state
+            })
             .clone();
 
-        scroll_handle.scroll_to_bottom();
-
-        let rendered_entries: Vec<AnyElement> = entries
-            .get(entry_range)
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-            .map(|(i, entry)| {
-                let actual_ix = start_ix + i;
-                subagent_view.render_entry(actual_ix, total_entries, entry, window, cx)
-            })
-            .collect();
+        if list_state.item_count() != entry_count {
+            let following = list_state.is_following_tail();
+            let scroll_top = list_state.logical_scroll_top();
+            list_state.reset(entry_count);
+            if !following {
+                list_state.scroll_to(scroll_top);
+            }
+        }
 
         v_flex()
             .w_full()
@@ -12033,21 +12060,40 @@ impl ThreadView {
             .border_color(self.tool_card_border_color(cx))
             .overflow_hidden()
             .child(
-                div()
-                    .pb_1()
-                    .min_h_0()
-                    // Include the tool call id so the same subagent session
-                    // rendered in multiple parent cards gets distinct element
-                    // ids for its inlined entries (avoids duplicate a11y ids).
-                    .id(format!(
-                        "subagent-entries-{}-{}",
-                        session_id, tool_call.id.0
-                    ))
-                    .track_scroll(&scroll_handle)
-                    .children(rendered_entries),
+                list(
+                    list_state.clone(),
+                    cx.processor(move |_this, index: usize, window, cx| {
+                        let view = subagent_view.read(cx);
+                        let entries = view.thread.read(cx).entries();
+                        let actual_ix = start_ix + index;
+                        if let Some(entry) = entries.get(actual_ix) {
+                            view.render_entry(actual_ix, total_entries, entry, window, cx)
+                                .into_any_element()
+                        } else {
+                            Empty.into_any()
+                        }
+                    }),
+                )
+                .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
+                // Include the tool call id so the same subagent session
+                // rendered in multiple parent cards gets distinct element
+                // ids for its inlined entries (avoids duplicate a11y ids).
+                .id(format!(
+                    "subagent-entries-{}-{}",
+                    session_id, tool_call.id.0
+                ))
+                .min_h_0()
+                .flex_grow_1(),
             )
             .h_56()
             .child(overlay)
+            .custom_scrollbars(
+                Scrollbars::always_visible(ScrollAxes::Vertical)
+                    .tracked_scroll_handle(&list_state)
+                    .style(ScrollbarStyle::Regular),
+                window,
+                cx,
+            )
             .into_any_element()
     }
 
@@ -13308,7 +13354,13 @@ impl Render for ThreadView {
                     this.flex_1()
                         .size_full()
                         .child(self.render_entries(cx))
-                        .vertical_scrollbar_for(&list_state, window, cx)
+                        .custom_scrollbars(
+                            Scrollbars::always_visible(ScrollAxes::Vertical)
+                                .tracked_scroll_handle(&list_state)
+                                .style(ScrollbarStyle::Regular),
+                            window,
+                            cx,
+                        )
                         .into_any()
                 } else {
                     this.into_any()
@@ -13889,6 +13941,46 @@ mod tests {
         assert!(!should_collapse_tool_output(&small, false));
         assert!(should_collapse_tool_output(&large, false));
         assert!(!should_collapse_tool_output(&large, true));
+    }
+
+    #[test]
+    fn test_subagent_preview_entry_range_covers_full_history() {
+        // A subagent with more than the old 8-entry cap must render from its
+        // first entry through its last, so scrolling can reach entry 0 inline.
+        let finished = acp_thread::SubagentSessionInfo {
+            session_id: acp_v1::SessionId::new("sub"),
+            message_start_index: 0,
+            message_end_index: Some(19),
+        };
+        assert_eq!(
+            ThreadView::subagent_preview_entry_range(20, Some(&finished)),
+            0..20
+        );
+
+        // A started-but-unfinished subagent renders through the current tail.
+        let running = acp_thread::SubagentSessionInfo {
+            session_id: acp_v1::SessionId::new("sub"),
+            message_start_index: 0,
+            message_end_index: None,
+        };
+        assert_eq!(
+            ThreadView::subagent_preview_entry_range(20, Some(&running)),
+            0..20
+        );
+
+        // Without session info the whole thread is rendered.
+        assert_eq!(ThreadView::subagent_preview_entry_range(20, None), 0..20);
+
+        // message_end_index beyond the thread is clamped to the total.
+        let beyond = acp_thread::SubagentSessionInfo {
+            session_id: acp_v1::SessionId::new("sub"),
+            message_start_index: 3,
+            message_end_index: Some(999),
+        };
+        assert_eq!(
+            ThreadView::subagent_preview_entry_range(20, Some(&beyond)),
+            3..20
+        );
     }
 
     #[test]
