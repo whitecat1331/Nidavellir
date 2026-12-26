@@ -11,7 +11,7 @@ use gpui::{
 };
 use markdown_preview::markdown_preview_view::{MarkdownPreviewMode, MarkdownPreviewView};
 use prompt_store::rules_to_skills_migration;
-use release_channel::{AppVersion, ReleaseChannel};
+use release_channel::ReleaseChannel;
 use semver::Version;
 use serde::Deserialize;
 use smol::io::AsyncReadExt;
@@ -106,14 +106,20 @@ fn view_release_notes_locally(
         return;
     }
 
-    let version = AppVersion::global(cx).to_string();
+    let Some(base_url) = release_notes_url(cx) else {
+        notify_release_notes_failed_to_show(workspace, window, cx);
+        return;
+    };
+    // `release_notes_url` points at the feed's per-release notes page
+    // (`.../releases/{channel}/{version}`). Without an auto-updater global it
+    // omits the version; the feed's `latest` alias covers that case.
+    let url = if AutoUpdater::get(cx).is_some() {
+        format!("{base_url}/notes.json")
+    } else {
+        format!("{base_url}/latest/notes.json")
+    };
 
     let client = client::Client::global(cx).http_client();
-    let url = client.build_url(&format!(
-        "/api/release_notes/v2/{}/{}",
-        release_channel.dev_name(),
-        version
-    ));
 
     let markdown = workspace
         .app_state()
