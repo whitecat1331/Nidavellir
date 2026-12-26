@@ -306,6 +306,26 @@ pub fn validate_artifact(node: &str, artifact: &str) -> Result<(), String> {
     }
 }
 
+/// The declared back-edge a failed gate gives to `node`, if any. Only a gate
+/// that actually failed re-opens the node it points back to.
+pub fn back_edge_source<'a>(state: &'a GraphState, node: &str) -> Option<&'a str> {
+    GATE_NODES.iter().copied().find(|gate| {
+        BACK_EDGES.contains(&(*gate, node))
+            && state
+                .done
+                .iter()
+                .any(|entry| entry.node == *gate && entry.failed)
+    })
+}
+
+/// Whether `node` may be begun now: it is ready, it is a failed node awaiting
+/// retry, or a failed gate declares a `BACK_EDGES` edge back to it (B-3).
+fn beginable(state: &GraphState, node: &str) -> bool {
+    derive_next(state).iter().any(|ready| ready == node)
+        || retry_candidate(state).as_deref() == Some(node)
+        || back_edge_source(state, node).is_some()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attempt {
     pub at: String,
@@ -951,10 +971,8 @@ pub fn begin(
             "{node} is a human gate and is never auto-dispatched; coordinate pauses before it"
         ));
     }
-    if !derive_next(state).iter().any(|ready| ready == node) {
-        if retry_candidate(state).as_deref() != Some(node) {
-            return Err(format!("{node} is not ready"));
-        }
+    if !beginable(state, node) {
+        return Err(format!("{node} is not ready"));
     }
     let timestamp = now.to_rfc3339();
     state.active = Some(ActiveNode {

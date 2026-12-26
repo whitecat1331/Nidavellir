@@ -2875,6 +2875,35 @@ mod tests {
     }
 
     #[test]
+    fn begin_implement_succeeds_after_verify_failed() {
+        // B-3: the verify -> implement back-edge must let `begin implement`
+        // reopen the node after a failed verify; previously it was refused with
+        // "implement is not ready" and a fix could not be committed.
+        let mut state = fresh();
+        for node in ["plan", "promote", "claim", "fork", "implement"] {
+            step(&mut state, node);
+        }
+        advance(
+            &mut state,
+            "verify",
+            "report",
+            false,
+            true,
+            Some(failed_record()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        begin(&mut state, "implement", EXECUTOR, at(0)).unwrap();
+        let active = state
+            .active
+            .as_ref()
+            .expect("implement should be active after the back-edge begin");
+        assert_eq!(active.node, "implement");
+    }
+
+    #[test]
     fn stale_artifact_is_refused() {
         let mut state = fresh();
         begin_node(&mut state, "plan", 10);
