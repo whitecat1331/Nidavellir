@@ -3471,6 +3471,7 @@ impl ThreadView {
         let changed_buffers = action_log.read(cx).changed_buffers(cx).collect::<Vec<_>>();
         let plan = thread.plan().filter(|plan| !plan.is_empty());
         let has_plan = plan.is_some();
+        let thread_has_no_parent = thread.parent_session_id().is_none();
         let queue_is_empty = !self.has_queued_messages();
 
         let awaiting_permission = self
@@ -3548,7 +3549,7 @@ impl ThreadView {
                         this.child(Divider::horizontal().color(DividerColor::Border))
                     })
                     .when(
-                        !changed_buffers.is_empty() && thread.parent_session_id().is_none(),
+                        !changed_buffers.is_empty() && thread_has_no_parent,
                         |this| {
                             this.child(self.render_edits_summary(
                                 &changed_buffers,
@@ -11772,7 +11773,7 @@ impl ThreadView {
             "Click to Preview"
         };
 
-        let error_message = self.subagent_error_message(&tool_call.status(), tool_call, cx);
+        let error_message = self.subagent_error_message(&tool_call.status(), &tool_call, cx);
 
         v_flex()
             .w_full()
@@ -11958,21 +11959,19 @@ impl ThreadView {
                     let embedded = thread
                         .read(cx)
                         .tool_call(&subagent_tool_call_id)
-                        .map(|(entry_ix, tool_call)| (entry_ix, tool_call.clone()))
-                        .and_then(|(entry_ix, tool_call)| {
-                            thread_view
-                                .update(cx, |view, cx| {
-                                    view.render_any_tool_call(
-                                        active_session_id,
-                                        entry_ix,
-                                        &tool_call,
-                                        focus_handle,
-                                        ToolCallLayout::Embedded,
-                                        window,
-                                        cx,
-                                    )
-                                })
-                                .ok()
+                        .map(|(entry_ix, tool_call)| {
+                            let tool_call = tool_call.clone();
+                            thread_view.update(cx, |view, cx| {
+                                view.render_any_tool_call(
+                                    active_session_id,
+                                    entry_ix,
+                                    &tool_call,
+                                    focus_handle,
+                                    ToolCallLayout::Embedded,
+                                    window,
+                                    cx,
+                                )
+                            })
                         });
                     if let Some(embedded) = embedded {
                         this.child(Divider::horizontal().color(DividerColor::Border))
@@ -12101,30 +12100,28 @@ impl ThreadView {
                             list_state,
                             cx.processor(move |_this, index: usize, window, cx| {
                                 let actual_ix = start_ix + index;
-                                subagent_view
-                                    .update(cx, move |view, cx| {
-                                        let entries = view.thread.read(cx).entries();
-                                        match entries.get(actual_ix) {
-                                            Some(AgentThreadEntry::ToolCall(tool_call)) => {
-                                                let tool_call = tool_call.clone();
-                                                view.render_tool_call_entry(
-                                                    actual_ix,
-                                                    &tool_call,
-                                                    window,
-                                                    cx,
-                                                )
-                                            }
-                                            Some(entry) => view.render_entry(
+                                subagent_view.update(cx, move |view, cx| {
+                                    let entries = view.thread.read(cx).entries();
+                                    match entries.get(actual_ix) {
+                                        Some(AgentThreadEntry::ToolCall(tool_call)) => {
+                                            let tool_call = tool_call.clone();
+                                            view.render_tool_call_entry(
                                                 actual_ix,
-                                                entries.len(),
-                                                entry,
+                                                &tool_call,
                                                 window,
                                                 cx,
-                                            ),
-                                            None => Empty.into_any(),
+                                            )
                                         }
-                                    })
-                                    .unwrap_or_else(|_| Empty.into_any())
+                                        Some(entry) => view.render_entry(
+                                            actual_ix,
+                                            entries.len(),
+                                            entry,
+                                            window,
+                                            cx,
+                                        ),
+                                        None => Empty.into_any(),
+                                    }
+                                })
                             }),
                         )
                         .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
