@@ -836,15 +836,20 @@ fn plan_id_from_progress_path(path: &Path) -> String {
     stem.to_ascii_lowercase().replace('_', "-")
 }
 
-/// The plan file a `progress.json` belongs to: the same directory, with the
-/// `.progress.json` suffix swapped for `.md`.
-fn plan_file_path(progress_path: &Path) -> PathBuf {
-    let name = progress_path
+/// The plan file a plan path belongs to: the same directory, with any
+/// `.progress.json` / `.json` / `.progress` / `.md` suffix stripped and a single
+/// `.md` appended, so a `.md` path, a legacy `.progress.json` path and a bare
+/// stem all derive the sibling `.md` (B-2).
+fn plan_file_path(plan_path: &Path) -> PathBuf {
+    let name = plan_path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    let stem = name.strip_suffix(".progress.json").unwrap_or(name);
-    progress_path.with_file_name(format!("{stem}.md"))
+    let mut stem = name;
+    for suffix in [".progress.json", ".json", ".progress", ".md"] {
+        stem = stem.strip_suffix(suffix).unwrap_or(stem);
+    }
+    plan_path.with_file_name(format!("{stem}.md"))
 }
 
 /// The workstream ledger's claims, found by walking up from `progress_path` to
@@ -1819,6 +1824,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.current.as_deref(), Some("fork"));
+    }
+
+    #[test]
+    fn plan_file_path_derives_the_sibling_md_from_any_path_form() {
+        // B-2: a `.md` path used to derive `NAME.md.md`, failing the
+        // `plan_file_exists` byproduct check. Every input form must derive the
+        // same sibling `.md`.
+        let md = Path::new("/plans/NAMING.md");
+        assert_eq!(plan_file_path(md), Path::new("/plans/NAMING.md"));
+        assert_eq!(
+            plan_file_path(Path::new("/plans/NAMING.progress.json")),
+            Path::new("/plans/NAMING.md")
+        );
+        assert_eq!(
+            plan_file_path(Path::new("/plans/NAMING.json")),
+            Path::new("/plans/NAMING.md")
+        );
+        assert_eq!(
+            plan_file_path(Path::new("/plans/NAMING.progress")),
+            Path::new("/plans/NAMING.md")
+        );
     }
 
     #[test]
