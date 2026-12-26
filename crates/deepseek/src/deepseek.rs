@@ -500,6 +500,7 @@ pub async fn stream_completion(
     } else {
         let mut body = String::new();
         response.body_mut().read_to_string(&mut body).await?;
+        log::error!("DeepSeek API error: {} {}", response.status(), body);
         anyhow::bail!(
             "Failed to connect to DeepSeek API: {} {}",
             response.status(),
