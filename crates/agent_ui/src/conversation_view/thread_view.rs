@@ -12101,7 +12101,9 @@ impl ThreadView {
                                     match entries.get(actual_ix) {
                                         Some(AgentThreadEntry::ToolCall(tool_call)) => {
                                             let tool_call = tool_call.clone();
-                                            view.render_tool_call_entry(actual_ix, &tool_call, window, cx)
+                                            view.render_tool_call_entry(
+                                                actual_ix, &tool_call, window, cx,
+                                            )
                                         }
                                         Some(entry) => view.render_entry(
                                             actual_ix,
