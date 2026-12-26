@@ -6274,7 +6274,14 @@ pub(crate) fn window_control_dispatch(
                 .text
                 .clone()
                 .ok_or_else(|| anyhow!("`type` requires `text`"))?;
-            window_control_type(panel, &text, request.submit, window, cx)?;
+            window_control_type(
+                panel,
+                &text,
+                request.submit,
+                request.target.as_deref(),
+                window,
+                cx,
+            )?;
             Ok(serde_json::json!({ "typed": text, "submitted": request.submit }))
         }
         Operation::Press => {
@@ -6539,19 +6546,42 @@ fn window_control_type(
     panel: &Entity<AgentPanel>,
     text: &str,
     submit: bool,
+    target: Option<&str>,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
-    let message_editor = panel
-        .read_with(cx, |panel, cx| panel.active_message_editor(cx))
-        .ok_or_else(|| anyhow!("No active agent message editor is available"))?;
-    message_editor.update(cx, |message_editor, cx| {
-        let handle = message_editor.editor().read(cx).focus_handle(cx);
-        handle.focus(window, cx);
-        message_editor.insert_text(text, window, cx);
-    });
-    if submit {
-        message_editor.update(cx, |message_editor, cx| message_editor.send(cx));
+    match target.unwrap_or("agent_panel.message_editor") {
+        "agent_panel.message_editor" | "message_editor" => {
+            let message_editor = panel
+                .read_with(cx, |panel, cx| panel.active_message_editor(cx))
+                .ok_or_else(|| anyhow!("No active agent message editor is available"))?;
+            message_editor.update(cx, |message_editor, cx| {
+                let handle = message_editor.editor().read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+                message_editor.insert_text(text, window, cx);
+            });
+            if submit {
+                message_editor.update(cx, |message_editor, cx| message_editor.send(cx));
+            }
+        }
+        "focused" => {
+            window
+                .focused(cx)
+                .ok_or_else(|| anyhow!("No focused input is available"))?;
+            // Mark the dispatch as synthetic until the effects it queues have been
+            // processed, matching the `press` arm: a probe keystroke must not be
+            // mistaken for user input (ISSUE-0042). Hold the guard across every
+            // character and release it via a queued effect so it outlives
+            // `dispatch_keystroke` until the effect cycle is flushed.
+            let guard = SyntheticInputGuard::new();
+            for character in text.chars() {
+                let keystroke = gpui::Keystroke::parse(&character.to_string())
+                    .map_err(|error| anyhow!("{error}"))?;
+                window.dispatch_keystroke(keystroke, cx);
+            }
+            cx.defer(move |_cx: &mut App| drop(guard));
+        }
+        other => return Err(anyhow!("Unknown type target {other:?}")),
     }
     Ok(())
 }
@@ -9626,6 +9656,103 @@ mod tests {
         assert!(
             !window_control_synthetic_input_active(),
             "the guard must be released once the effect cycle has flushed"
+        );
+    }
+
+    /// `type` with `target: "focused"` types into whatever element currently has
+    /// focus, not the hardcoded message editor. The test focuses a plain
+    /// `Editor` and asserts the text lands there while the message editor stays
+    /// empty — reverting the `target` resolution (writing to the message editor
+    /// instead) or the per-character keystroke dispatch turns this red.
+    #[gpui::test]
+    async fn test_window_control_type_focused_target_reaches_focused_editor(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        let window_handle: gpui::AnyWindowHandle = multi_workspace.into();
+        let cx = &mut VisualTestContext::from_window(window_handle, cx);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        let _stub_connection =
+            crate::test_support::set_stub_agent_connection(StubAgentConnection::new());
+        panel.update_in(cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+
+        // A separate editor, added to the active pane and focused, stands in
+        // for any focused input (e.g. a picker or palette query editor).
+        let editor = workspace.update_in(cx, |workspace, window, cx| {
+            let buffer = project.update(cx, |project, cx| {
+                project.create_local_buffer("", None, false, cx)
+            });
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            editor
+        });
+        cx.focus(&editor);
+
+        let focused = cx.update(|window, cx| window.focused(cx).is_some());
+        assert!(focused, "the editor must hold focus before typing");
+
+        let type_result = cx.update(|window, cx| {
+            window_control_dispatch(
+                &panel,
+                agent::WindowControlRequest {
+                    operation: agent::WindowControlOperation::Type,
+                    target: Some("focused".to_string()),
+                    text: Some("infra".to_string()),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            )
+        });
+        assert!(
+            type_result.is_ok(),
+            "focused type op should succeed: {type_result:?}"
+        );
+        cx.run_until_parked();
+
+        let editor_text = editor.read_with(cx, |editor, cx| editor.text(cx));
+        assert_eq!(
+            editor_text, "infra",
+            "target: focused must type into the focused editor"
+        );
+
+        let snapshot = cx
+            .update(|window, cx| {
+                window_control_dispatch(&panel, agent::WindowControlRequest::state(), window, cx)
+            })
+            .expect("state op should succeed");
+        assert_eq!(
+            snapshot["agent_panel"]["message_editor"]["text"],
+            json!(""),
+            "target: focused must not write into the message editor"
         );
     }
 
