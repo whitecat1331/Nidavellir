@@ -6811,7 +6811,7 @@ impl ThreadView {
                         let tool_call = tool_call.clone();
                         this.render_tool_call_entry(index, &tool_call, window, cx)
                     }
-                    Some(entry) => this.render_entry(index, entries.len(), entry, window, cx),
+                    Some(entry) => this.render_entry(index, entries.len(), entry, window, cx, true),
                     None if this.generating_indicator_in_list => {
                         let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
                             || this.has_pending_request_elicitation(cx);
@@ -6833,6 +6833,7 @@ impl ThreadView {
         entry: &AgentThreadEntry,
         window: &Window,
         cx: &Context<Self>,
+        include_thread_controls: bool,
     ) -> AnyElement {
         let is_indented = entry.is_indented();
         let is_first_indented = is_indented
@@ -7208,14 +7209,16 @@ impl ThreadView {
             v_flex()
                 .w_full()
                 .child(primary)
-                .child(self.render_thread_controls(
-                    &thread,
-                    entry_ix,
-                    Some(entry_ix),
-                    entry_ix + 1 == total_entries,
-                    user_message_index,
-                    cx,
-                ))
+                .when(include_thread_controls, |this| {
+                    this.child(self.render_thread_controls(
+                        &thread,
+                        entry_ix,
+                        Some(entry_ix),
+                        entry_ix + 1 == total_entries,
+                        user_message_index,
+                        cx,
+                    ))
+                })
                 .into_any_element()
         } else {
             primary
@@ -7235,7 +7238,7 @@ impl ThreadView {
             v_flex()
                 .w_full()
                 .child(primary)
-                .when(!is_assistant, |this| {
+                .when(include_thread_controls && !is_assistant, |this| {
                     this.child(self.render_thread_controls(
                         &thread,
                         entry_ix,
@@ -12121,6 +12124,7 @@ impl ThreadView {
                                             entry,
                                             window,
                                             cx,
+                                            false,
                                         ),
                                         None => Empty.into_any(),
                                     }
