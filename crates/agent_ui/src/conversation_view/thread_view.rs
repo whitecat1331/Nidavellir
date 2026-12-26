@@ -12089,6 +12089,7 @@ impl ThreadView {
                         "subagent-entries-{}-{}",
                         session_id, tool_call.id.0
                     ))
+                    .w_full()
                     .min_h_0()
                     .flex_grow_1()
                     .child(
@@ -12118,7 +12119,7 @@ impl ThreadView {
                             }),
                         )
                         .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
-                        .flex_grow_1(),
+                        .size_full(),
                     ),
             )
             .h_56()
