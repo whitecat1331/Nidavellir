@@ -12028,8 +12028,10 @@ impl ThreadView {
         };
 
         let total_entries = thread_view.read(cx).thread.read(cx).entries().len();
-        let entry_range =
-            Self::subagent_preview_entry_range(total_entries, tool_call.subagent_session_info.as_ref());
+        let entry_range = Self::subagent_preview_entry_range(
+            total_entries,
+            tool_call.subagent_session_info.as_ref(),
+        );
         let start_ix = entry_range.start;
         let entry_count = entry_range.end.saturating_sub(entry_range.start);
 
