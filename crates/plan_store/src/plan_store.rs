@@ -2010,14 +2010,9 @@ impl PlanStore {
     ) -> Result<()> {
         let plan_id = normalize_plan_id(plan_id);
         let now = chrono::Utc::now().to_rfc3339();
-        let mut upsert = self.connection.exec_bound::<(
-            String,
-            String,
-            i64,
-            i64,
-            Option<String>,
-            String,
-        )>(indoc! {"
+        let mut upsert = self
+            .connection
+            .exec_bound::<(String, String, i64, i64, Option<String>, String)>(indoc! {"
             INSERT INTO plans (id, name, queue_state, queue_rank, queue_budget,
                                queue_holder, queue_updated_at, updated_at)
             VALUES (?1, ?1, 'queued', ?2, ?3, ?4, ?5, ?5)
@@ -2028,13 +2023,7 @@ impl PlanStore {
                 queue_holder = excluded.queue_holder,
                 queue_updated_at = excluded.queue_updated_at
         "})?;
-        upsert((
-            plan_id,
-            rank,
-            budget,
-            holder.map(str::to_string),
-            now,
-        ))
+        upsert((plan_id, rank, budget, holder.map(str::to_string), now))
     }
 
     /// Remove a plan from the composer queue: its queue state returns to
@@ -2043,9 +2032,7 @@ impl PlanStore {
     pub fn dequeue_plan(&self, plan_id: &str) -> Result<()> {
         let plan_id = normalize_plan_id(plan_id);
         let now = chrono::Utc::now().to_rfc3339();
-        let mut update = self
-            .connection
-            .exec_bound::<(String, String)>(indoc! {"
+        let mut update = self.connection.exec_bound::<(String, String)>(indoc! {"
             UPDATE plans SET
                 queue_state = 'none',
                 queue_rank = NULL,
@@ -2163,9 +2150,7 @@ impl PlanStore {
     /// not exist yet).
     pub fn queue_state(&self, plan_id: &str) -> Result<String> {
         let plan_id = normalize_plan_id(plan_id);
-        let mut select = self
-            .connection
-            .select_bound::<String, String>(indoc! {"
+        let mut select = self.connection.select_bound::<String, String>(indoc! {"
             SELECT queue_state FROM plans WHERE id = ?1
         "})?;
         Ok(select(plan_id)?
@@ -3526,7 +3511,10 @@ mod tests {
             .map(|entry| entry.plan_id)
             .collect();
         assert_eq!(order, ["PLAN_C", "PLAN_A", "PLAN_B"]);
-        assert_eq!(store.queue_entry("PLAN_A").unwrap().unwrap().budget, Some(8));
+        assert_eq!(
+            store.queue_entry("PLAN_A").unwrap().unwrap().budget,
+            Some(8)
+        );
 
         store.dequeue_plan("PLAN_B").unwrap();
         let order: Vec<String> = store
