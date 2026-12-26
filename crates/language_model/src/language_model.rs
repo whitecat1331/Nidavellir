@@ -150,6 +150,11 @@ pub struct LanguageModel {
     /// Equals `max_token_count` unless the model has a separate prompt limit.
     pub max_input_tokens: u64,
     pub max_output_tokens: Option<u64>,
+    /// A conservative context budget (input + reserved output) the agent should
+    /// stop at before the provider rejects. `None` means "use
+    /// `max_token_count`"; providers whose tokenizer under-counts the
+    /// "1 token ≈ 4 bytes" estimate set a tighter budget.
+    pub max_context_budget: Option<u64>,
 }
 
 /// Which [`LanguageModelToolChoice`] values a model accepts.
@@ -217,6 +222,7 @@ impl LanguageModel {
             max_token_count,
             max_input_tokens: max_token_count,
             max_output_tokens: None,
+            max_context_budget: None,
         }
     }
 
@@ -350,6 +356,13 @@ impl LanguageModel {
 
     pub fn max_output_tokens(&self) -> Option<u64> {
         self.max_output_tokens
+    }
+
+    /// The conservative context budget (input + reserved output) the agent
+    /// should stop at before the provider rejects, defaulting to
+    /// `max_token_count` when the provider supplied no tighter budget.
+    pub fn max_context_budget(&self) -> u64 {
+        self.max_context_budget.unwrap_or(self.max_token_count)
     }
 }
 
