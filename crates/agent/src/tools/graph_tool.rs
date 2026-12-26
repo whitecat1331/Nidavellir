@@ -419,13 +419,19 @@ fn save_state(path: &Path, state: &GraphState) -> Result<(), GraphToolOutput> {
 }
 
 /// Project the in-memory graph state into the store's snapshot shape. This is
-/// the state-of-record write: the whole `GraphState` goes into the snapshot,
-/// never re-ingested from files later.
+/// the state-of-record write for the **traversal** columns: the whole
+/// `GraphState` destination goes into the snapshot, never re-ingested from
+/// files later.
+///
+/// `name` is carried so a plan row the graph tool creates before
+/// `roadmap.write_plan` has seen it gets the plan name (normalized) seeded on
+/// `INSERT`; the store's `ON CONFLICT` clause never updates `name`/`repo`, so
+/// the roadmap metadata writer remains the sole UPDATE writer of those
+/// columns. `repo` stays empty for the same reason (roadmap owns it).
 fn graph_snapshot(state: &GraphState, path: &Path) -> plan_store::GraphSnapshot {
     plan_store::GraphSnapshot {
         plan_id: plan_id_from_graph_path(path),
         name: state.plan.clone(),
-        repo: Some(state.repo.clone()),
         scope: state.scope.clone(),
         current_node: state.current.clone(),
         path: Some(path.to_string_lossy().into_owned()),
@@ -1735,7 +1741,11 @@ mod tests {
         assert!(matches!(output, GraphToolOutput::Success { .. }));
 
         let loaded = load_state(&path).unwrap();
+        // Phase 1: `name` round-trips the plan name (`PLAN_A`); `repo` is owned
+        // by the roadmap metadata writer and stays empty after a graph-only
+        // init.
         assert_eq!(loaded.plan, "PLAN_A");
+        assert_eq!(loaded.repo, "");
         assert_eq!(loaded.next, vec!["plan".to_string()]);
         let budget = loaded.budget.expect("budget should be stored");
         assert_eq!(budget.max_tokens, 100_000);
@@ -2664,11 +2674,15 @@ mod tests {
 
         let snapshot = graph_snapshot(&state, Path::new("TRIVIAL.progress.json"));
         assert_eq!(snapshot.plan_id, "trivial");
-        assert_eq!(snapshot.name, "TRIVIAL");
-        assert_eq!(snapshot.repo.as_deref(), Some("zed"));
         assert_eq!(snapshot.path.as_deref(), Some("TRIVIAL.progress.json"));
         assert_eq!(snapshot.done_nodes, vec!["plan", "promote"]);
         assert_eq!(snapshot.spent_tokens, spent_tokens(&state));
+
+        // Phase 1: `name` is carried (seeded on INSERT, never updated on
+        // CONFLICT) so a graph-only row reconstructs the plan name; `repo` is
+        // owned by the roadmap metadata writer and stays unset in the snapshot.
+        assert_eq!(snapshot.name, "TRIVIAL");
+        assert!(snapshot.repo.is_none());
 
         // Evidence carries `gate_exit_code` — a column `progress.json` does not
         // carry — proving the store is a richer co-record, not a re-ingest.
@@ -3380,8 +3394,10 @@ mod tests {
             round_tripped["done"], original["done"],
             "done entries must round-trip via the store"
         );
+        // Phase 1: `name` round-trips (normalized plan name) while the
+        // roadmap-owned `repo` stays empty after a graph-only save.
         assert_eq!(loaded.plan, state.plan);
-        assert_eq!(loaded.repo, state.repo);
+        assert_eq!(loaded.repo, "");
         assert_eq!(derived_next(&loaded), derived_next(&state));
     }
 
@@ -3430,7 +3446,7 @@ mod tests {
             .unwrap()
             .expect("backfilled plan stored");
         assert_eq!(stored.plan, "BACKFILL_DEMO");
-        assert_eq!(stored.repo.as_deref(), Some("zed"));
+        assert!(stored.repo.is_none());
         assert_eq!(stored.current.as_deref(), Some("promote"));
         assert_eq!(
             stored

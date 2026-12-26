@@ -1,11 +1,86 @@
 //! Schema'd store for dev-flow plan state and evidence (1.29 Phase 2).
 //!
-//! Content (narrative) stays in git-tracked markdown; `progress.json` stays the
-//! git-tracked per-traversal snapshot; this store is the relational
-//! state-of-record the fleet/roadmap/plan views query. It is written by the
-//! producers of that state — the graph tool co-writes it on every mutation from
-//! the same in-memory `GraphState` that writes `progress.json` — not re-ingested
-//! from `progress.json` later, so it is a richer co-record, not a second copy.
+//! This store is the single state-of-record the fleet/roadmap/plan views
+//! query. With `MOVE_PROGRESS_JSON_TO_DB` `progress.json` is retired as a write
+//! target (it is only read as a migration source by `graph backfill`), and the
+//! narrative markdown front matter is a **derived projection**, not a second
+//! state.
+//!
+//! # Writer/reader inventory
+//!
+//! Every column has exactly **one** writer. A writer owns the columns it names
+//! and must not touch another writer's columns; the `plan_store` schema below is
+//! the contract and the write API methods are the only sanctioned mutation
+//! paths:
+//!
+//! ## `plans`
+//!
+//! | Column | Single writer | Readers |
+//! | --- | --- | --- |
+//! | `id` | Whoever creates the row (`apply_graph_snapshot` via
+//!   `graph_tool::plan_store_save`, `roadmap.write_plan`, `ingest.write_store`);
+//!   the identity *key*, never mutated | every read |
+//! | `name`, `repo`, `stage`, `status`, `summary`, `detail`, `order_rank` |
+//!   `roadmap.write_plan` / `PlanStore::upsert_plan_metadata` (front-matter
+//!   metadata, from `.md` `Stage`/`Status`/`Priority`/`Deferred` + the folder bank
+//!   stage) | `fleet_plans`, `roadmap_plans`, `categorized_plans`, `plan`,
+//!   `progress_state` (echoes `name`/`repo` to the graph tool) |
+//!   — *seeding exception*: `name` is `NOT NULL`, so a writer that creates the
+//!   row before `roadmap.write_plan` has seen it (`apply_graph_snapshot`,
+//!   `ingest.write_store`) seeds `name` on `INSERT` only (the graph tool seeds
+//!   the normalized plan name, the ingest writer the plan id); their `ON
+//!   CONFLICT` clauses never update `name`/`repo`, so the roadmap writer's
+//!   value is never clobbered (no last-writer-wins). `repo` is nullable and is
+//!   never seeded by those writers.
+//! | `scope`, `current_node`, `active_node`, `holder`, `heartbeat`,
+//!   `blocked_reason`, `blocker_json`, `budget_json`, `spent_tokens`,
+//!   `active_started_at`, `path`, `updated_at` | `graph_tool` →
+//!   `PlanStore::apply_graph_snapshot` | `fleet_plans`, `plan`, `progress_state`,
+//!   `blocker`, `budget`, `scope`, `active_started_at`, `plan_path` |
+//! | `debugger_scoped` | `graph_tool::plan_store_save` → `set_debugger_scoped`
+//!   (after `apply_graph_snapshot` creates the row) | `debugger_scoped` |
+//! | `thread`, `surfaces` | `ingest.write_store` / `upsert_handoff_metadata`
+//!   (the researcher handoff artifact) | `handoff` |
+//!
+//! ## `phases`
+//!
+//! | Column | Single writer | Readers |
+//! | --- | --- | --- |
+//! | `plan_id`, `idx`, `title`, `gated`, `acceptance`, `falsifying` |
+//!   `ingest.write_store` / `upsert_phase` (the researcher artifact) |
+//!   `phases_for`, `handoff` |
+//!
+//! ## `edges`
+//!
+//! | Column | Single writer | Readers |
+//! | --- | --- | --- |
+//! | `from_plan`, `to_plan`, `kind`, `order_rank` | `roadmap.write_plan` /
+//!   `PlanStore::replace_edges` — replace-not-append: the plan's outgoing edge
+//!   set is deleted and re-inserted as a whole, so a removed `Blocked by:` entry
+//!   removes the edge. Both entry points drop a `to_plan` endpoint that names
+//!   no plan (no dangling edge is written), and `replace_edges` refuses a
+//!   `from_plan` that names no plan | `edges`, `roadmap_plans`, the roadmap
+//!   panel |
+//!
+//! ## Per-traversal tables
+//!
+//! `plan_nodes`, `next_nodes`, `attempts`, `back_edges`, `warnings`,
+//! `authorized` are all owned by `apply_graph_snapshot` and replace-not-append
+//! (each replaces the plan's whole set). `evidence` is an upsert owned by
+//! `apply_graph_snapshot` (`upsert_evidence`).
+//!
+//! ## Other tables
+//!
+//! `claims` (`upsert_claim`, the workstream ledger), `categories` /
+//! `plan_categories` (`upsert_category`/`upsert_plan_category`, the categorizer)
+//! and `plan_parents` (`upsert_plan_parent`) each have their single writers
+//! outside the plan-state columns above.
+//!
+//! ## Git projections (not stores)
+//!
+//! * `plans/*.md` front matter → `roadmap.write_plan` (the metadata writer).
+//! * `plans/*.progress.json` → retired by `MOVE_PROGRESS_JSON_TO_DB`; read only by
+//!   `graph backfill` as an import source, never written.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -366,10 +441,24 @@ pub struct NodeCursor {
 /// a lossless superset of `progress.json`'s `GraphState`: every field the JSON
 /// carries has a home here, and `progress_state` rebuilds the JSON shape
 /// exactly.
+///
+/// Only **traversal** columns are owned by `apply_graph_snapshot`; the
+/// front-matter metadata (`name`/`repo`/`stage`/`status`/`summary`/`detail`/
+/// `order_rank`) belongs to `roadmap.write_plan`. `name` is carried so a row the
+/// graph tool creates before the roadmap writer has seen it is seeded with the
+/// plan name on `INSERT` only; `apply_graph_snapshot`'s `ON CONFLICT` never
+/// updates `name`/`repo`. `repo` is carried for the `GraphState` shape and is
+/// not seeded (the roadmap writer owns it).
 #[derive(Debug, Clone, Default)]
 pub struct GraphSnapshot {
     pub plan_id: String,
+    /// Seed-only: the `plans.name` column is `NOT NULL`, so a row created by
+    /// the graph tool before `roadmap.write_plan` has seen it is seeded with
+    /// the normalized plan name; `ON CONFLICT` never updates it, so the roadmap
+    /// metadata writer remains the sole UPDATE writer of `name`.
     pub name: String,
+    /// Carried for the `GraphState` shape; never seeded by the traversal writer
+    /// (`roadmap.write_plan` owns `plans.repo`).
     pub repo: Option<String>,
     pub scope: Option<String>,
     pub current_node: Option<String>,
@@ -393,10 +482,15 @@ pub struct GraphSnapshot {
 }
 
 /// The `progress.json`-shaped state the store rebuilds from its relational
-/// rows, returned by [`PlanStore::progress_state`]. Every field the JSON
-/// carries has a home here — the snapshot is a lossless superset, so
+/// rows, returned by [`PlanStore::progress_state`]. Every traversal field the
+/// JSON carries has a home here — the snapshot is a lossless superset, so
 /// `apply_graph_snapshot` followed by `progress_state` returns field-equal
-/// values.
+/// values for the traversal columns.
+///
+/// `plan`/`repo` echo the identity columns that `roadmap.write_plan` owns (so
+/// the graph tool can reconstruct its `GraphState`); they are read-only here,
+/// so a store row with no roadmap metadata echoes its id as `plan` and `None`
+/// as `repo` rather than whatever the graph tool held in memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraversalState {
     pub plan: String,
@@ -509,7 +603,7 @@ fn flatten_attempts(snapshot: &GraphSnapshot) -> Vec<AttemptRow> {
     for done in &snapshot.done {
         for (ordinal, attempt) in done.attempts.iter().enumerate() {
             let mut row = attempt.clone();
-            row.plan_id = snapshot.plan_id.clone();
+            row.plan_id = snapshot.plan_id.to_string();
             row.node = done.node.clone();
             row.ordinal = ordinal as i64;
             attempts.push(row);
@@ -584,6 +678,13 @@ impl PlanStore {
 
     fn create_schema(connection: &Connection) -> Result<()> {
         connection.exec("PRAGMA journal_mode=WAL;")?()?;
+        // Column ownership is the contract (see the module docs): `name`/`repo`/
+        // `stage`/`status`/`summary`/`detail`/`order_rank` are front-matter
+        // metadata written only by `roadmap.write_plan`; `scope`/`current_node`/
+        // `active_node`/`holder`/`heartbeat`/`blocked_*`/`spent_tokens`/
+        // `active_started_at`/`path`/`blocker_json`/`budget_json` are traversal
+        // state written only by `apply_graph_snapshot`; `thread`/`surfaces` are
+        // the researcher handoff written only by `ingest.write_store`.
         connection.exec(indoc! {"
             CREATE TABLE IF NOT EXISTS plans (
                 id TEXT PRIMARY KEY,
@@ -1265,7 +1366,7 @@ impl PlanStore {
             FROM plan_nodes WHERE plan_id = ?1 ORDER BY rowid
         "},
             )?;
-        let rows = select(plan_id.clone())?;
+        let rows = select(plan_id.to_string())?;
         let mut attempts_by_node: BTreeMap<String, Vec<AttemptRow>> = BTreeMap::new();
         for attempt in self.attempts(&plan_id)? {
             attempts_by_node
@@ -1317,14 +1418,14 @@ impl PlanStore {
                    failure_json, cost_json, warnings_json
             FROM attempts WHERE plan_id = ?1 ORDER BY rowid
         "})?;
-        let rows = select(plan_id.clone())?;
+        let rows = select(plan_id.to_string())?;
         let mut attempts = Vec::with_capacity(rows.len());
         for (node, ordinal, at, artifact, failed, failure_json, cost_json, warnings_json) in rows {
             let failure = parse_failure(failure_json.as_deref())?;
             let cost = parse_cost(cost_json.as_deref())?;
             let warnings = parse_attempt_warnings(warnings_json.as_deref())?;
             attempts.push(AttemptRow {
-                plan_id: plan_id.clone(),
+                plan_id: plan_id.to_string(),
                 node,
                 ordinal,
                 at,
@@ -1454,9 +1555,8 @@ impl PlanStore {
             return Ok(None);
         };
         // The graph tool's `progress.json` carried the raw `state.plan` value
-        // (e.g. the plan filename); the graph snapshot writes it to `name` and
-        // keys the row by the normalized `id`. Return the original `name` so the
-        // read-back is field-lossless.
+        // (e.g. the plan filename); `name` is the roadmap-owned identity column,
+        // so the read-back echoes whatever the metadata writer last stored.
         Ok(Some(TraversalState {
             plan: plan.name,
             repo: plan.repo,
@@ -1804,12 +1904,17 @@ impl PlanStore {
 
     // ---- write API (the state-of-record) ----
 
-    /// Apply the graph tool's state at save time: the plan row (with the full
-    /// blocker object, budget, scope, and active window), the done nodes, the
-    /// derived `next` cursors, the per-attempt history, the back-edges, the
-    /// warnings, the pending gate authorization, and the evidence, in one go.
-    /// The plan's `stage`/`status`/`order_rank` (roadmap substrate) are left
-    /// untouched so a metadata writer can own them.
+    /// Apply the graph tool's state at save time: the plan row (scope, cursor,
+    /// active window, blocker, budget, spend), the done nodes, the derived
+    /// `next` cursors, the per-attempt history, the back-edges, the warnings,
+    /// the pending gate authorization, and the evidence, in one go.
+    ///
+    /// This owns **traversal columns only**. The front-matter metadata
+    /// (`name`/`repo`/`stage`/`status`/`summary`/`detail`/`order_rank`) belongs
+    /// to `roadmap.write_plan`: a plan row first created by this method gets
+    /// the normalized plan name seeded on `INSERT`, but `ON CONFLICT` never
+    /// updates `name`/`repo` — so a roadmap write is never clobbered by the
+    /// next graph save.
     pub fn apply_graph_snapshot(&self, snapshot: &GraphSnapshot) -> Result<()> {
         let plan_id = normalize_plan_id(&snapshot.plan_id);
         self.upsert_plan(&plan_id, snapshot)?;
@@ -1868,9 +1973,24 @@ impl PlanStore {
             .blocked_reason
             .clone()
             .or_else(|| blocker.map(|blocker| blocker.reason.clone()));
+        // `name`/`repo` belong to `roadmap.write_plan`, so this writer never
+        // updates them (`ON CONFLICT` omits both). `name` is `NOT NULL`, so a
+        // row this method creates before the roadmap writer has seen it is
+        // seeded with the normalized plan name (`normalize_plan_id(&snapshot.name)`,
+        // falling back to the id when the snapshot carries no name) — the same
+        // value the roadmap writer would derive from the plan file. `repo`
+        // stays unseeded (roadmap owns it); `stage`/`status`/`summary`/
+        // `detail`/`order_rank` are nullable and stay NULL until the roadmap
+        // writer fills them.
+        //
         // `sqlez` impls `Bind` for tuples up to 11 elements, so the plan
-        // upsert is split in two: identity/holder/cursor columns first, then
-        // the blocker/budget/spend columns.
+        // upsert is split in two: identity/traversal columns first, then the
+        // blocker/budget/spend columns.
+        let seeded_name = if snapshot.name.is_empty() {
+            plan_id.to_string()
+        } else {
+            normalize_plan_id(&snapshot.name)
+        };
         let mut upsert = self.connection.exec_bound::<(
             String,
             String,
@@ -1879,15 +1999,12 @@ impl PlanStore {
             Option<String>,
             Option<String>,
             Option<String>,
-            Option<String>,
             String,
         )>(indoc! {"
-            INSERT INTO plans (id, name, repo, scope, current_node, active_node,
+            INSERT INTO plans (id, name, scope, current_node, active_node,
                                holder, heartbeat, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                repo = excluded.repo,
                 scope = excluded.scope,
                 current_node = excluded.current_node,
                 active_node = excluded.active_node,
@@ -1897,8 +2014,7 @@ impl PlanStore {
         "})?;
         upsert((
             plan_id.to_string(),
-            snapshot.name.clone(),
-            snapshot.repo.clone(),
+            seeded_name,
             snapshot.scope.clone(),
             snapshot.current_node.clone(),
             snapshot.active_node.clone(),
@@ -2179,8 +2295,9 @@ impl PlanStore {
     }
 
     /// Write the roadmap metadata columns (`name`/`repo`/`stage`/`status`/
-    /// `order_rank`). This is the fork-side contract for those columns — the
-    /// harness roadmap writer (`zed-tools/roadmap/`) writes the same columns
+    /// `order_rank`). This is the fork-side contract for those columns and the
+    /// one declared writer for them — the harness roadmap writer
+    /// (`zed-tools/roadmap/roadmap.py` `write_plan`) writes the same columns
     /// through SQLite directly — and the test seam the roadmap panel's read
     /// path is exercised through. `apply_graph_snapshot` deliberately leaves
     /// these columns untouched so this metadata writer owns them.
@@ -2241,6 +2358,11 @@ impl PlanStore {
         ))
     }
 
+    /// Write the researcher handoff columns (`thread`, `surfaces`) — primary
+    /// writer is `ingest.write_store`; this is the fork-side seam and the
+    /// handoff test path. `name` is the `NOT NULL` roadmap-owned identity
+    /// column, so the insert derives it from the plan id when this method
+    /// creates the row; `ON CONFLICT` never overwrites an existing name.
     pub fn upsert_handoff_metadata(
         &self,
         plan_id: &str,
@@ -2302,7 +2424,7 @@ impl PlanStore {
             .select_bound::<String, (Option<String>, Option<String>)>(indoc! {"
             SELECT thread, surfaces FROM plans WHERE id = ?1
         "})?;
-        let rows = select(plan_id.clone())?;
+        let rows = select(plan_id.to_string())?;
         let Some((thread, surfaces)) = rows.into_iter().next() else {
             return Ok(None);
         };
@@ -2322,7 +2444,21 @@ impl PlanStore {
         }))
     }
 
+    /// Upsert a single `edges` row (the test/fixture seam for one edge).
+    ///
+    /// The production edge writer is [`PlanStore::replace_edges`], which owns
+    /// the plan's whole outgoing set with replace-not-append semantics. Both
+    /// writers **drop** an endpoint that names no existing plan, mirroring the
+    /// harness `roadmap.replace_edges` helper: a `Related:`/`Blocked by:` entry
+    /// that names no plan (a test artifact, a skill, prose) is not a graph edge,
+    /// so no dangling edge is written in the first place (the
+    /// `clean_dangling_edges` repair only exists for rows that predate that).
     pub fn upsert_edge(&self, edge: &EdgeRow) -> Result<()> {
+        let from_plan = normalize_plan_id(&edge.from_plan);
+        let to_plan = normalize_plan_id(&edge.to_plan);
+        if to_plan == from_plan || !self.plan_exists(&to_plan)? || !self.plan_exists(&from_plan)? {
+            return Ok(());
+        }
         let mut upsert = self
             .connection
             .exec_bound::<(String, String, String, Option<i64>)>(indoc! {"
@@ -2331,12 +2467,69 @@ impl PlanStore {
             ON CONFLICT(from_plan, to_plan, kind) DO UPDATE SET
                 order_rank = excluded.order_rank
         "})?;
-        upsert((
-            normalize_plan_id(&edge.from_plan),
-            normalize_plan_id(&edge.to_plan),
-            edge.kind.clone(),
-            edge.order_rank,
-        ))
+        upsert((from_plan, to_plan, edge.kind.clone(), edge.order_rank))
+    }
+
+    /// Replace a plan's whole outgoing edge set — the single edge writer.
+    ///
+    /// The plan's outgoing `edges` are deleted and re-inserted from `edges` as
+    /// a complete set, not appended to: a `Blocked by:` entry removed from the
+    /// source removes its edge. The harness `roadmap.write_plan` writes the same
+    /// replace-not-append shape directly through SQLite.
+    ///
+    /// A `from_plan` that names no plan row is refused (there is no outgoing set
+    /// to own), but a `to_plan` endpoint that names no existing plan is
+    /// **dropped**, not written — mirroring the harness `roadmap.replace_edges`
+    /// helper, so an un-ingested reference never becomes a dangling edge and
+    /// `clean_dangling_edges` never has to repair it later.
+    pub fn replace_edges(&self, from_plan: &str, edges: &[EdgeRow]) -> Result<()> {
+        let from_plan = normalize_plan_id(from_plan);
+        // Refuse before touching the existing rows, so a bad source leaves the
+        // prior set intact.
+        self.require_plan(&from_plan, "edge source")?;
+
+        let mut delete = self.connection.exec_bound::<String>(indoc! {"
+            DELETE FROM edges WHERE from_plan = ?1
+        "})?;
+        delete(from_plan.clone())?;
+
+        let mut insert = self
+            .connection
+            .exec_bound::<(String, String, String, Option<i64>)>(indoc! {"
+            INSERT OR IGNORE INTO edges (from_plan, to_plan, kind, order_rank)
+            VALUES (?1, ?2, ?3, ?4)
+        "})?;
+        for edge in edges {
+            let to_plan = normalize_plan_id(&edge.to_plan);
+            if to_plan == from_plan || !self.plan_exists(&to_plan)? {
+                continue;
+            }
+            insert((
+                from_plan.clone(),
+                to_plan,
+                edge.kind.clone(),
+                edge.order_rank,
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Whether a `plans` row with this normalized id exists (the endpoint
+    /// check the edge writers use to reject a dangling endpoint at write time).
+    fn plan_exists(&self, plan_id: &str) -> Result<bool> {
+        let mut select = self
+            .connection
+            .select_bound::<String, String>("SELECT id FROM plans WHERE id = ?1")?;
+        let rows = select(plan_id.to_string())?;
+        Ok(!rows.is_empty())
+    }
+
+    /// Refuse an edge source that names no `plans` row.
+    fn require_plan(&self, plan_id: &str, role: &str) -> Result<()> {
+        if !self.plan_exists(plan_id)? {
+            anyhow::bail!("{role} `{plan_id}` names no plan in the store");
+        }
+        Ok(())
     }
 
     pub fn upsert_category(&self, category: &CategoryRow) -> Result<()> {
@@ -2428,11 +2621,25 @@ mod tests {
         PlanStore::open_in_memory().expect("open in-memory store")
     }
 
+    /// Give the store a roadmap-owned metadata row for `plan_id` so the
+    /// identification columns (`name`/`repo`/`stage`/`status`/`order_rank`) are
+    /// filled the way the metadata writer fills them.
+    fn set_metadata(store: &PlanStore, plan_id: &str) {
+        store
+            .upsert_plan_metadata(&RoadmapPlanRow {
+                id: plan_id.to_string(),
+                name: plan_id.to_string(),
+                repo: Some("zed".to_string()),
+                stage: Some("plan".to_string()),
+                status: Some("in progress".to_string()),
+                order_rank: None,
+            })
+            .expect("set plan metadata");
+    }
+
     fn snapshot(name: &str, current: &str, spent: u64) -> GraphSnapshot {
         GraphSnapshot {
             plan_id: name.to_string(),
-            name: name.to_string(),
-            repo: Some("zed".to_string()),
             current_node: Some(current.to_string()),
             path: None,
             active_node: None,
@@ -2458,6 +2665,7 @@ mod tests {
     fn a_full_graph_snapshot_round_trips_every_progress_json_field() {
         let store = store();
         let snapshot = full_snapshot();
+        set_metadata(&store, "FULL_PLAN");
         store
             .apply_graph_snapshot(&snapshot)
             .expect("apply graph snapshot");
@@ -2592,8 +2800,10 @@ mod tests {
     fn full_snapshot() -> GraphSnapshot {
         GraphSnapshot {
             plan_id: "FULL_PLAN".to_string(),
-            name: "FULL_PLAN".to_string(),
-            repo: Some("zed".to_string()),
+            // `name` seeds the INSERT (empty here falls back to the id);
+            // `repo` is not seeded by the traversal writer.
+            name: String::new(),
+            repo: None,
             scope: Some("debugger".to_string()),
             current_node: Some("verify".to_string()),
             path: Some("/tmp/FULL_PLAN.progress.json".to_string()),
@@ -2721,6 +2931,7 @@ mod tests {
     #[test]
     fn fleet_plans_round_trips_a_graph_snapshot() {
         let store = store();
+        set_metadata(&store, "PLAN_A");
         store
             .apply_graph_snapshot(&snapshot("PLAN_A", "implement", 42))
             .unwrap();
@@ -2786,6 +2997,7 @@ mod tests {
     #[test]
     fn plan_returns_single_plan_or_none() {
         let store = store();
+        set_metadata(&store, "PLAN_A");
         store
             .apply_graph_snapshot(&snapshot("PLAN_A", "implement", 42))
             .unwrap();
@@ -2801,6 +3013,7 @@ mod tests {
     #[test]
     fn evidence_carries_fields_progress_json_lacks() {
         let store = store();
+        set_metadata(&store, "PLAN_A");
         store
             .apply_graph_snapshot(&snapshot("PLAN_A", "implement", 0))
             .unwrap();
@@ -2912,6 +3125,8 @@ mod tests {
     #[test]
     fn edges_round_trip() {
         let store = store();
+        set_metadata(&store, "A");
+        set_metadata(&store, "B");
         store
             .upsert_edge(&EdgeRow {
                 from_plan: "A".to_string(),
@@ -2926,6 +3141,175 @@ mod tests {
         assert_eq!(edges[0].from_plan, "A");
         assert_eq!(edges[0].to_plan, "B");
         assert_eq!(edges[0].kind, "blocked_by");
+    }
+
+    fn edge(from: &str, to: &str, kind: &str) -> EdgeRow {
+        EdgeRow {
+            from_plan: from.to_string(),
+            to_plan: to.to_string(),
+            kind: kind.to_string(),
+            order_rank: None,
+        }
+    }
+
+    #[test]
+    fn replace_edges_replaces_the_outgoing_set() {
+        let store = store();
+        set_metadata(&store, "A");
+        set_metadata(&store, "B");
+        set_metadata(&store, "C");
+
+        store
+            .replace_edges("A", &[edge("A", "B", "blocked_by")])
+            .unwrap();
+        // Replacing with a different set removes the removed entry rather than
+        // appending to it (replace-not-append).
+        store
+            .replace_edges("A", &[edge("A", "C", "blocked_by")])
+            .unwrap();
+
+        let edges = store.edges().unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].to_plan, "C");
+
+        // An empty set clears the outgoing edges after the source plan exists.
+        store.replace_edges("A", &[]).unwrap();
+        assert!(store.edges().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replace_edges_drops_dangling_targets() {
+        let store = store();
+        set_metadata(&store, "A");
+        set_metadata(&store, "B");
+        store
+            .replace_edges("A", &[edge("A", "B", "blocked_by")])
+            .unwrap();
+
+        // A target that names no plan is dropped at write time (Phase 4),
+        // not written as a dangling edge; valid targets in the same set stay.
+        store
+            .replace_edges(
+                "A",
+                &[
+                    edge("A", "B", "blocked_by"),
+                    edge("A", "MISSING", "related"),
+                ],
+            )
+            .unwrap();
+        let edges = store.edges().unwrap();
+        assert_eq!(edges.len(), 1, "the dangling target was not written");
+        assert_eq!(edges[0].to_plan, "B");
+
+        // A source that names no plan is refused (there is no outgoing set to
+        // own) and leaves the prior set intact.
+        let err = store
+            .replace_edges("MISSING", &[edge("MISSING", "A", "blocked_by")])
+            .expect_err("dangling source must be refused");
+        assert!(err.to_string().contains("edge source"), "{err:#}");
+        assert_eq!(store.edges().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn upsert_edge_drops_a_dangling_target() {
+        let store = store();
+        set_metadata(&store, "A");
+        store
+            .upsert_edge(&edge("A", "MISSING", "blocked_by"))
+            .unwrap();
+        assert!(
+            store.edges().unwrap().is_empty(),
+            "a dangling target is not written as an edge"
+        );
+    }
+
+    #[test]
+    fn apply_graph_snapshot_leaves_the_metadata_columns_to_their_writer() {
+        let store = store();
+        set_metadata(&store, "PLAN_A");
+        // Roadmap-owned metadata the graph tool never touches.
+        store
+            .upsert_plan_metadata(&RoadmapPlanRow {
+                id: "PLAN_A".to_string(),
+                name: "Real plan name".to_string(),
+                repo: Some("zed-debugger-demo".to_string()),
+                stage: Some("in progress".to_string()),
+                status: Some("in progress — 1/3".to_string()),
+                order_rank: Some(300),
+            })
+            .unwrap();
+
+        store
+            .apply_graph_snapshot(&snapshot("PLAN_A", "implement", 42))
+            .unwrap();
+
+        // A second roadmap write after the graph save proves last-writer-wins
+        // is gone: the graph save did not clobber name/repo/stage/status/rank.
+        let rows = store.roadmap_plans().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.name, "Real plan name");
+        assert_eq!(row.repo.as_deref(), Some("zed-debugger-demo"));
+        assert_eq!(row.stage.as_deref(), Some("in progress"));
+        assert_eq!(row.status.as_deref(), Some("in progress — 1/3"));
+        assert_eq!(row.order_rank, Some(300));
+
+        // The traversal columns the graph tool does own came through.
+        let plan = store.plan("PLAN_A").unwrap().unwrap();
+        assert_eq!(plan.current_node.as_deref(), Some("implement"));
+        assert_eq!(plan.spent_tokens, 42);
+    }
+
+    #[test]
+    fn a_graph_snapshot_creates_a_meta_less_plan_with_its_id_as_name() {
+        let store = store();
+        store
+            .apply_graph_snapshot(&snapshot("PLAN_A", "implement", 0))
+            .unwrap();
+        // `name` is NOT NULL, so the traversal writer seeds it from the id; the
+        // nullable metadata columns stay empty until the roadmap writer fills
+        // them.
+        let row = &store.roadmap_plans().unwrap()[0];
+        assert_eq!(row.id, "PLAN_A");
+        assert_eq!(row.name, "PLAN_A");
+        assert!(row.repo.is_none());
+        assert!(row.stage.is_none());
+        assert!(row.status.is_none());
+        assert!(row.order_rank.is_none());
+    }
+
+    #[test]
+    fn graph_and_metadata_writers_preserve_the_other_writer_s_columns() {
+        let store = store();
+        // The graph tool creates the row first (no roadmap row exists yet).
+        store
+            .apply_graph_snapshot(&snapshot("PLAN_A", "implement", 42))
+            .unwrap();
+        // The roadmap writer then fills the metadata columns.
+        store
+            .upsert_plan_metadata(&RoadmapPlanRow {
+                id: "PLAN_A".to_string(),
+                name: "Real plan name".to_string(),
+                repo: Some("zed-debugger-demo".to_string()),
+                stage: Some("plan".to_string()),
+                status: Some("in progress".to_string()),
+                order_rank: Some(300),
+            })
+            .unwrap();
+        // A second graph save must not touch the metadata the roadmap writer
+        // set, and the roadmap writer must not touch the traversal columns.
+        store
+            .apply_graph_snapshot(&snapshot("PLAN_A", "verify", 7))
+            .unwrap();
+
+        let row = &store.roadmap_plans().unwrap()[0];
+        assert_eq!(row.name, "Real plan name");
+        assert_eq!(row.repo.as_deref(), Some("zed-debugger-demo"));
+        assert_eq!(row.stage.as_deref(), Some("plan"));
+        assert_eq!(row.order_rank, Some(300));
+        let plan = store.plan("PLAN_A").unwrap().unwrap();
+        assert_eq!(plan.current_node.as_deref(), Some("verify"));
+        assert_eq!(plan.spent_tokens, 7);
     }
 
     #[test]
@@ -2991,14 +3375,19 @@ mod tests {
                 order_rank: None,
             })
             .unwrap();
+        // A `Related:` entry that names no plan is not a graph edge (Phase 4:
+        // dropped at write time rather than left dangling).
         store
-            .upsert_edge(&EdgeRow {
-                from_plan: "plan-of-action-2026-11-19-x".to_string(),
-                to_plan: "graph-engineering-ui-control-surface".to_string(),
-                kind: "related".to_string(),
-                order_rank: None,
-            })
+            .replace_edges(
+                "plan-of-action-2026-11-19-x",
+                &[edge(
+                    "plan-of-action-2026-11-19-x",
+                    "graph-engineering-ui-control-surface",
+                    "related",
+                )],
+            )
             .unwrap();
+        assert!(store.edges().unwrap().is_empty());
 
         // The graph tool addresses the same plan by its source filename.
         store
@@ -3013,8 +3402,10 @@ mod tests {
         );
         assert_eq!(plans[0].id, "plan-of-action-2026-11-19-x");
         assert_eq!(plans[0].current_node.as_deref(), Some("fork"));
+        // The roadmap-owned name/repo survived the graph save.
+        assert_eq!(plans[0].name, "PLAN_OF_ACTION-2026-11-19-x");
+        assert_eq!(plans[0].repo.as_deref(), Some("zed-debugger-demo"));
 
-        assert_eq!(store.edges().unwrap().len(), 1);
         assert_eq!(
             store
                 .plan("PLAN_OF_ACTION-2026-11-19-x.md")
