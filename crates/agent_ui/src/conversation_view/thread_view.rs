@@ -12074,7 +12074,7 @@ impl ThreadView {
                     .flex_grow_1()
                     .child(
                         list(
-                            list_state.clone(),
+                            list_state,
                             cx.processor(move |_this, index: usize, window, cx| {
                                 let view = subagent_view.read(cx);
                                 let entries = view.thread.read(cx).entries();
