@@ -41,6 +41,11 @@
 //!   (after `apply_graph_snapshot` creates the row) | `debugger_scoped` |
 //! | `thread`, `surfaces` | `ingest.write_store` / `upsert_handoff_metadata`
 //!   (the researcher handoff artifact) | `handoff` |
+//! | `queue_state`, `queue_rank`, `queue_budget`, `queue_holder`,
+//!   `queue_updated_at` | the composer queue writer — `PlanStore::enqueue_plan` /
+//!   `dequeue_plan` / `set_queue_order` / `set_queue_budget` (the only writer of
+//!   these columns; `apply_graph_snapshot` and `roadmap.write_plan` leave them
+//!   untouched) | `queue_entries`, `queue_entry`, `queue_state` |
 //!
 //! ## `phases`
 //!
@@ -643,6 +648,20 @@ pub struct AmendmentRow {
     pub status: String,
 }
 
+/// A queued plan's single-writer composer-queue row. `queue_rank` orders the
+/// queue independently of the roadmap's `order_rank`; `queue_budget` is the
+/// concurrency budget the plan consumes when a driver runs it; `queue_holder`
+/// names the driver thread that owns the queued plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEntry {
+    pub plan_id: String,
+    pub state: String,
+    pub rank: Option<i64>,
+    pub budget: Option<i64>,
+    pub holder: Option<String>,
+    pub updated_at: Option<String>,
+}
+
 pub struct PlanStore {
     connection: Connection,
 }
@@ -700,6 +719,11 @@ impl PlanStore {
                 blocked_reason TEXT,
                 spent_tokens INTEGER NOT NULL DEFAULT 0,
                 debugger_scoped INTEGER NOT NULL DEFAULT 0,
+                queue_state TEXT NOT NULL DEFAULT 'none',
+                queue_rank INTEGER,
+                queue_budget INTEGER,
+                queue_holder TEXT,
+                queue_updated_at TEXT,
                 summary TEXT,
                 detail TEXT,
                 thread TEXT,
@@ -904,6 +928,11 @@ impl PlanStore {
             ("active_started_at", "TEXT"),
             ("blocker_json", "TEXT"),
             ("budget_json", "TEXT"),
+            ("queue_state", "TEXT NOT NULL DEFAULT 'none'"),
+            ("queue_rank", "INTEGER"),
+            ("queue_budget", "INTEGER"),
+            ("queue_holder", "TEXT"),
+            ("queue_updated_at", "TEXT"),
         ] {
             Self::ensure_column(connection, "plans", column, ddl)?;
         }
@@ -1959,6 +1988,175 @@ impl PlanStore {
             UPDATE plans SET path = ?1, updated_at = ?2 WHERE id = ?3
         "})?;
         update((path.map(|value| value.to_string()), now, plan_id))
+    }
+
+    // ---- composer queue (single writer for the `queue_*` columns) ----
+    //
+    // `enqueue_plan`/`dequeue_plan`/`set_queue_order`/`set_queue_budget` are the
+    // only writers of `queue_state`/`queue_rank`/`queue_budget`/`queue_holder`/
+    // `queue_updated_at`: `apply_graph_snapshot` and `upsert_plan_metadata`
+    // never touch them, preserving the one-writer column contract.
+
+    /// Queue a plan for the composer: set it to `queued` at `rank` with a
+    /// concurrency `budget` and record the driver thread that owns it. Creates
+    /// the `plans` row (seeding only the `NOT NULL` identity columns) when the
+    /// plan has not been seen yet, and never updates another writer's columns.
+    pub fn enqueue_plan(
+        &self,
+        plan_id: &str,
+        rank: i64,
+        budget: i64,
+        holder: Option<&str>,
+    ) -> Result<()> {
+        let plan_id = normalize_plan_id(plan_id);
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut upsert = self
+            .connection
+            .exec_bound::<(String, i64, i64, Option<String>, String)>(indoc! {"
+            INSERT INTO plans (id, name, queue_state, queue_rank, queue_budget,
+                               queue_holder, queue_updated_at, updated_at)
+            VALUES (?1, ?1, 'queued', ?2, ?3, ?4, ?5, ?5)
+            ON CONFLICT(id) DO UPDATE SET
+                queue_state = 'queued',
+                queue_rank = excluded.queue_rank,
+                queue_budget = excluded.queue_budget,
+                queue_holder = excluded.queue_holder,
+                queue_updated_at = excluded.queue_updated_at
+        "})?;
+        upsert((plan_id, rank, budget, holder.map(str::to_string), now))
+    }
+
+    /// Remove a plan from the composer queue: its queue state returns to
+    /// `none`, the rank, budget and holder are cleared, and the updated stamp is
+    /// refreshed. Only the queue columns are written.
+    pub fn dequeue_plan(&self, plan_id: &str) -> Result<()> {
+        let plan_id = normalize_plan_id(plan_id);
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut update = self.connection.exec_bound::<(String, String)>(indoc! {"
+            UPDATE plans SET
+                queue_state = 'none',
+                queue_rank = NULL,
+                queue_budget = NULL,
+                queue_holder = NULL,
+                queue_updated_at = ?1
+            WHERE id = ?2
+        "})?;
+        update((now, plan_id))
+    }
+
+    /// Reorder a queued plan. Only the queue columns are written, and a plan
+    /// that is not currently queued is refused rather than silently updated.
+    pub fn set_queue_order(&self, plan_id: &str, rank: i64) -> Result<()> {
+        let plan_id = normalize_plan_id(plan_id);
+        self.require_queued(&plan_id, "set_queue_order")?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut update = self
+            .connection
+            .exec_bound::<(i64, String, String)>(indoc! {"
+            UPDATE plans SET queue_rank = ?1, queue_updated_at = ?2 WHERE id = ?3
+        "})?;
+        update((rank, now, plan_id))
+    }
+
+    /// Set a queued plan's concurrency budget. Only the queue columns are
+    /// written, and a plan that is not currently queued is refused.
+    pub fn set_queue_budget(&self, plan_id: &str, budget: i64) -> Result<()> {
+        let plan_id = normalize_plan_id(plan_id);
+        self.require_queued(&plan_id, "set_queue_budget")?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut update = self
+            .connection
+            .exec_bound::<(i64, String, String)>(indoc! {"
+            UPDATE plans SET queue_budget = ?1, queue_updated_at = ?2 WHERE id = ?3
+        "})?;
+        update((budget, now, plan_id))
+    }
+
+    /// Refuse a queue mutation that names a plan the queue does not hold.
+    fn require_queued(&self, plan_id: &str, role: &str) -> Result<()> {
+        if self.queue_state(plan_id)? == "none" {
+            anyhow::bail!("{role}: `{plan_id}` is not queued");
+        }
+        Ok(())
+    }
+
+    /// Read the composer queue: queued/running/paused plans in `queue_rank`
+    /// order (unranked rows last), so a restart re-derives the selection from
+    /// the store rather than an in-memory map.
+    pub fn queue_entries(&self) -> Result<Vec<QueueEntry>> {
+        let mut select = self.connection.select::<(
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        )>(indoc! {"
+            SELECT id, queue_state, queue_rank, queue_budget, queue_holder,
+                   queue_updated_at
+            FROM plans
+            WHERE queue_state != 'none'
+            ORDER BY queue_rank IS NULL, queue_rank, id
+        "})?;
+        Ok(select()?
+            .into_iter()
+            .map(
+                |(plan_id, state, rank, budget, holder, updated_at)| QueueEntry {
+                    plan_id,
+                    state,
+                    rank,
+                    budget,
+                    holder,
+                    updated_at,
+                },
+            )
+            .collect())
+    }
+
+    /// Read one plan's queue entry, or `None` when the plan is absent or not
+    /// queued (`queue_state == 'none'`).
+    pub fn queue_entry(&self, plan_id: &str) -> Result<Option<QueueEntry>> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self.connection.select_bound::<String, (
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        )>(indoc! {"
+            SELECT id, queue_state, queue_rank, queue_budget, queue_holder,
+                   queue_updated_at
+            FROM plans WHERE id = ?1
+        "})?;
+        Ok(select(plan_id)?.into_iter().next().and_then(
+            |(plan_id, state, rank, budget, holder, updated_at)| {
+                if state == "none" {
+                    return None;
+                }
+                Some(QueueEntry {
+                    plan_id,
+                    state,
+                    rank,
+                    budget,
+                    holder,
+                    updated_at,
+                })
+            },
+        ))
+    }
+
+    /// Read one plan's queue state (`none` when it is not queued or the row does
+    /// not exist yet).
+    pub fn queue_state(&self, plan_id: &str) -> Result<String> {
+        let plan_id = normalize_plan_id(plan_id);
+        let mut select = self.connection.select_bound::<String, String>(indoc! {"
+            SELECT queue_state FROM plans WHERE id = ?1
+        "})?;
+        Ok(select(plan_id)?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "none".to_string()))
     }
 
     fn upsert_plan(&self, plan_id: &str, snapshot: &GraphSnapshot) -> Result<()> {
@@ -3221,6 +3419,130 @@ mod tests {
             store.edges().unwrap().is_empty(),
             "a dangling target is not written as an edge"
         );
+    }
+
+    #[test]
+    fn apply_graph_snapshot_leaves_the_queue_columns_to_their_writer() {
+        let store = store();
+        set_metadata(&store, "PLAN_A");
+        store
+            .enqueue_plan("PLAN_A", 10, 2, Some("composer-v0-composer"))
+            .unwrap();
+
+        store
+            .apply_graph_snapshot(&snapshot("PLAN_A", "implement", 42))
+            .unwrap();
+
+        // The graph save touches only its traversal columns: the queued
+        // selection is intact, and a second graph save leaves it untouched.
+        let entry = store.queue_entry("PLAN_A").unwrap().unwrap();
+        assert_eq!(entry.state, "queued");
+        assert_eq!(entry.rank, Some(10));
+        assert_eq!(entry.budget, Some(2));
+        assert_eq!(entry.holder.as_deref(), Some("composer-v0-composer"));
+
+        store
+            .apply_graph_snapshot(&snapshot("PLAN_A", "verify", 7))
+            .unwrap();
+        let entry = store.queue_entry("PLAN_A").unwrap().unwrap();
+        assert_eq!(entry.state, "queued");
+        assert_eq!(entry.rank, Some(10));
+        assert_eq!(entry.budget, Some(2));
+        assert_eq!(entry.holder.as_deref(), Some("composer-v0-composer"));
+    }
+
+    #[test]
+    fn an_enqueued_plan_is_read_back_after_the_store_is_reopened_from_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "zed-plan-store-queue-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plans.db");
+
+        {
+            let store = PlanStore::open_at(&path).unwrap();
+            store
+                .enqueue_plan("PLAN_A", 10, 2, Some("composer-v0-composer"))
+                .unwrap();
+        }
+
+        // Re-open from disk: the queued selection is read back from the store,
+        // not re-derived from an in-memory map.
+        let store = PlanStore::open_at(&path).unwrap();
+        let entry = store.queue_entry("PLAN_A").unwrap().unwrap();
+        assert_eq!(entry.plan_id, "PLAN_A");
+        assert_eq!(entry.state, "queued");
+        assert_eq!(entry.rank, Some(10));
+        assert_eq!(entry.budget, Some(2));
+        assert_eq!(entry.holder.as_deref(), Some("composer-v0-composer"));
+
+        drop(store);
+        // Best-effort cleanup: Windows can briefly hold the WAL sidecar open.
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn queue_orders_by_rank_removes_and_reorders() {
+        let store = store();
+        store
+            .enqueue_plan("PLAN_B", 20, 4, Some("holder-b"))
+            .unwrap();
+        store
+            .enqueue_plan("PLAN_A", 10, 2, Some("holder-a"))
+            .unwrap();
+        store.enqueue_plan("PLAN_C", 30, 1, None).unwrap();
+
+        let order: Vec<String> = store
+            .queue_entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.plan_id)
+            .collect();
+        assert_eq!(order, ["PLAN_A", "PLAN_B", "PLAN_C"]);
+
+        store.set_queue_order("PLAN_C", 5).unwrap();
+        store.set_queue_budget("PLAN_A", 8).unwrap();
+        let order: Vec<String> = store
+            .queue_entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.plan_id)
+            .collect();
+        assert_eq!(order, ["PLAN_C", "PLAN_A", "PLAN_B"]);
+        assert_eq!(
+            store.queue_entry("PLAN_A").unwrap().unwrap().budget,
+            Some(8)
+        );
+
+        store.dequeue_plan("PLAN_B").unwrap();
+        let order: Vec<String> = store
+            .queue_entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.plan_id)
+            .collect();
+        assert_eq!(order, ["PLAN_C", "PLAN_A"]);
+        assert_eq!(store.queue_state("PLAN_B").unwrap(), "none");
+        assert!(store.queue_entry("PLAN_B").unwrap().is_none());
+    }
+
+    #[test]
+    fn queue_state_reads_none_for_an_unknown_plan() {
+        let store = store();
+        assert_eq!(store.queue_state("NOPE").unwrap(), "none");
+        assert!(store.queue_entry("NOPE").unwrap().is_none());
+    }
+
+    #[test]
+    fn reorder_and_budget_refuse_a_plan_that_is_not_queued() {
+        let store = store();
+        set_metadata(&store, "PLAN_A");
+        assert!(store.set_queue_order("PLAN_A", 5).is_err());
+        assert!(store.set_queue_budget("PLAN_A", 3).is_err());
+        assert_eq!(store.queue_state("PLAN_A").unwrap(), "none");
+        assert!(store.queue_entry("PLAN_A").unwrap().is_none());
     }
 
     #[test]
