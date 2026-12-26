@@ -38,6 +38,9 @@ pub enum GraphOperation {
     /// Clear a recorded blocker. A stop is resumable only through this explicit
     /// operation; the automatic loop never resumes itself.
     Resume,
+    /// Clear a stale `active` window left by a finished executor, so the driver
+    /// can `begin` again without a full `graph init` reset (B-4).
+    Abandon,
     /// Propose an edit to the plan file as a pending amendment the operator
     /// accepts or rejects (Phase J / D17); never edits the plan file directly.
     ProposeAmendment,
@@ -161,9 +164,9 @@ pub use plan_flow::{
     BurnWarning, CostBudget, DEBUGGER_SCOPE, DoneEntry, FAST_PATH_THRESHOLD_TOKENS, FailureRecord,
     GATE_FAILURE_STREAK, GATE_NODES, GraphState, HUMAN_GATES, MIN_BASELINE_SAMPLES, NodeBaseline,
     NodeCost, OUTPUT_DECLINE_PERCENT, PROVISIONAL_P90_TOKENS, RETRY_BUDGET, ROUTE, STALL_SECONDS,
-    advance, advance_with_reality, begin, brief_for, burn_warnings, coordinate, derive_next,
-    heartbeat, is_human_gate, next_decision_node, next_ready, parse_time, prereqs, resume,
-    retry_candidate, spent_tokens, validate_artifact, verify_gates, verify_setup,
+    abandon, advance, advance_with_reality, begin, brief_for, burn_warnings, coordinate,
+    derive_next, heartbeat, is_human_gate, next_decision_node, next_ready, parse_time, prereqs,
+    resume, retry_candidate, spent_tokens, validate_artifact, verify_gates, verify_setup,
 };
 
 pub struct GraphTool {
@@ -215,6 +218,7 @@ impl AgentTool for GraphTool {
                 GraphOperation::Heartbeat => "Recording dev-flow activity".into(),
                 GraphOperation::Coordinate => "Computing the next dev-flow decision".into(),
                 GraphOperation::Resume => "Resuming a stopped dev-flow plan".into(),
+                GraphOperation::Abandon => "Clearing a stale dev-flow active window".into(),
                 GraphOperation::ProposeAmendment => "Proposing a plan amendment".into(),
                 GraphOperation::Backfill => "Backfilling plan progress into the store".into(),
             },
@@ -1119,6 +1123,15 @@ fn run_operation(
             let mut state = load_state(&path)?;
             let message = resume(&mut state, &artifact, Utc::now())
                 .map_err(|error| GraphToolOutput::Error { error })?;
+            save_state(&path, &state)?;
+            Ok(GraphToolOutput::Success {
+                message: format!("{message}\nstate: {}", state_json(&state)),
+            })
+        }
+        GraphOperation::Abandon => {
+            let mut state = load_state(&path)?;
+            let message =
+                abandon(&mut state, executor).map_err(|error| GraphToolOutput::Error { error })?;
             save_state(&path, &state)?;
             Ok(GraphToolOutput::Success {
                 message: format!("{message}\nstate: {}", state_json(&state)),
@@ -2854,10 +2867,13 @@ mod tests {
     }
 
     #[test]
-    fn advance_by_different_executor_is_refused() {
+    fn advance_by_a_finished_executor_s_window_is_allowed() {
+        // B-4: the active window is liveness, not a lock. A driver (a different
+        // executor) may advance a node begun by a finished sub-agent, so a stale
+        // `active` no longer strands the plan until a `graph init` reset.
         let mut state = fresh();
         begin_node(&mut state, "plan", 0);
-        let error = advance_with_reality(
+        advance_with_reality(
             &mut state,
             "plan",
             "artifact",
@@ -2868,10 +2884,32 @@ mod tests {
             Some("other"),
             None,
             &artifact_reality(true, true, true),
-            None,
+            Some(at(5)),
         )
-        .unwrap_err();
-        assert!(error.contains("executor"), "error was: {error}");
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("plan"));
+        assert!(state.active.is_none());
+    }
+
+    #[test]
+    fn a_driver_can_clear_a_stale_active_and_re_begin() {
+        // B-4: a sub-agent's `begin` leaves `active.executor` naming its own
+        // session; the driver clears it with `abandon` and re-begins the node
+        // without a full reset.
+        let mut state = fresh();
+        begin(&mut state, "plan", "sub-agent", at(0)).unwrap();
+        let error = begin(&mut state, "plan", "driver", at(1)).unwrap_err();
+        assert!(error.contains("already active"), "error was: {error}");
+
+        let cleared = abandon(&mut state, Some("driver")).unwrap();
+        assert!(cleared.contains("sub-agent"), "message was: {cleared}");
+        assert!(state.active.is_none());
+        begin(&mut state, "plan", "driver", at(2)).unwrap();
+        let active = state
+            .active
+            .as_ref()
+            .expect("active node should be recorded");
+        assert_eq!(active.executor, "driver");
     }
 
     #[test]

@@ -947,6 +947,24 @@ pub fn coordinate(state: &mut GraphState, ask: bool, now: DateTime<Utc>) -> Deci
     }
 }
 
+/// Abandon a stale active window without a `graph init` reset (B-4). A
+/// sub-agent's `begin` leaves `active` naming its own executor; when that
+/// sub-agent finishes without advancing, the driver clears the stale window
+/// here and `begin`s again. Clearing always succeeds: the window is advisory
+/// liveness, never a lock, and the driver may be a different executor than the
+/// one that began it.
+pub fn abandon(state: &mut GraphState, executor: Option<&str>) -> Result<String, String> {
+    let Some(active) = state.active.take() else {
+        return Ok("no node was active".to_string());
+    };
+    state.next = derive_next(state);
+    let requester = executor.unwrap_or("unknown executor");
+    Ok(format!(
+        "cleared the {} window held by {} (requested by {requester})",
+        active.node, active.executor
+    ))
+}
+
 /// Start a node, recording the executor identity and the active window.
 pub fn begin(
     state: &mut GraphState,
@@ -962,7 +980,7 @@ pub fn begin(
     }
     if let Some(active) = &state.active {
         return Err(format!(
-            "{} is already active ({}) — finish or heartbeat it before beginning {node}",
+            "{} is already active ({}) — finish it with `advance` or clear it with `graph abandon` before beginning {node}",
             active.node, active.executor
         ));
     }
@@ -1084,6 +1102,9 @@ pub fn advance(
             "a failed {node} attempt must carry a structured failure record (what failed, why, suggestion)"
         ));
     }
+    // A live window for a different node still blocks the transition; a window
+    // the caller no longer holds (a finished sub-agent's stale `active`) is
+    // overwritten below rather than blocking the driver forever (B-4).
     if let Some(active) = &state.active {
         if active.node != node {
             return Err(format!(
@@ -1344,9 +1365,11 @@ pub fn advance_with_reality(
     }
     // Layer C (author side): a gate node needs a real byproduct, not a shape.
     verify_gates(node, reality, executor)?;
-    // Layer B: a work node must be begun before it is advanced, by the same
-    // executor, and its byproduct must postdate the begin window — closing the
-    // one-pass backfill. Human gates are authorized out-of-band, not `begin`.
+    // Layer B: a work node must be begun before it is advanced, and its
+    // byproduct must postdate the begin window — closing the one-pass backfill.
+    // A different executor may still advance a node begun by a finished
+    // sub-agent: the active window is liveness, not a lock (B-4). Human gates
+    // are authorized out-of-band, not `begin`.
     if !is_human_gate(node) {
         let active = state
             .active
@@ -1357,14 +1380,6 @@ pub fn advance_with_reality(
                 "{node} cannot advance while {} is active ({})",
                 active.node, active.executor
             ));
-        }
-        if let Some(executor) = executor {
-            if executor != active.executor.as_str() {
-                return Err(format!(
-                    "{node} was begun by {} but advanced by {executor}",
-                    active.executor
-                ));
-            }
         }
         if let Some(artifact_at) = artifact_at {
             if let Some(started_at) = parse_time(&active.started_at) {
