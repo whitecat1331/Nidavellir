@@ -1751,6 +1751,77 @@ mod tests {
     }
 
     #[test]
+    fn verbose_claim_artifact_is_refused_at_advance() {
+        // B-1: a verbose claim artifact (a sentence, not a bare claim id) is
+        // refused by the artifact contract at the `claim` advance, instead of
+        // advancing and then stranding the plan at `implement`'s verify_setup.
+        let mut state = fresh();
+        for node in ["plan", "promote"] {
+            step(&mut state, node);
+        }
+        let error = advance(
+            &mut state,
+            "claim",
+            "I claimed the workstream claim-1 for this plan",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("bare claim id"),
+            "error should name the expected shape: {error}"
+        );
+    }
+
+    #[test]
+    fn verbose_fork_artifact_is_refused_at_advance() {
+        // B-1: a fork artifact must be a bare branch name; a verbose one is
+        // refused at the `fork` advance rather than stranding `verify_setup`.
+        let mut state = fresh();
+        for node in ["plan", "promote", "claim"] {
+            step(&mut state, node);
+        }
+        let error = advance(
+            &mut state,
+            "fork",
+            "created branch wip/slug on the worktree",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("bare branch name"),
+            "error should name the expected shape: {error}"
+        );
+    }
+
+    #[test]
+    fn bare_claim_and_fork_artifacts_still_advance() {
+        // B-1 control: the tightened contracts accept the exact forms the
+        // ledger and `verify_setup` use — a bare claim id and a bare branch.
+        let mut state = fresh();
+        step(&mut state, "plan");
+        step(&mut state, "promote");
+        advance(
+            &mut state, "claim", "claim-1", false, false, None, None, None, None,
+        )
+        .unwrap();
+        advance(
+            &mut state, "fork", "wip/slug", false, false, None, None, None, None,
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("fork"));
+    }
+
+    #[test]
     fn failed_attempt_requires_failure_record() {
         let mut state = fresh();
         for node in ["plan", "promote", "claim", "fork", "implement"] {

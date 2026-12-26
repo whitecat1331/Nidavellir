@@ -218,20 +218,48 @@ enum ArtifactContract {
     Any,
     /// A non-empty artifact is required.
     NonEmpty,
+    /// The artifact must be a workstream claim id — the exact id used by
+    /// `verify_setup` and `active_claim` to resolve the ledger entry.
+    ClaimId,
+    /// The artifact must be a bare branch name (`wip/<slug>` or `<slug>`) — the
+    /// exact string `verify_setup` compares against the claim's branch.
+    BranchName,
     /// The artifact must be a git commit sha (7–40 hexadecimal characters).
     CommitSha,
 }
 
 fn artifact_contract(node: &str) -> ArtifactContract {
     match node {
-        // A claim produces a workstream id; a fork produces a branch name.
-        // Accept produces an evidence reference (a VERIFY report + live call),
-        // never an empty "I ran it" claim.
-        "claim" | "fork" | "accept" => ArtifactContract::NonEmpty,
+        // A claim produces a bare workstream id; a fork produces a bare branch
+        // name. Both are compared exactly against the ledger by `verify_setup`,
+        // so a verbose sentence or a path is refused here rather than surfacing
+        // as a setup failure at `implement`. Accept produces an evidence
+        // reference, never an empty "I ran it" claim.
+        "claim" => ArtifactContract::ClaimId,
+        "fork" => ArtifactContract::BranchName,
+        "accept" => ArtifactContract::NonEmpty,
         // Compile/merge/release produce a build, merge, or release commit sha.
         "compile" | "merge" | "release" => ArtifactContract::CommitSha,
         _ => ArtifactContract::Any,
     }
+}
+
+/// A bare claim id: one whitespace-free token (the ledger's `id` is matched
+/// verbatim, so anything with spaces or path separators is a prose artifact).
+pub fn is_claim_id(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(char::is_whitespace)
+        && !value.contains('/')
+        && !value.contains('\\')
+}
+
+/// A bare branch name: `wip/<slug>` or `<slug>` — one whitespace-free token
+/// with no description around it.
+pub fn is_branch_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(char::is_whitespace)
+        && !value.contains(':')
+        && !value.contains('\\')
 }
 
 pub fn validate_artifact(node: &str, artifact: &str) -> Result<(), String> {
@@ -242,6 +270,24 @@ pub fn validate_artifact(node: &str, artifact: &str) -> Result<(), String> {
                 Err(format!("{node} requires a non-empty artifact"))
             } else {
                 Ok(())
+            }
+        }
+        ArtifactContract::ClaimId => {
+            if is_claim_id(artifact) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{node} requires a bare claim id (one token, e.g. `claim-1`), got {artifact:?}"
+                ))
+            }
+        }
+        ArtifactContract::BranchName => {
+            if is_branch_name(artifact) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{node} requires a bare branch name (`wip/<slug>` or `<slug>`), got {artifact:?}"
+                ))
             }
         }
         ArtifactContract::CommitSha => {
