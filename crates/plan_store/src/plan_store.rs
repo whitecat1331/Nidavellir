@@ -27,7 +27,8 @@
 //!   `progress_state` (echoes `name`/`repo` to the graph tool) |
 //!   — *seeding exception*: `name` is `NOT NULL`, so a writer that creates the
 //!   row before `roadmap.write_plan` has seen it (`apply_graph_snapshot`,
-//!   `ingest.write_store`) seeds `name = id` on `INSERT` only; their `ON
+//!   `ingest.write_store`) seeds `name` on `INSERT` only (the graph tool seeds
+//!   the normalized plan name, the ingest writer the plan id); their `ON
 //!   CONFLICT` clauses never update `name`/`repo`, so the roadmap writer's
 //!   value is never clobbered (no last-writer-wins). `repo` is nullable and is
 //!   never seeded by those writers.
@@ -441,18 +442,21 @@ pub struct NodeCursor {
 ///
 /// Only **traversal** columns are owned by `apply_graph_snapshot`; the
 /// front-matter metadata (`name`/`repo`/`stage`/`status`/`summary`/`detail`/
-/// `order_rank`) belongs to `roadmap.write_plan`, so `name`/`repo` are carried
-/// here for the `GraphState` shape only and are **ignored on write** (the
-/// graph tool must not clobber the metadata writer's columns).
+/// `order_rank`) belongs to `roadmap.write_plan`. `name` is carried so a row the
+/// graph tool creates before the roadmap writer has seen it is seeded with the
+/// plan name on `INSERT` only; `apply_graph_snapshot`'s `ON CONFLICT` never
+/// updates `name`/`repo`. `repo` is carried for the `GraphState` shape and is
+/// not seeded (the roadmap writer owns it).
 #[derive(Debug, Clone, Default)]
 pub struct GraphSnapshot {
     pub plan_id: String,
-    /// Retired write field: the `plans.name`/`plans.repo` columns belong to
-    /// `roadmap.write_plan` (Phase 1 single-writer), so `apply_graph_snapshot`
-    /// does not persist these values. Kept in the snapshot shape so callers
-    /// that construct the pre-Phase-1 shape still compile.
+    /// Seed-only: the `plans.name` column is `NOT NULL`, so a row created by
+    /// the graph tool before `roadmap.write_plan` has seen it is seeded with
+    /// the normalized plan name; `ON CONFLICT` never updates it, so the roadmap
+    /// metadata writer remains the sole UPDATE writer of `name`.
     pub name: String,
-    /// Retired write field — see `name`.
+    /// Carried for the `GraphState` shape; never seeded by the traversal writer
+    /// (`roadmap.write_plan` owns `plans.repo`).
     pub repo: Option<String>,
     pub scope: Option<String>,
     pub current_node: Option<String>,
@@ -1905,9 +1909,9 @@ impl PlanStore {
     ///
     /// This owns **traversal columns only**. The front-matter metadata
     /// (`name`/`repo`/`stage`/`status`/`summary`/`detail`/`order_rank`) belongs
-    /// to `roadmap.write_plan`, so a plan row first created by this method gets
-    /// a display name derived from the plan id until the roadmap writer supplies
-    /// the real one. A subsequent roadmap write never gets clobbered by the
+    /// to `roadmap.write_plan`: a plan row first created by this method gets
+    /// the normalized plan name seeded on `INSERT`, but `ON CONFLICT` never
+    /// updates `name`/`repo` — so a roadmap write is never clobbered by the
     /// next graph save.
     pub fn apply_graph_snapshot(&self, snapshot: &GraphSnapshot) -> Result<()> {
         let plan_id = normalize_plan_id(&snapshot.plan_id);
@@ -1968,15 +1972,23 @@ impl PlanStore {
             .clone()
             .or_else(|| blocker.map(|blocker| blocker.reason.clone()));
         // `name`/`repo` belong to `roadmap.write_plan`, so this writer never
-        // sets them. The column is `NOT NULL`, so a plan whose row this method
-        // creates gets a display name derived from its id; `ON CONFLICT` leaves
-        // an existing (roadmap-owned) name untouched. `stage`/`status`/
-        // `summary`/`detail`/`order_rank` are nullable and stay NULL until the
-        // roadmap writer fills them.
+        // updates them (`ON CONFLICT` omits both). `name` is `NOT NULL`, so a
+        // row this method creates before the roadmap writer has seen it is
+        // seeded with the normalized plan name (`normalize_plan_id(&snapshot.name)`,
+        // falling back to the id when the snapshot carries no name) — the same
+        // value the roadmap writer would derive from the plan file. `repo`
+        // stays unseeded (roadmap owns it); `stage`/`status`/`summary`/
+        // `detail`/`order_rank` are nullable and stay NULL until the roadmap
+        // writer fills them.
         //
         // `sqlez` impls `Bind` for tuples up to 11 elements, so the plan
         // upsert is split in two: identity/traversal columns first, then the
         // blocker/budget/spend columns.
+        let seeded_name = if snapshot.name.is_empty() {
+            plan_id.clone()
+        } else {
+            normalize_plan_id(&snapshot.name)
+        };
         let mut upsert = self.connection.exec_bound::<(
             String,
             String,
@@ -2000,7 +2012,7 @@ impl PlanStore {
         "})?;
         upsert((
             plan_id.to_string(),
-            plan_id.to_string(),
+            seeded_name,
             snapshot.scope.clone(),
             snapshot.current_node.clone(),
             snapshot.active_node.clone(),
@@ -2785,8 +2797,8 @@ mod tests {
     fn full_snapshot() -> GraphSnapshot {
         GraphSnapshot {
             plan_id: "FULL_PLAN".to_string(),
-            // Retired write fields: the metadata writer (`set_metadata` above)
-            // owns `name`/`repo`.
+            // `name` seeds the INSERT (empty here falls back to the id);
+            // `repo` is not seeded by the traversal writer.
             name: String::new(),
             repo: None,
             scope: Some("debugger".to_string()),
