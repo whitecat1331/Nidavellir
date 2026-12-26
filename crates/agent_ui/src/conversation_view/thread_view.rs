@@ -11791,28 +11791,6 @@ impl ThreadView {
                     .when(!has_no_title_or_canceled, |this| {
                         this.bg(self.tool_card_header_bg(cx))
                     })
-                    .when(!is_expanded && has_expandable_content, |this| {
-                        this.on_scroll_wheel(cx.listener({
-                            let tool_call_id = tool_call.id.clone();
-                            let session_id = subagent_session_id.clone();
-                            move |this, event: &gpui::ScrollWheelEvent, window, cx| {
-                                this.entry_view_state.update(cx, |state, _cx| {
-                                    state.expand_tool_call(tool_call_id.clone());
-                                });
-                                this.refresh_thread_search(window, cx);
-                                telemetry::event!("Subagent Toggled", true);
-                                if let Some(session_id) = &session_id
-                                    && let Some(list_state) =
-                                        this.subagent_list_states.borrow().get(session_id)
-                                {
-                                    let delta = event.delta.pixel_delta(window.line_height());
-                                    list_state.scroll_by(delta.y);
-                                }
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }))
-                    })
                     .child(
                         h_flex()
                             .id(format!("subagent-title-{}", entry_ix))
