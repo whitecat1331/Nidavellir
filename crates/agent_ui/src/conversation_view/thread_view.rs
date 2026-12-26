@@ -3465,15 +3465,6 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let thread = self.thread.read(cx);
-        let action_log = thread.action_log();
-        let telemetry = ActionLogTelemetry::from(thread);
-        let changed_buffers = action_log.read(cx).changed_buffers(cx).collect::<Vec<_>>();
-        let plan = thread.plan().filter(|plan| !plan.is_empty());
-        let has_plan = plan.is_some();
-        let thread_has_no_parent = thread.parent_session_id().is_none();
-        let queue_is_empty = !self.has_queued_messages();
-
         let awaiting_permission = self
             .render_main_agent_awaiting_permission(window, cx)
             .or_else(|| self.render_subagents_awaiting_permission(cx));
@@ -3489,6 +3480,15 @@ impl ThreadView {
             (generic, legacy) => generic.or(legacy),
         };
         let has_awaiting_permission = awaiting_permission.is_some();
+
+        let thread = self.thread.read(cx);
+        let action_log = thread.action_log();
+        let telemetry = ActionLogTelemetry::from(thread);
+        let changed_buffers = action_log.read(cx).changed_buffers(cx).collect::<Vec<_>>();
+        let plan = thread.plan().filter(|plan| !plan.is_empty());
+        let has_plan = plan.is_some();
+        let thread_has_no_parent = thread.parent_session_id().is_none();
+        let queue_is_empty = !self.has_queued_messages();
 
         if changed_buffers.is_empty() && !has_plan && queue_is_empty && !has_awaiting_permission {
             return None;
@@ -11959,20 +11959,20 @@ impl ThreadView {
                     let embedded = thread
                         .read(cx)
                         .tool_call(&subagent_tool_call_id)
-                        .map(|(entry_ix, tool_call)| {
-                            let tool_call = tool_call.clone();
-                            thread_view.update(cx, |view, cx| {
-                                view.render_any_tool_call(
-                                    active_session_id,
-                                    entry_ix,
-                                    &tool_call,
-                                    focus_handle,
-                                    ToolCallLayout::Embedded,
-                                    window,
-                                    cx,
-                                )
-                            })
-                        });
+                        .map(|(entry_ix, tool_call)| (entry_ix, tool_call.clone()));
+                    let embedded = embedded.map(|(entry_ix, tool_call)| {
+                        thread_view.update(cx, |view, cx| {
+                            view.render_any_tool_call(
+                                active_session_id,
+                                entry_ix,
+                                &tool_call,
+                                focus_handle,
+                                ToolCallLayout::Embedded,
+                                window,
+                                cx,
+                            )
+                        })
+                    });
                     if let Some(embedded) = embedded {
                         this.child(Divider::horizontal().color(DividerColor::Border))
                             .child(embedded)
@@ -12097,7 +12097,7 @@ impl ThreadView {
                     .flex_grow_1()
                     .child(
                         list(
-                            list_state,
+                            list_state.clone(),
                             cx.processor(move |_this, index: usize, window, cx| {
                                 let actual_ix = start_ix + index;
                                 subagent_view.update(cx, move |view, cx| {
