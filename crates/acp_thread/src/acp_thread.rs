@@ -1044,7 +1044,7 @@ impl AgentThreadEntry {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ToolCall {
     pub id: acp_v1::ToolCallId,
     pub label: Entity<Markdown>,
@@ -2947,7 +2947,7 @@ fn text_resource_render_mode(mime_type: Option<&str>) -> TextResourceRenderMode 
     TextResourceRenderMode::CodeBlock(language)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ToolCallContent {
     ContentBlock {
         block: ContentBlock,
