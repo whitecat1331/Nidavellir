@@ -48,7 +48,9 @@ use crate::{
 /// - `dispatch_action` — dispatch a registered action by name.
 /// - `focus` — move focus to a named view/handle
 ///   (`agent_panel.message_editor`, `agent_panel`, `editor`, `terminal`).
-/// - `type` — insert text into the agent message editor, optionally submitting.
+/// - `type` — insert text into an editor, optionally submitting. `target`
+///   defaults to `agent_panel.message_editor`; `focused` types into whatever
+///   element currently has focus (e.g. a picker or palette query editor).
 /// - `press` — send a single key chord (e.g. `ctrl-shift-p`, `enter`).
 /// - `open_thread` — open an existing agent thread by id or deep-link URL.
 pub struct WindowControlTool {

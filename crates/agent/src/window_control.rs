@@ -35,7 +35,10 @@ pub enum WindowControlOperation {
     /// Move keyboard focus to a named view/handle, e.g.
     /// `agent_panel.message_editor`.
     Focus,
-    /// Insert text into the focused editor, optionally submitting it.
+    /// Insert text into an editor, optionally submitting it. `target` selects
+    /// which editor: `agent_panel.message_editor` (the default) or `focused`
+    /// for whatever element currently has focus (e.g. a picker or palette
+    /// query editor).
     Type,
     /// Send a single key chord, e.g. `ctrl-shift-p` or `enter`.
     Press,
@@ -115,6 +118,10 @@ pub struct WindowControlRequest {
 
     /// For `focus`: the target view/handle. Known targets are
     /// `agent_panel.message_editor`, `agent_panel`, `editor`, and `terminal`.
+    /// For `type`: which editor to type into. Defaults to
+    /// `agent_panel.message_editor`; `focused` types into whatever element
+    /// currently has focus (e.g. the command-palette query editor, any picker,
+    /// any focused editor).
     /// For `screenshot`: what to capture. Defaults to `window`; a node ref
     /// (`#id` / `role[name="…"]`) crops to that node's bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,6 +380,25 @@ mod tests {
         assert_eq!(round_trip.operation, WindowControlOperation::Screenshot);
         assert_eq!(round_trip.target.as_deref(), Some("button[name=\"Send\"]"));
         assert_eq!(round_trip.node.as_deref(), Some("#42"));
+    }
+
+    #[test]
+    fn type_focused_target_round_trips() {
+        let value = serde_json::to_value(WindowControlRequest {
+            operation: WindowControlOperation::Type,
+            target: Some("focused".into()),
+            text: Some("infra".into()),
+            ..WindowControlRequest::default()
+        })
+        .unwrap();
+        assert_eq!(value["operation"], "type");
+        assert_eq!(value["target"], "focused");
+        assert_eq!(value["text"], "infra");
+
+        let round_trip: WindowControlRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip.operation, WindowControlOperation::Type);
+        assert_eq!(round_trip.target.as_deref(), Some("focused"));
+        assert_eq!(round_trip.text.as_deref(), Some("infra"));
     }
 
     #[test]
