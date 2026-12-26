@@ -25,6 +25,12 @@
 //!   metadata, from `.md` `Stage`/`Status`/`Priority`/`Deferred` + the folder bank
 //!   stage) | `fleet_plans`, `roadmap_plans`, `categorized_plans`, `plan`,
 //!   `progress_state` (echoes `name`/`repo` to the graph tool) |
+//!   — *seeding exception*: `name` is `NOT NULL`, so a writer that creates the
+//!   row before `roadmap.write_plan` has seen it (`apply_graph_snapshot`,
+//!   `ingest.write_store`) seeds `name = id` on `INSERT` only; their `ON
+//!   CONFLICT` clauses never update `name`/`repo`, so the roadmap writer's
+//!   value is never clobbered (no last-writer-wins). `repo` is nullable and is
+//!   never seeded by those writers.
 //! | `scope`, `current_node`, `active_node`, `holder`, `heartbeat`,
 //!   `blocked_reason`, `blocker_json`, `budget_json`, `spent_tokens`,
 //!   `active_started_at`, `path`, `updated_at` | `graph_tool` →
