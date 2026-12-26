@@ -14,19 +14,19 @@ use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
 use std::{cmp::Reverse, ops::Range, path::Path, sync::Arc};
 use util::ResultExt;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DiffPatch {
     pub files: Vec<DiffPatchFile>,
     pub fallback: Option<Entity<Markdown>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DiffPatchFile {
     pub change_index: usize,
     pub hunks: Vec<DiffPatchHunk>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DiffPatchHunk {
     pub header: SharedString,
     pub buffer: Entity<MultiBuffer>,
