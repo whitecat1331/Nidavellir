@@ -107,9 +107,7 @@ fn view_release_notes_locally(
     }
 
     let Some(base_url) = release_notes_url(cx) else {
-        workspace
-            .update_in(cx, notify_release_notes_failed_to_show)
-            .log_err();
+        notify_release_notes_failed_to_show(workspace, window, cx);
         return;
     };
     // `release_notes_url` points at the feed's per-release notes page
