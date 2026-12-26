@@ -2012,7 +2012,7 @@ impl PlanStore {
         let now = chrono::Utc::now().to_rfc3339();
         let mut upsert = self
             .connection
-            .exec_bound::<(String, String, i64, i64, Option<String>, String)>(indoc! {"
+            .exec_bound::<(String, i64, i64, Option<String>, String)>(indoc! {"
             INSERT INTO plans (id, name, queue_state, queue_rank, queue_budget,
                                queue_holder, queue_updated_at, updated_at)
             VALUES (?1, ?1, 'queued', ?2, ?3, ?4, ?5, ?5)
