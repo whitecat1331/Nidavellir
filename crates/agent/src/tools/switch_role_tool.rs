@@ -16,7 +16,9 @@ use crate::{AgentTool, Thread, ToolCallEventStream, ToolInput};
 /// `role` must match the dev-flow state: `researcher` in plan mode, otherwise
 /// the role the linked plan's next node requires (`implementer`,
 /// `thread-coordinator`, `deterministic-verifier`, `agent-verifier`,
-/// `orchestrator`, or `human-in-the-loop`).
+/// `orchestrator`, or `human-in-the-loop`). When no role is active (plan mode
+/// is off and no plan is linked), switching to `researcher` turns plan mode on;
+/// any other role in that state is refused.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SwitchRoleToolInput {
     /// The role to switch to (e.g. "researcher", "implementer", "agent-verifier").
@@ -100,7 +102,16 @@ impl AgentTool for SwitchRoleTool {
             let requested = normalize_role(&input.role);
             let derived = self
                 .thread
-                .update(cx, |thread, _cx| thread.current_role())
+                .update(cx, |thread, cx| {
+                    // The researcher role is defined by plan mode, so when no
+                    // role is active a switch to researcher means entering plan
+                    // mode before deriving; any other role still needs a linked
+                    // plan (this plan, decisions 1 and 4).
+                    if thread.current_role().is_none() && requested == "researcher" {
+                        thread.set_planning(true, cx);
+                    }
+                    thread.current_role()
+                })
                 .map_err(|_| SwitchRoleToolOutput::Error {
                     error: "The thread is no longer available.".to_string(),
                 })?;
