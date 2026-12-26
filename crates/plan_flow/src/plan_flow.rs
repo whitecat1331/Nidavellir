@@ -32,6 +32,13 @@
 //! This crate owns the *only* route/gate table and the decision + mutation
 //! logic. The agent's `graph` tool wraps it with file/store persistence, and the
 //! plan UI calls `coordinate`/`advance` directly, so the two can never disagree.
+//!
+//! **Implementer self-check before commit.** The laptop is not a build machine;
+//! a commit landed here is untested until the verify gate on the compiler VM.
+//! To catch compile errors before committing, run a targeted check on the VMs
+//! (`cargo check -p plan_store -p agent`, `cargo test -p plan_flow`) through
+//! `zed-tools/buildbox/verify_gate.py run --owner <holder> --branch <branch> -- …`.
+//! The verify gate should then surface only behavioral regressions.
 
 use std::collections::HashSet;
 use std::path::Path;

@@ -81,6 +81,11 @@ pub enum GraphOperation {
 /// - **A burn monitor.** `executor` and `active_ms` are recorded per attempt, and
 ///   non-blocking warnings compare spend against accepted artifacts. A repeated
 ///   warning pauses for a human; nothing silently aborts.
+///
+/// Changes here are not compiled on the laptop; run a targeted
+/// `cargo check -p agent`/`cargo test -p agent` on the compiler VM
+/// (`zed-tools/buildbox/verify_gate.py`) before committing so the verify gate
+/// catches behavioral regressions only.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GraphToolInput {
     /// Which operation to perform.
