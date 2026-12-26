@@ -38,6 +38,9 @@ pub enum GraphOperation {
     /// Clear a recorded blocker. A stop is resumable only through this explicit
     /// operation; the automatic loop never resumes itself.
     Resume,
+    /// Clear a stale `active` window left by a finished executor, so the driver
+    /// can `begin` again without a full `graph init` reset (B-4).
+    Abandon,
     /// Propose an edit to the plan file as a pending amendment the operator
     /// accepts or rejects (Phase J / D17); never edits the plan file directly.
     ProposeAmendment,
@@ -78,6 +81,11 @@ pub enum GraphOperation {
 /// - **A burn monitor.** `executor` and `active_ms` are recorded per attempt, and
 ///   non-blocking warnings compare spend against accepted artifacts. A repeated
 ///   warning pauses for a human; nothing silently aborts.
+///
+/// Changes here are not compiled on the laptop; run a targeted
+/// `cargo check -p agent`/`cargo test -p agent` on the compiler VM
+/// (`zed-tools/buildbox/verify_gate.py`) before committing so the verify gate
+/// catches behavioral regressions only.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GraphToolInput {
     /// Which operation to perform.
@@ -161,9 +169,9 @@ pub use plan_flow::{
     BurnWarning, CostBudget, DEBUGGER_SCOPE, DoneEntry, FAST_PATH_THRESHOLD_TOKENS, FailureRecord,
     GATE_FAILURE_STREAK, GATE_NODES, GraphState, HUMAN_GATES, MIN_BASELINE_SAMPLES, NodeBaseline,
     NodeCost, OUTPUT_DECLINE_PERCENT, PROVISIONAL_P90_TOKENS, RETRY_BUDGET, ROUTE, STALL_SECONDS,
-    advance, advance_with_reality, begin, brief_for, burn_warnings, coordinate, derive_next,
-    heartbeat, is_human_gate, next_decision_node, next_ready, parse_time, prereqs, resume,
-    retry_candidate, spent_tokens, validate_artifact, verify_gates, verify_setup,
+    abandon, advance, advance_with_reality, begin, brief_for, burn_warnings, coordinate,
+    derive_next, heartbeat, is_human_gate, next_decision_node, next_ready, parse_time, prereqs,
+    resume, retry_candidate, spent_tokens, validate_artifact, verify_gates, verify_setup,
 };
 
 pub struct GraphTool {
@@ -215,6 +223,7 @@ impl AgentTool for GraphTool {
                 GraphOperation::Heartbeat => "Recording dev-flow activity".into(),
                 GraphOperation::Coordinate => "Computing the next dev-flow decision".into(),
                 GraphOperation::Resume => "Resuming a stopped dev-flow plan".into(),
+                GraphOperation::Abandon => "Clearing a stale dev-flow active window".into(),
                 GraphOperation::ProposeAmendment => "Proposing a plan amendment".into(),
                 GraphOperation::Backfill => "Backfilling plan progress into the store".into(),
             },
@@ -836,15 +845,20 @@ fn plan_id_from_progress_path(path: &Path) -> String {
     stem.to_ascii_lowercase().replace('_', "-")
 }
 
-/// The plan file a `progress.json` belongs to: the same directory, with the
-/// `.progress.json` suffix swapped for `.md`.
-fn plan_file_path(progress_path: &Path) -> PathBuf {
-    let name = progress_path
+/// The plan file a plan path belongs to: the same directory, with any
+/// `.progress.json` / `.json` / `.progress` / `.md` suffix stripped and a single
+/// `.md` appended, so a `.md` path, a legacy `.progress.json` path and a bare
+/// stem all derive the sibling `.md` (B-2).
+fn plan_file_path(plan_path: &Path) -> PathBuf {
+    let name = plan_path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    let stem = name.strip_suffix(".progress.json").unwrap_or(name);
-    progress_path.with_file_name(format!("{stem}.md"))
+    let mut stem = name;
+    for suffix in [".progress.json", ".json", ".progress", ".md"] {
+        stem = stem.strip_suffix(suffix).unwrap_or(stem);
+    }
+    plan_path.with_file_name(format!("{stem}.md"))
 }
 
 /// The workstream ledger's claims, found by walking up from `progress_path` to
@@ -1114,6 +1128,15 @@ fn run_operation(
             let mut state = load_state(&path)?;
             let message = resume(&mut state, &artifact, Utc::now())
                 .map_err(|error| GraphToolOutput::Error { error })?;
+            save_state(&path, &state)?;
+            Ok(GraphToolOutput::Success {
+                message: format!("{message}\nstate: {}", state_json(&state)),
+            })
+        }
+        GraphOperation::Abandon => {
+            let mut state = load_state(&path)?;
+            let message =
+                abandon(&mut state, executor).map_err(|error| GraphToolOutput::Error { error })?;
             save_state(&path, &state)?;
             Ok(GraphToolOutput::Success {
                 message: format!("{message}\nstate: {}", state_json(&state)),
@@ -1748,6 +1771,98 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("git commit sha"), "error was: {error}");
+    }
+
+    #[test]
+    fn verbose_claim_artifact_is_refused_at_advance() {
+        // B-1: a verbose claim artifact (a sentence, not a bare claim id) is
+        // refused by the artifact contract at the `claim` advance, instead of
+        // advancing and then stranding the plan at `implement`'s verify_setup.
+        let mut state = fresh();
+        for node in ["plan", "promote"] {
+            step(&mut state, node);
+        }
+        let error = advance(
+            &mut state,
+            "claim",
+            "I claimed the workstream claim-1 for this plan",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("bare claim id"),
+            "error should name the expected shape: {error}"
+        );
+    }
+
+    #[test]
+    fn verbose_fork_artifact_is_refused_at_advance() {
+        // B-1: a fork artifact must be a bare branch name; a verbose one is
+        // refused at the `fork` advance rather than stranding `verify_setup`.
+        let mut state = fresh();
+        for node in ["plan", "promote", "claim"] {
+            step(&mut state, node);
+        }
+        let error = advance(
+            &mut state,
+            "fork",
+            "created branch wip/slug on the worktree",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("bare branch name"),
+            "error should name the expected shape: {error}"
+        );
+    }
+
+    #[test]
+    fn bare_claim_and_fork_artifacts_still_advance() {
+        // B-1 control: the tightened contracts accept the exact forms the
+        // ledger and `verify_setup` use — a bare claim id and a bare branch.
+        let mut state = fresh();
+        step(&mut state, "plan");
+        step(&mut state, "promote");
+        advance(
+            &mut state, "claim", "claim-1", false, false, None, None, None, None,
+        )
+        .unwrap();
+        advance(
+            &mut state, "fork", "wip/slug", false, false, None, None, None, None,
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("fork"));
+    }
+
+    #[test]
+    fn plan_file_path_derives_the_sibling_md_from_any_path_form() {
+        // B-2: a `.md` path used to derive `NAME.md.md`, failing the
+        // `plan_file_exists` byproduct check. Every input form must derive the
+        // same sibling `.md`.
+        let md = Path::new("/plans/NAMING.md");
+        assert_eq!(plan_file_path(md), Path::new("/plans/NAMING.md"));
+        assert_eq!(
+            plan_file_path(Path::new("/plans/NAMING.progress.json")),
+            Path::new("/plans/NAMING.md")
+        );
+        assert_eq!(
+            plan_file_path(Path::new("/plans/NAMING.json")),
+            Path::new("/plans/NAMING.md")
+        );
+        assert_eq!(
+            plan_file_path(Path::new("/plans/NAMING.progress")),
+            Path::new("/plans/NAMING.md")
+        );
     }
 
     #[test]
@@ -2757,10 +2872,13 @@ mod tests {
     }
 
     #[test]
-    fn advance_by_different_executor_is_refused() {
+    fn advance_by_a_finished_executor_s_window_is_allowed() {
+        // B-4: the active window is liveness, not a lock. A driver (a different
+        // executor) may advance a node begun by a finished sub-agent, so a stale
+        // `active` no longer strands the plan until a `graph init` reset.
         let mut state = fresh();
         begin_node(&mut state, "plan", 0);
-        let error = advance_with_reality(
+        advance_with_reality(
             &mut state,
             "plan",
             "artifact",
@@ -2771,10 +2889,61 @@ mod tests {
             Some("other"),
             None,
             &artifact_reality(true, true, true),
+            Some(at(5)),
+        )
+        .unwrap();
+        assert_eq!(state.current.as_deref(), Some("plan"));
+        assert!(state.active.is_none());
+    }
+
+    #[test]
+    fn a_driver_can_clear_a_stale_active_and_re_begin() {
+        // B-4: a sub-agent's `begin` leaves `active.executor` naming its own
+        // session; the driver clears it with `abandon` and re-begins the node
+        // without a full reset.
+        let mut state = fresh();
+        begin(&mut state, "plan", "sub-agent", at(0)).unwrap();
+        let error = begin(&mut state, "plan", "driver", at(1)).unwrap_err();
+        assert!(error.contains("already active"), "error was: {error}");
+
+        let cleared = abandon(&mut state, Some("driver")).unwrap();
+        assert!(cleared.contains("sub-agent"), "message was: {cleared}");
+        assert!(state.active.is_none());
+        begin(&mut state, "plan", "driver", at(2)).unwrap();
+        let active = state
+            .active
+            .as_ref()
+            .expect("active node should be recorded");
+        assert_eq!(active.executor, "driver");
+    }
+
+    #[test]
+    fn begin_implement_succeeds_after_verify_failed() {
+        // B-3: the verify -> implement back-edge must let `begin implement`
+        // reopen the node after a failed verify; previously it was refused with
+        // "implement is not ready" and a fix could not be committed.
+        let mut state = fresh();
+        for node in ["plan", "promote", "claim", "fork", "implement"] {
+            step(&mut state, node);
+        }
+        advance(
+            &mut state,
+            "verify",
+            "report",
+            false,
+            true,
+            Some(failed_record()),
+            None,
+            None,
             None,
         )
-        .unwrap_err();
-        assert!(error.contains("executor"), "error was: {error}");
+        .unwrap();
+        begin(&mut state, "implement", EXECUTOR, at(0)).unwrap();
+        let active = state
+            .active
+            .as_ref()
+            .expect("implement should be active after the back-edge begin");
+        assert_eq!(active.node, "implement");
     }
 
     #[test]
