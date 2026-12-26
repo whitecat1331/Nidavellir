@@ -3463,7 +3463,7 @@ impl ThreadView {
     pub fn render_activity_bar(
         &self,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let thread = self.thread.read(cx);
         let action_log = thread.action_log();
@@ -4115,8 +4115,8 @@ impl ThreadView {
 
     pub(crate) fn render_main_agent_awaiting_permission(
         &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        window: &Window,
+        cx: &Context<Self>,
     ) -> Option<AnyElement> {
         if self.is_subagent() {
             return None;
@@ -6826,8 +6826,8 @@ impl ThreadView {
         entry_ix: usize,
         total_entries: usize,
         entry: &AgentThreadEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        window: &Window,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let is_indented = entry.is_indented();
         let is_first_indented = is_indented
@@ -8941,8 +8941,8 @@ impl ThreadView {
         tool_call: &ToolCall,
         focus_handle: &FocusHandle,
         layout: ToolCallLayout,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        window: &Window,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
         let has_terminals = tool_call.terminals().next().is_some();
 
@@ -11609,8 +11609,8 @@ impl ThreadView {
         tool_call: &ToolCall,
         subagent_session_id: Option<acp_v1::SessionId>,
         focus_handle: &FocusHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        window: &Window,
+        cx: &Context<Self>,
     ) -> Div {
         let subagent_thread_view = subagent_session_id.and_then(|session_id| {
             self.server_view
@@ -11639,8 +11639,8 @@ impl ThreadView {
         thread_view: Option<&Entity<ThreadView>>,
         tool_call: &ToolCall,
         focus_handle: &FocusHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        window: &Window,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let thread = thread_view
             .as_ref()
@@ -12002,8 +12002,8 @@ impl ThreadView {
         &self,
         thread_view: &Entity<ThreadView>,
         tool_call: &ToolCall,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        _window: &Window,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let subagent_view = (*thread_view).clone();
         let session_id = thread_view.read(cx).thread.read(cx).session_id().clone();
@@ -12060,40 +12060,37 @@ impl ThreadView {
             .border_color(self.tool_card_border_color(cx))
             .overflow_hidden()
             .child(
-                list(
-                    list_state.clone(),
-                    cx.processor(move |_this, index: usize, window, cx| {
-                        let view = subagent_view.read(cx);
-                        let entries = view.thread.read(cx).entries();
-                        let actual_ix = start_ix + index;
-                        if let Some(entry) = entries.get(actual_ix) {
-                            view.render_entry(actual_ix, total_entries, entry, window, cx)
-                                .into_any_element()
-                        } else {
-                            Empty.into_any()
-                        }
-                    }),
-                )
-                .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
-                // Include the tool call id so the same subagent session
-                // rendered in multiple parent cards gets distinct element
-                // ids for its inlined entries (avoids duplicate a11y ids).
-                .id(format!(
-                    "subagent-entries-{}-{}",
-                    session_id, tool_call.id.0
-                ))
-                .min_h_0()
-                .flex_grow_1(),
+                div()
+                    // Include the tool call id so the same subagent session
+                    // rendered in multiple parent cards gets distinct element
+                    // ids for its inlined entries (avoids duplicate a11y ids).
+                    .id(format!(
+                        "subagent-entries-{}-{}",
+                        session_id, tool_call.id.0
+                    ))
+                    .min_h_0()
+                    .flex_grow_1()
+                    .child(
+                        list(
+                            list_state.clone(),
+                            cx.processor(move |_this, index: usize, window, cx| {
+                                let view = subagent_view.read(cx);
+                                let entries = view.thread.read(cx).entries();
+                                let actual_ix = start_ix + index;
+                                if let Some(entry) = entries.get(actual_ix) {
+                                    view.render_entry(actual_ix, total_entries, entry, window, cx)
+                                        .into_any_element()
+                                } else {
+                                    Empty.into_any()
+                                }
+                            }),
+                        )
+                        .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
+                        .flex_grow_1(),
+                    ),
             )
             .h_56()
             .child(overlay)
-            .custom_scrollbars(
-                Scrollbars::always_visible(ScrollAxes::Vertical)
-                    .tracked_scroll_handle(&list_state)
-                    .style(ScrollbarStyle::Regular),
-                window,
-                cx,
-            )
             .into_any_element()
     }
 
