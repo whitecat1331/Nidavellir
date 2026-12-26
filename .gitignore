@@ -33,6 +33,8 @@
 /node_modules/
 /plugins/bin
 /script/node_modules
+/script/release-notes.html
+/script/release-notes.json
 /snap
 /zed.xcworkspace
 DerivedData/

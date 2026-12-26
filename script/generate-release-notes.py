@@ -91,18 +91,14 @@ def previous_tag(current_tag: str) -> str | None:
 def commit_range(prev: str | None) -> str:
     if prev:
         return f"{prev}..HEAD"
-    # No nidavellir-v* tag exists yet (first tagged release). Bound the range
-    # at the last `Bump version` commit so the whole inherited upstream history
-    # is not treated as one release's notes.
-    output = run_git("log", "--format=%H%x00%s%x1e", "HEAD")
-    for raw in output.split("\x1e"):
-        entry = raw.strip("\n")
-        if not entry:
-            continue
-        sha, _, subject = entry.partition("\x00")
-        if subject.strip().lower().startswith("bump version"):
-            return f"{sha.strip()}..HEAD"
-    return "HEAD"
+    # No nidavellir-v* tag exists yet (first tagged release). Each release is a
+    # --no-ff merge of `dev` into `main`, so HEAD^1 is the previous release's
+    # `main` tip — the correct "since the last release" boundary. Bounding at a
+    # `Bump version` commit is wrong here: those land on the `feature` line,
+    # while `main`/`dev` also carry release + CD commits the feature line never
+    # sees, which would leak the whole release history into the first release's
+    # notes.
+    return "HEAD^1..HEAD"
 
 
 def commits(range_spec: str) -> list[tuple[str, str, str]]:
