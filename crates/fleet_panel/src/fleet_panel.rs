@@ -487,6 +487,7 @@ mod tests {
             spent_tokens: spent,
             done_nodes: done.iter().map(|node| node.to_string()).collect(),
             evidence: Vec::new(),
+            ..plan_store::GraphSnapshot::default()
         }
     }
 

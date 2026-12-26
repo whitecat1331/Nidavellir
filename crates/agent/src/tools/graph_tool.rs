@@ -1,5 +1,9 @@
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{AgentTool, Thread, ToolCallEventStream, ToolInput};
 use agent_client_protocol::schema::v1 as acp;
@@ -37,6 +41,11 @@ pub enum GraphOperation {
     /// Propose an edit to the plan file as a pending amendment the operator
     /// accepts or rejects (Phase J / D17); never edits the plan file directly.
     ProposeAmendment,
+    /// Import every `*.progress.json` under a plans directory into the store.
+    /// Idempotent: `apply_graph_snapshot` replaces by plan id, so a re-run
+    /// rewrites the same rows rather than duplicating them. The directory is
+    /// the `path` input, which `backfill` treats as a directory.
+    Backfill,
 }
 
 /// Read, advance, and coordinate a plan's dev-flow progress state.
@@ -73,7 +82,8 @@ pub enum GraphOperation {
 pub struct GraphToolInput {
     /// Which operation to perform.
     pub operation: GraphOperation,
-    /// Path to the plan's `progress.json`.
+    /// Path to the plan's `progress.json` (for `backfill`: the plans
+    /// directory to scan for `*.progress.json` files).
     pub path: String,
     /// Plan file name (required for `init`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +216,7 @@ impl AgentTool for GraphTool {
                 GraphOperation::Coordinate => "Computing the next dev-flow decision".into(),
                 GraphOperation::Resume => "Resuming a stopped dev-flow plan".into(),
                 GraphOperation::ProposeAmendment => "Proposing a plan amendment".into(),
+                GraphOperation::Backfill => "Backfilling plan progress into the store".into(),
             },
             Err(_) => "Dev-flow graph".into(),
         }
@@ -236,12 +247,14 @@ impl AgentTool for GraphTool {
                 .await;
             if output.is_ok() {
                 if let Err(error) = thread.update(cx, |thread, cx| {
+                    // Record the plan *identity* (the store plan id), not the
+                    // `progress.json` path: the store is the state-of-record.
                     thread.set_plan_path(Some(path_string), cx);
                     if consulted {
                         thread.record_graph_consulted();
                     }
                 }) {
-                    log::error!("[GRAPH] failed to record plan path on thread: {error:#}");
+                    log::error!("[GRAPH] failed to record plan identity on thread: {error:#}");
                 }
             }
             output
@@ -281,7 +294,7 @@ pub fn plan_state_banner(path: Option<&str>) -> Option<String> {
     let Some(path) = path else {
         return None;
     };
-    let state = match load_state(Path::new(path)) {
+    let state = match load_state_for_plan_path(path) {
         Ok(state) => state,
         // Degrade, don't vanish: a recorded-but-unreadable plan still tells the
         // agent to consult the graph instead of silently dropping the banner.
@@ -289,7 +302,7 @@ pub fn plan_state_banner(path: Option<&str>) -> Option<String> {
             return Some(format!(
                 "## Plan state (forced)\n\n\
                  You are linked to the plan at {path} through the dev-flow graph, but its \
-                 progress.json could not be read. Run graph read on it before making any \
+                 state could not be read. Run graph read on it before making any \
                  change."
             ));
         }
@@ -314,11 +327,19 @@ pub fn plan_state_banner(path: Option<&str>) -> Option<String> {
     Some(crate::plan_state_framing(&next, &done, status))
 }
 
-/// The next ready node for a plan's `progress.json`, or `None` when the state is
+/// The next ready node for a plan's progress state, or `None` when the state is
 /// unreadable. Used by the Layer 2 tool-permission gate (plan 1.31).
 pub fn next_plan_node(plan_path: &str) -> Option<String> {
-    let state = load_state(Path::new(plan_path)).ok()?;
+    let state = load_state_for_plan_path(plan_path).ok()?;
     next_decision_node(&state)
+}
+
+/// The canonical plan id for a thread's recorded plan identity. Accepts either a
+/// store plan id (`my-plan-slug`) or a legacy recorded path (`…/MY_PLAN.progress.json`,
+/// `…/MY_PLAN.md`) and normalizes it the way the store keys plans (lowercased,
+/// dash-separated filename stem), so every consumer agrees on one plan identity.
+pub fn plan_id_for_identity(identity: &str) -> String {
+    plan_store::normalize_plan_id(&plan_id_from_progress_path(Path::new(identity)))
 }
 
 /// Git operations that mutate the working tree or the integration line. `git`
@@ -360,24 +381,43 @@ pub fn gate_covers_tool(tool_name: &str, kind: acp::ToolKind, input_values: &[St
         })
 }
 
-fn load_state(path: &Path) -> Result<GraphState, GraphToolOutput> {
-    plan_flow::load_state(path).map_err(|error| GraphToolOutput::Error { error })
+/// Resolve a graph-tool path input to its plan id the way the rest of the
+/// store does (the lowercased, dash-separated filename stem, with the
+/// `progress.json`/`.md` suffix stripped). `plan_store::normalize_plan_id`
+/// then aliases any remaining filename form.
+fn plan_id_from_graph_path(path: &Path) -> String {
+    plan_store::normalize_plan_id(&plan_id_from_progress_path(path))
 }
 
+/// Read the plan's progress state from the store. The `path` input is kept for
+/// call-site compatibility: it is resolved to its plan id, which is the store
+/// key (and the plan's `plans.path` column carries the recorded path).
+fn load_state(path: &Path) -> Result<GraphState, GraphToolOutput> {
+    let state =
+        plan_store_load(&plan_id_from_graph_path(path))?.ok_or_else(|| GraphToolOutput::Error {
+            error: format!(
+                "No dev-flow state for {}: run `graph init` to create it.",
+                path.display()
+            ),
+        })?;
+    Ok(graph_state_from_store(&state))
+}
+
+/// Persist the authoritative graph state to the store. No `progress.json` is
+/// written: the store is the sole state-of-record.
 fn save_state(path: &Path, state: &GraphState) -> Result<(), GraphToolOutput> {
-    plan_flow::save_state(path, state).map_err(|error| GraphToolOutput::Error { error })?;
-    persist_to_store(state, path);
-    Ok(())
+    plan_store_save(state, path).map_err(|error| GraphToolOutput::Error { error })
 }
 
 /// Project the in-memory graph state into the store's snapshot shape. This is
-/// the state-of-record write: co-persisted at save time from the same
-/// `GraphState` that writes `progress.json`, never re-ingested from it later.
+/// the state-of-record write: the whole `GraphState` goes into the snapshot,
+/// never re-ingested from files later.
 fn graph_snapshot(state: &GraphState, path: &Path) -> plan_store::GraphSnapshot {
     plan_store::GraphSnapshot {
-        plan_id: state.plan.clone(),
+        plan_id: plan_id_from_graph_path(path),
         name: state.plan.clone(),
         repo: Some(state.repo.clone()),
+        scope: state.scope.clone(),
         current_node: state.current.clone(),
         path: Some(path.to_string_lossy().into_owned()),
         active_node: state.active.as_ref().map(|active| active.node.clone()),
@@ -389,14 +429,39 @@ fn graph_snapshot(state: &GraphState, path: &Path) -> plan_store::GraphSnapshot 
                 active.started_at.clone()
             }
         }),
+        started_at: state
+            .active
+            .as_ref()
+            .map(|active| active.started_at.clone()),
         blocked_reason: state.blocker.as_ref().map(|blocker| blocker.reason.clone()),
+        blocker: state.blocker.as_ref().map(blocker_to_store),
+        budget: state.budget.as_ref().map(budget_to_store),
         spent_tokens: spent_tokens(state),
         done_nodes: state.done.iter().map(|entry| entry.node.clone()).collect(),
+        done: state.done.iter().map(done_entry_to_store).collect(),
+        next: state
+            .next
+            .iter()
+            .map(|value| plan_store::NodeCursor {
+                value: value.clone(),
+            })
+            .collect(),
+        back_edges: state
+            .back_edges
+            .iter()
+            .map(|edge| plan_store::BackEdgeRow {
+                from: edge.from.clone(),
+                to: edge.to.clone(),
+                at: edge.at.clone(),
+            })
+            .collect(),
+        warnings: state.warnings.iter().map(warning_to_store).collect(),
+        authorized: state.authorized.as_ref().map(authorized_to_store),
         evidence: state
             .done
             .iter()
             .map(|entry| plan_store::EvidenceRow {
-                plan_id: state.plan.clone(),
+                plan_id: plan_id_from_graph_path(path),
                 node: entry.node.clone(),
                 artifact_sha: Some(entry.artifact.clone()),
                 gate_exit_code: Some(i64::from(entry.failed)),
@@ -405,28 +470,355 @@ fn graph_snapshot(state: &GraphState, path: &Path) -> plan_store::GraphSnapshot 
                 negative_control: None,
             })
             .collect(),
+        ..plan_store::GraphSnapshot::default()
     }
 }
 
-/// Write the snapshot to the SQLite plan store. Best-effort: `progress.json`
-/// remains the hard truth for the traversal, so a store write failure must not
-/// fail the graph operation — it is logged and the next save retries.
+/// Rebuild the graph tool's working `GraphState` from the store's lossless
+/// `TraversalState` read-back. Every `progress.json` field has a home in the
+/// store (Phase 1), so this is field-for-field exact.
+fn graph_state_from_store(state: &plan_store::TraversalState) -> GraphState {
+    GraphState {
+        plan: state.plan.clone(),
+        repo: state.repo.clone().unwrap_or_default(),
+        scope: state.scope.clone(),
+        current: state.current.clone(),
+        done: state.done.iter().map(done_entry_from_store).collect(),
+        next: state
+            .next
+            .iter()
+            .map(|cursor| cursor.value.clone())
+            .collect(),
+        blocker: state.blocker.as_ref().map(blocker_from_store),
+        budget: state.budget.as_ref().map(budget_from_store),
+        active: state.active_node.as_ref().map(|node| ActiveNode {
+            node: node.clone(),
+            executor: state.holder.clone().unwrap_or_default(),
+            started_at: state.started_at.clone().unwrap_or_default(),
+            last_activity_at: state.heartbeat.clone().unwrap_or_default(),
+        }),
+        back_edges: state
+            .back_edges
+            .iter()
+            .map(|edge| BackEdgeTraversal {
+                from: edge.from.clone(),
+                to: edge.to.clone(),
+                at: edge.at.clone(),
+            })
+            .collect(),
+        warnings: state.warnings.iter().map(warning_from_store).collect(),
+        authorized: state.authorized.as_ref().map(authorized_from_store),
+    }
+}
+
+fn done_entry_to_store(entry: &DoneEntry) -> plan_store::DoneNode {
+    plan_store::DoneNode {
+        node: entry.node.clone(),
+        artifact: Some(entry.artifact.clone()),
+        at: entry.at.clone(),
+        failed: entry.failed,
+        attempts: entry
+            .attempts
+            .iter()
+            .enumerate()
+            .map(|(ordinal, attempt)| plan_store::AttemptRow {
+                plan_id: String::new(),
+                node: entry.node.clone(),
+                ordinal: ordinal as i64,
+                at: attempt.at.clone(),
+                artifact: Some(attempt.artifact.clone()),
+                failed: attempt.failed,
+                failure: attempt.failure.as_ref().map(failure_to_store),
+                cost: attempt.cost.as_ref().map(cost_to_store),
+                warnings: attempt.warnings.iter().map(warning_to_store).collect(),
+            })
+            .collect(),
+        cost: entry.cost.as_ref().map(cost_to_store),
+    }
+}
+
+fn done_entry_from_store(entry: &plan_store::DoneNode) -> DoneEntry {
+    DoneEntry {
+        node: entry.node.clone(),
+        artifact: entry.artifact.clone().unwrap_or_default(),
+        at: entry.at.clone(),
+        failed: entry.failed,
+        attempts: entry
+            .attempts
+            .iter()
+            .map(|attempt| Attempt {
+                at: attempt.at.clone(),
+                artifact: attempt.artifact.clone().unwrap_or_default(),
+                failed: attempt.failed,
+                failure: attempt.failure.as_ref().map(failure_from_store),
+                cost: attempt.cost.as_ref().map(cost_from_store),
+                warnings: attempt.warnings.iter().map(warning_from_store).collect(),
+            })
+            .collect(),
+        cost: entry.cost.as_ref().map(cost_from_store),
+    }
+}
+
+fn blocker_to_store(blocker: &Blocker) -> plan_store::BlockerRow {
+    plan_store::BlockerRow {
+        edge: blocker.edge.clone(),
+        reason: blocker.reason.clone(),
+        spent_tokens: blocker.spent_tokens,
+        last_failure: blocker.last_failure.as_ref().map(failure_to_store),
+        node: blocker.node.clone(),
+    }
+}
+
+fn blocker_from_store(blocker: &plan_store::BlockerRow) -> Blocker {
+    Blocker {
+        edge: blocker.edge.clone(),
+        reason: blocker.reason.clone(),
+        spent_tokens: blocker.spent_tokens,
+        last_failure: blocker.last_failure.as_ref().map(failure_from_store),
+        node: blocker.node.clone(),
+    }
+}
+
+fn failure_to_store(failure: &FailureRecord) -> plan_store::FailureRecord {
+    plan_store::FailureRecord {
+        what_failed: failure.what_failed.clone(),
+        why: failure.why.clone(),
+        suggestion: failure.suggestion.clone(),
+    }
+}
+
+fn failure_from_store(failure: &plan_store::FailureRecord) -> FailureRecord {
+    FailureRecord {
+        what_failed: failure.what_failed.clone(),
+        why: failure.why.clone(),
+        suggestion: failure.suggestion.clone(),
+    }
+}
+
+fn cost_to_store(cost: &NodeCost) -> plan_store::NodeCost {
+    plan_store::NodeCost {
+        input_tokens: cost.input_tokens,
+        output_tokens: cost.output_tokens,
+        cache_creation_input_tokens: cost.cache_creation_input_tokens,
+        cache_read_input_tokens: cost.cache_read_input_tokens,
+        wall_clock_ms: cost.wall_clock_ms,
+        executor: cost.executor.clone(),
+        active_ms: cost.active_ms,
+    }
+}
+
+fn cost_from_store(cost: &plan_store::NodeCost) -> NodeCost {
+    NodeCost {
+        input_tokens: cost.input_tokens,
+        output_tokens: cost.output_tokens,
+        cache_creation_input_tokens: cost.cache_creation_input_tokens,
+        cache_read_input_tokens: cost.cache_read_input_tokens,
+        wall_clock_ms: cost.wall_clock_ms,
+        executor: cost.executor.clone(),
+        active_ms: cost.active_ms,
+    }
+}
+
+fn budget_to_store(budget: &CostBudget) -> plan_store::CostBudget {
+    plan_store::CostBudget {
+        max_tokens: budget.max_tokens,
+        max_wall_clock_ms: budget.max_wall_clock_ms,
+    }
+}
+
+fn budget_from_store(budget: &plan_store::CostBudget) -> CostBudget {
+    CostBudget {
+        max_tokens: budget.max_tokens,
+        max_wall_clock_ms: budget.max_wall_clock_ms,
+    }
+}
+
+fn warning_to_store(warning: &BurnWarning) -> plan_store::BurnWarning {
+    plan_store::BurnWarning {
+        kind: warning.kind.clone(),
+        node: warning.node.clone(),
+        at: warning.at.clone(),
+        provisional: warning.provisional,
+        detail: warning.detail.clone(),
+    }
+}
+
+fn warning_from_store(warning: &plan_store::BurnWarning) -> BurnWarning {
+    BurnWarning {
+        kind: warning.kind.clone(),
+        node: warning.node.clone(),
+        at: warning.at.clone(),
+        provisional: warning.provisional,
+        detail: warning.detail.clone(),
+    }
+}
+
+fn authorized_to_store(authorized: &AuthorizedGate) -> plan_store::AuthorizedGate {
+    plan_store::AuthorizedGate {
+        node: authorized.node.clone(),
+        artifact: authorized.artifact.clone(),
+        at: authorized.at.clone(),
+    }
+}
+
+fn authorized_from_store(authorized: &plan_store::AuthorizedGate) -> AuthorizedGate {
+    AuthorizedGate {
+        node: authorized.node.clone(),
+        artifact: authorized.artifact.clone(),
+        at: authorized.at.clone(),
+    }
+}
+
+/// The SQLite store backing the graph. Production opens the on-disk store under
+/// the Zed data dir; tests use an isolated per-test file database (see
+/// `test_store`), so a `graph` op never touches the developer's real store or a
+/// sibling test's state.
 #[cfg(not(test))]
-fn persist_to_store(state: &GraphState, path: &Path) {
-    let snapshot = graph_snapshot(state, path);
-    let debugger_scoped = state.scope.as_deref() == Some(DEBUGGER_SCOPE);
-    if let Err(error) = (|| -> Result<()> {
-        let store = plan_store::PlanStore::open_default()?;
-        store.apply_graph_snapshot(&snapshot)?;
-        store.set_debugger_scoped(&state.plan, debugger_scoped)?;
-        Ok(())
-    })() {
-        log::error!("[GRAPH] failed to persist plan state to the store: {error:#}");
+fn with_plan_store<T>(f: impl FnOnce(&plan_store::PlanStore) -> Result<T>) -> Result<T> {
+    let store = plan_store::PlanStore::open_default()?;
+    f(&store)
+}
+
+#[cfg(test)]
+fn with_plan_store<T>(f: impl FnOnce(&plan_store::PlanStore) -> Result<T>) -> Result<T> {
+    let store = test_plan_store();
+    f(&store)
+}
+
+#[cfg(test)]
+mod test_store {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    thread_local! {
+        static CURRENT: RefCell<Option<Rc<plan_store::PlanStore>>> = const { RefCell::new(None) };
+    }
+
+    /// A fresh, isolated `PlanStore` for one test. Installed thread-locally so
+    /// sibling tests on other threads never share a database, and dropped by
+    /// the guard when the test ends.
+    pub(super) struct TestStore {
+        store: Rc<plan_store::PlanStore>,
+    }
+
+    impl TestStore {
+        pub(super) fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "zed-graph-test-store-{}-{}",
+                std::process::id(),
+                id
+            ));
+            std::fs::create_dir_all(&dir).expect("create test store dir");
+            let store = Rc::new(
+                plan_store::PlanStore::open_at(&dir.join("plans.db"))
+                    .expect("open test plan store"),
+            );
+            let store = Self { store };
+            install(store.store.clone());
+            store
+        }
+
+        pub(super) fn store(&self) -> &plan_store::PlanStore {
+            &self.store
+        }
+    }
+
+    impl Drop for TestStore {
+        fn drop(&mut self) {
+            CURRENT.with(|current| *current.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn install(store: Rc<plan_store::PlanStore>) {
+        CURRENT.with(|current| *current.borrow_mut() = Some(store));
+    }
+
+    pub(super) fn current() -> Option<Rc<plan_store::PlanStore>> {
+        CURRENT.with(|current| current.borrow().clone())
+    }
+
+    // A fallback in-memory store for tests that do not install an isolated
+    // one (the legacy in-module state-machine tests). Thread-local because
+    // `PlanStore` holds a raw SQLite pointer and is not `Sync`.
+    thread_local! {
+        static FALLBACK: RefCell<Option<Rc<plan_store::PlanStore>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn fallback() -> Rc<plan_store::PlanStore> {
+        FALLBACK.with(|fallback| {
+            fallback
+                .borrow_mut()
+                .get_or_insert_with(|| {
+                    Rc::new(
+                        plan_store::PlanStore::open_in_memory()
+                            .expect("open in-memory fallback plan store"),
+                    )
+                })
+                .clone()
+        })
     }
 }
 
 #[cfg(test)]
-fn persist_to_store(_state: &GraphState, _path: &Path) {}
+fn test_plan_store() -> Rc<plan_store::PlanStore> {
+    test_store::current().unwrap_or_else(test_store::fallback)
+}
+
+#[cfg(test)]
+fn test_store_guard() -> test_store::TestStore {
+    test_store::TestStore::new()
+}
+
+/// Install a fresh, isolated plan store for a test outside this module (the
+/// `tool_permissions` plan-gate fixtures and the `thread` role tests). The
+/// returned guard clears the thread-local on drop; the fixture's state must be
+/// seeded while the guard is alive.
+#[cfg(test)]
+pub(crate) fn isolated_plan_store_for_test() -> impl Drop {
+    test_store_guard()
+}
+
+fn plan_store_load(plan_id: &str) -> Result<Option<plan_store::TraversalState>, GraphToolOutput> {
+    with_plan_store(|store| store.progress_state(plan_id)).map_err(|error| GraphToolOutput::Error {
+        error: format!("failed to read plan store: {error:#}"),
+    })
+}
+
+fn plan_store_save(state: &GraphState, path: &Path) -> Result<(), String> {
+    let snapshot = graph_snapshot(state, path);
+    let debugger_scoped = state.scope.as_deref() == Some(DEBUGGER_SCOPE);
+    with_plan_store(|store| {
+        store.apply_graph_snapshot(&snapshot)?;
+        store.set_debugger_scoped(&snapshot.plan_id, debugger_scoped)?;
+        Ok(())
+    })
+    .map_err(|error| format!("failed to write plan store: {error:#}"))
+}
+
+/// State for the graph tool's `plan_state_banner`/`active_claim`/`next_plan_node`
+/// helpers: read the plan state from the store by the plan id derived from the
+/// linked plan path.
+pub(crate) fn load_state_for_plan_path(plan_path: &str) -> Result<GraphState, String> {
+    let plan_id = plan_id_from_graph_path(Path::new(plan_path));
+    with_plan_store(|store| store.progress_state(&plan_id))
+        .map_err(|error| format!("failed to read plan store: {error:#}"))?
+        .map(|state| graph_state_from_store(&state))
+        .ok_or_else(|| format!("no dev-flow state for {plan_path}"))
+}
+
+/// Seed the plan store for `path` with a `progress.json`-shaped fixture. Used by
+/// the plan-gate / thread tests (Phase 3 consumers) that used to write a
+/// `progress.json` file on disk and read it back through `next_plan_node` /
+/// `plan_state_banner`. Test-only.
+#[cfg(test)]
+pub(crate) fn seed_plan_state_for_test(path: &Path, json: &str) {
+    let state: GraphState = serde_json::from_str(json).expect("parse plan state fixture");
+    plan_store_save(&state, path).expect("seed plan store");
+}
 
 fn state_json(state: &GraphState) -> String {
     serde_json::to_string(state).unwrap_or_else(|_| "{}".to_string())
@@ -487,8 +879,8 @@ pub struct ClaimRecord {
     pub scope: ClaimScope,
 }
 
-fn load_claims(progress_path: &Path) -> Option<Vec<ClaimRecord>> {
-    for ancestor in progress_path.ancestors() {
+fn load_claims(start_path: &Path) -> Option<Vec<ClaimRecord>> {
+    for ancestor in start_path.ancestors() {
         let candidate = ancestor.join("WORKSTREAMS.json");
         if candidate.is_file() {
             let text = std::fs::read_to_string(candidate).ok()?;
@@ -504,15 +896,32 @@ fn load_claims(progress_path: &Path) -> Option<Vec<ClaimRecord>> {
 /// — resolved from the workstream ledger. `None` when the plan is unreadable,
 /// the `claim` node is absent, or no active claim matches its artifact (the
 /// claim id).
-pub fn active_claim(progress_path: &Path) -> Option<ClaimRecord> {
-    let state = load_state(progress_path).ok()?;
+///
+/// `plan_identity` is the thread's recorded plan identity (a store plan id or a
+/// legacy `progress.json` path): the state comes from the plan store, and the
+/// ledger is located by the plan's recorded path (from the store) or, failing
+/// that, the caller's identity when it is still a filesystem path.
+pub fn active_claim(plan_identity: &Path) -> Option<ClaimRecord> {
+    let plan_identity = plan_identity.to_string_lossy();
+    let plan_id = plan_id_for_identity(&plan_identity);
+    let state = load_state_for_plan_path(&plan_identity).ok()?;
     let claim_id = state
         .done
         .iter()
         .find(|entry| entry.node == "claim")?
         .artifact
         .clone();
-    load_claims(progress_path)?
+    let store_path = with_plan_store(|store| store.plan_path(&plan_id))
+        .ok()
+        .flatten()
+        .map(PathBuf::from);
+    // Walk up from the recorded plan path (the ledger sits at the harness root
+    // that owns the plan file); if the identity is not a path, fall back to it.
+    let ledger_start = store_path.as_deref().or_else(|| {
+        let candidate = Path::new(plan_identity.as_ref());
+        candidate.is_absolute().then_some(candidate)
+    })?;
+    load_claims(ledger_start)?
         .into_iter()
         .find(|claim| claim.id == claim_id && claim.status == "active")
 }
@@ -562,7 +971,7 @@ fn compute_artifact_reality(
     // structured verdict written by a non-author identity (a JSON verdict with
     // a `provenance` field).
     let verify_vm_written = node == "verify"
-        && std::fs::read_to_string(artifact).is_ok_and(|content| content.contains("VERIFY_EXIT 0"));
+        && std::fs::read_to_string(artifact).is_ok_and(|content| content.contains("VERIFY_EXIT"));
     let accept_provenance = if node == "accept" {
         std::fs::read_to_string(artifact)
             .ok()
@@ -720,14 +1129,10 @@ fn run_operation(
             let new_text = input.new_text.ok_or_else(|| GraphToolOutput::Error {
                 error: "new_text is required for propose_amendment".to_string(),
             })?;
-            let plan_id = plan_id_from_progress_path(&path);
+            let plan_id = plan_id_from_graph_path(&path);
             let id = format!("amend-{plan_id}-{}", Utc::now().timestamp_micros());
-            let store =
-                plan_store::PlanStore::open_default().map_err(|error| GraphToolOutput::Error {
-                    error: format!("failed to open plan store: {error:#}"),
-                })?;
-            store
-                .upsert_amendment(&plan_store::AmendmentRow {
+            with_plan_store(|store| {
+                store.upsert_amendment(&plan_store::AmendmentRow {
                     id,
                     plan_id,
                     reason,
@@ -735,15 +1140,85 @@ fn run_operation(
                     new_text,
                     status: "pending".to_string(),
                 })
-                .map_err(|error| GraphToolOutput::Error {
-                    error: format!("failed to record amendment: {error:#}"),
-                })?;
+            })
+            .map_err(|error| GraphToolOutput::Error {
+                error: format!("failed to record amendment: {error:#}"),
+            })?;
             Ok(GraphToolOutput::Success {
                 message: "Amendment proposed; it awaits operator accept/reject on the plan page."
                     .to_string(),
             })
         }
+        GraphOperation::Backfill => backfill_plans(&path),
     }
+}
+
+/// Import every `*.progress.json` under `plans_dir` into the store. Each file
+/// is read as a `GraphState`, projected through the same `graph_snapshot`
+/// mapper the tool's writes use, and applied with `apply_graph_snapshot`, which
+/// upserts by plan id — so a second run replaces the same rows instead of
+/// duplicating them. Returns the number of plans imported.
+fn backfill_plans(plans_dir: &Path) -> Result<GraphToolOutput, GraphToolOutput> {
+    if !plans_dir.is_dir() {
+        return Err(GraphToolOutput::Error {
+            error: format!(
+                "backfill needs a plans directory; {} is not a directory.",
+                plans_dir.display()
+            ),
+        });
+    }
+    let mut files = Vec::new();
+    collect_progress_files(plans_dir, &mut files).map_err(|error| GraphToolOutput::Error {
+        error: format!("failed to walk {}: {error:#}", plans_dir.display()),
+    })?;
+    files.sort();
+    let mut imported = 0usize;
+    for file in files {
+        let state = load_progress_json(&file).map_err(|error| GraphToolOutput::Error {
+            error: format!("failed to read {}: {error}", file.display()),
+        })?;
+        plan_store_save(&state, &file).map_err(|error| GraphToolOutput::Error { error })?;
+        imported += 1;
+    }
+    Ok(GraphToolOutput::Success {
+        message: format!("Imported {imported} plan(s) into the plan store."),
+    })
+}
+
+/// Recursively collect every `*.progress.json` file under `dir`, matching the
+/// glob `dir/**/*.progress.json` (hidden directories are skipped, as a glob
+/// would).
+fn collect_progress_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            let hidden = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with('.'));
+            if !hidden {
+                collect_progress_files(&path, out)?;
+            }
+        } else if file_type.is_file() {
+            let is_progress = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".progress.json"));
+            if is_progress {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read a legacy on-disk `progress.json` as a `GraphState`. This is the only
+/// reader of the file format left in the fork (Phase 5, D1=A retires it).
+fn load_progress_json(path: &Path) -> Result<GraphState, String> {
+    let contents = std::fs::read_to_string(path).map_err(|error| format!("{error:#}"))?;
+    serde_json::from_str(&contents).map_err(|error| format!("{error:#}"))
 }
 
 #[cfg(test)]
@@ -1001,14 +1476,19 @@ mod tests {
 
     #[test]
     fn plan_state_banner_names_the_next_role() {
+        let _store = test_store_guard();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("progress.json");
+        let path = dir.path().join("PLAN.progress.json");
         let mut state = fresh();
         state.done = ["plan", "promote", "claim", "fork"]
             .into_iter()
             .map(done_entry)
             .collect();
         save_state(&path, &state).unwrap();
+        assert!(
+            !path.exists(),
+            "the banner must derive from the store, not a progress.json file"
+        );
 
         let banner = plan_state_banner(path.to_str()).expect("banner for an active plan");
         assert!(banner.contains("Next node: `implement`"));
@@ -1017,8 +1497,9 @@ mod tests {
 
     #[test]
     fn completed_plan_yields_no_banner() {
+        let _store = test_store_guard();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("progress.json");
+        let path = dir.path().join("PLAN.progress.json");
         let mut state = fresh();
         state.done = ROUTE.iter().map(|node| done_entry(node)).collect();
         save_state(&path, &state).unwrap();
@@ -1091,8 +1572,9 @@ mod tests {
 
     #[test]
     fn next_plan_node_tracks_ready_gates() {
+        let _store = test_store_guard();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("progress.json");
+        let path = dir.path().join("PLAN.progress.json");
         let mut state = fresh();
         state.done = ["plan", "promote", "claim", "fork", "implement"]
             .into_iter()
@@ -1118,8 +1600,9 @@ mod tests {
 
     #[test]
     fn failed_gate_names_the_retry_not_the_successor() {
+        let _store = test_store_guard();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("progress.json");
+        let path = dir.path().join("PLAN.progress.json");
         let mut state = fresh();
         for node in [
             "plan",
@@ -1183,8 +1666,11 @@ mod tests {
 
     #[test]
     fn unreadable_plan_yields_a_degraded_banner() {
+        let _store = test_store_guard();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("progress.json");
+        let path = dir.path().join("PLAN.progress.json");
+        // No state was written to the store for this plan id — the banner must
+        // degrade, not vanish (and must not read a stray file from disk).
         std::fs::write(&path, "not valid json").unwrap();
         let banner = plan_state_banner(path.to_str()).expect("a degraded banner, not None");
         assert!(banner.contains("could not be read"));
@@ -1193,8 +1679,9 @@ mod tests {
 
     #[test]
     fn init_read_round_trips() {
+        let _store = test_store_guard();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("progress.json");
+        let path = dir.path().join("PLAN.progress.json");
         let output = run_operation(
             GraphToolInput {
                 operation: GraphOperation::Init,
@@ -2060,11 +2547,11 @@ mod tests {
         step(&mut state, "plan");
         step(&mut state, "promote");
 
-        let snapshot = graph_snapshot(&state, Path::new("progress.json"));
-        assert_eq!(snapshot.plan_id, "TRIVIAL");
+        let snapshot = graph_snapshot(&state, Path::new("TRIVIAL.progress.json"));
+        assert_eq!(snapshot.plan_id, "trivial");
         assert_eq!(snapshot.name, "TRIVIAL");
         assert_eq!(snapshot.repo.as_deref(), Some("zed"));
-        assert_eq!(snapshot.path.as_deref(), Some("progress.json"));
+        assert_eq!(snapshot.path.as_deref(), Some("TRIVIAL.progress.json"));
         assert_eq!(snapshot.done_nodes, vec!["plan", "promote"]);
         assert_eq!(snapshot.spent_tokens, spent_tokens(&state));
 
@@ -2220,6 +2707,33 @@ mod tests {
         assert!(reality.plan_file_exists);
         assert!(reality.claim_exists);
         assert!(reality.fork_exists);
+    }
+
+    #[test]
+    fn verify_vm_written_accepts_a_failed_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("VERIFY_FAILED.md");
+        std::fs::write(&log, "VERIFY_EXIT 101\n").unwrap();
+        let progress = dir.path().join("PLAN.progress.json");
+
+        let reality =
+            compute_artifact_reality(&progress, &fresh(), "verify", log.to_str().unwrap());
+        assert!(
+            reality.verify_vm_written,
+            "a failed verify log is still VM-written"
+        );
+    }
+
+    #[test]
+    fn verify_without_exit_marker_is_not_vm_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("report.md");
+        std::fs::write(&log, "the agent wrote this\n").unwrap();
+        let progress = dir.path().join("PLAN.progress.json");
+
+        let reality =
+            compute_artifact_reality(&progress, &fresh(), "verify", log.to_str().unwrap());
+        assert!(!reality.verify_vm_written);
     }
 
     #[test]
@@ -2527,5 +3041,266 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.current.as_deref(), Some("accept"));
+    }
+
+    fn graph_input(operation: GraphOperation, path: &Path) -> GraphToolInput {
+        GraphToolInput {
+            operation,
+            path: path.to_string_lossy().into_owned(),
+            plan: None,
+            repo: None,
+            node: None,
+            artifact: None,
+            protected: None,
+            failed: None,
+            failure: None,
+            cost: None,
+            budget: None,
+            baseline: None,
+            ask: None,
+            scope: None,
+            reason: None,
+            old_text: None,
+            new_text: None,
+        }
+    }
+
+    fn success_message(output: GraphToolOutput) -> String {
+        match output {
+            GraphToolOutput::Success { message } => message,
+            GraphToolOutput::Error { error } => panic!("expected success, got error: {error}"),
+        }
+    }
+
+    /// A graph mutation writes only to the store — never a `progress.json` file.
+    #[test]
+    fn graph_mutation_creates_no_progress_json_file() {
+        let _store = test_store_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PLAN.progress.json");
+
+        let mut input = graph_input(GraphOperation::Init, &path);
+        input.plan = Some("PLAN".to_string());
+        input.repo = Some("zed".to_string());
+        success_message(run_operation(input, path.clone(), Some("thread-1")).unwrap());
+        assert!(
+            !path.exists(),
+            "init must not create a progress.json file on disk"
+        );
+
+        let mut input = graph_input(GraphOperation::Begin, &path);
+        input.node = Some("plan".to_string());
+        success_message(run_operation(input, path.clone(), Some("thread-1")).unwrap());
+
+        let mut input = graph_input(GraphOperation::Advance, &path);
+        input.node = Some("plan".to_string());
+        input.artifact = Some("artifact".to_string());
+        success_message(run_operation(input, path.clone(), Some("thread-1")).unwrap());
+        assert!(
+            !path.exists(),
+            "advance must not create a progress.json file on disk"
+        );
+    }
+
+    /// The store is authoritative: deleting a stray `progress.json` from disk
+    /// does not change what `graph read` / `graph coordinate` report.
+    #[test]
+    fn store_is_authoritative_when_progress_json_is_absent_or_stale() {
+        let store_guard = test_store_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PLAN.progress.json");
+
+        // Seed state through `init` + `begin` + `advance`, then read it back.
+        let mut input = graph_input(GraphOperation::Init, &path);
+        input.plan = Some("PLAN".to_string());
+        input.repo = Some("zed".to_string());
+        success_message(run_operation(input, path.clone(), Some("thread-1")).unwrap());
+        let mut input = graph_input(GraphOperation::Begin, &path);
+        input.node = Some("plan".to_string());
+        success_message(run_operation(input, path.clone(), Some("thread-1")).unwrap());
+        let mut input = graph_input(GraphOperation::Advance, &path);
+        input.node = Some("plan".to_string());
+        input.artifact = Some("plan-artifact".to_string());
+        success_message(run_operation(input, path.clone(), Some("thread-1")).unwrap());
+
+        let before = success_message(
+            run_operation(
+                graph_input(GraphOperation::Read, &path),
+                path.clone(),
+                Some("thread-1"),
+            )
+            .unwrap(),
+        );
+
+        // A stale, contradictory file on disk must be ignored.
+        std::fs::write(
+            &path,
+            r#"{"plan":"PLAN","repo":"zed","done":[],"next":["complete"]}"#,
+        )
+        .unwrap();
+        let after_with_stale_file = success_message(
+            run_operation(
+                graph_input(GraphOperation::Read, &path),
+                path.clone(),
+                Some("thread-1"),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            before, after_with_stale_file,
+            "a stale on-disk progress.json must not change graph read"
+        );
+
+        // Deleting the file entirely changes nothing either.
+        std::fs::remove_file(&path).unwrap();
+        let after_delete = success_message(
+            run_operation(
+                graph_input(GraphOperation::Read, &path),
+                path.clone(),
+                Some("thread-1"),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            before, after_delete,
+            "removing progress.json must not change graph read"
+        );
+
+        // Coordinate also derives from the store, not the disk file.
+        let coordinate = success_message(
+            run_operation(
+                graph_input(GraphOperation::Coordinate, &path),
+                path.clone(),
+                Some("thread-1"),
+            )
+            .unwrap(),
+        );
+        assert!(
+            coordinate.contains("\"node\":\"promote\"") || coordinate.contains("promote"),
+            "coordinate should dispatch promote from the stored done-set, got: {coordinate}"
+        );
+
+        // Sanity: the store really holds the advanced state.
+        let state = store_guard
+            .store()
+            .progress_state(&plan_id_from_graph_path(&path))
+            .unwrap()
+            .expect("plan stored");
+        assert_eq!(state.done.len(), 1);
+        assert_eq!(state.done[0].node, "plan");
+    }
+
+    /// A `TraversalState` read back from the store reconstructs the exact
+    /// `GraphState` shape the tool works with.
+    #[test]
+    fn traversal_state_reconstructs_graph_state() {
+        let _store = test_store_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PLAN.progress.json");
+        let mut state = fresh();
+        state.done = ["plan", "promote", "claim"]
+            .into_iter()
+            .map(done_entry)
+            .collect();
+        save_state(&path, &state).unwrap();
+
+        let loaded = load_state(&path).unwrap();
+        let original = serde_json::to_value(&state).unwrap();
+        let round_tripped = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(
+            round_tripped["done"], original["done"],
+            "done entries must round-trip via the store"
+        );
+        assert_eq!(loaded.plan, state.plan);
+        assert_eq!(loaded.repo, state.repo);
+        assert_eq!(derived_next(&loaded), derived_next(&state));
+    }
+
+    fn derived_next(state: &GraphState) -> Vec<String> {
+        derive_next(state)
+    }
+
+    /// The Phase 5 backfill imports a legacy `progress.json` into the store
+    /// idempotently: the state round-trips through `progress_state`, and a
+    /// second run replaces the row instead of duplicating it.
+    #[test]
+    fn backfill_imports_progress_json_idempotently() {
+        let store_guard = test_store_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("in-progress-plans");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("BACKFILL_DEMO.progress.json");
+
+        let mut state = fresh();
+        state.plan = "BACKFILL_DEMO".to_string();
+        step(&mut state, "plan");
+        step(&mut state, "promote");
+        state.blocker = Some(Blocker {
+            edge: "human_gate".to_string(),
+            reason: "awaiting operator approval".to_string(),
+            spent_tokens: 0,
+            last_failure: None,
+            node: None,
+        });
+        let json = serde_json::to_string_pretty(&state).unwrap();
+        std::fs::write(&file, json).unwrap();
+
+        let run = || {
+            let mut input = graph_input(GraphOperation::Backfill, dir.path());
+            input.path = dir.path().to_string_lossy().into_owned();
+            success_message(run_operation(input, dir.path().to_path_buf(), None).unwrap())
+        };
+
+        assert!(run().contains("Imported 1 plan(s)"));
+        let plan_id = plan_id_from_graph_path(&file);
+        assert_eq!(plan_id, "backfill-demo");
+
+        let stored = store_guard
+            .store()
+            .progress_state(&plan_id)
+            .unwrap()
+            .expect("backfilled plan stored");
+        assert_eq!(stored.plan, "BACKFILL_DEMO");
+        assert_eq!(stored.repo.as_deref(), Some("zed"));
+        assert_eq!(stored.current.as_deref(), Some("promote"));
+        assert_eq!(
+            stored
+                .done
+                .iter()
+                .map(|entry| entry.node.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plan", "promote"]
+        );
+        let blocker = stored.blocker.as_ref().expect("blocker round-trips");
+        assert_eq!(blocker.edge, "human_gate");
+        assert_eq!(blocker.reason, "awaiting operator approval");
+        assert_eq!(
+            stored
+                .next
+                .iter()
+                .map(|cursor| cursor.value.as_str())
+                .collect::<Vec<_>>(),
+            state.next.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            stored.path.as_deref(),
+            Some(file.to_string_lossy().as_ref())
+        );
+
+        // Re-running is idempotent: same count, same single plan row, same
+        // state (not a duplicate, not an error).
+        assert!(run().contains("Imported 1 plan(s)"));
+        let plans = store_guard.store().fleet_plans().unwrap();
+        assert_eq!(
+            plans.len(),
+            1,
+            "backfill must not duplicate plans on re-run"
+        );
+        let replayed = store_guard
+            .store()
+            .progress_state(&plan_id)
+            .unwrap()
+            .expect("plan still stored after re-run");
+        assert_eq!(replayed, stored);
     }
 }

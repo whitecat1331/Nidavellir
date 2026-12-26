@@ -537,8 +537,8 @@ fn in_claim_scope(relative: &str, scope: &crate::ClaimScope) -> bool {
 /// Phase 7 — the branch + claim-scoped half of the gate. At `implement`, a
 /// gated-repo edit must be on the claim's own `wip/<slug>` branch and inside its
 /// declared scope; otherwise it is refused.
-fn branch_scope_denial(plan_path: &str, target: &str) -> Option<ToolPermissionDecision> {
-    let claim = crate::active_claim(Path::new(plan_path))?;
+fn branch_scope_denial(plan_identity: &str, target: &str) -> Option<ToolPermissionDecision> {
+    let claim = crate::active_claim(Path::new(plan_identity))?;
     let claim_branch = claim.branch.as_deref()?;
     let toplevel = git_toplevel(Path::new(target))?;
     let head = git_head_branch(toplevel)?;
@@ -549,7 +549,11 @@ fn branch_scope_denial(plan_path: &str, target: &str) -> Option<ToolPermissionDe
         )));
     }
     let relative = Path::new(target).strip_prefix(toplevel).ok()?;
-    let relative = relative.to_string_lossy();
+    let relative = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
     if !in_claim_scope(&relative, &claim.scope) {
         return Some(ToolPermissionDecision::Deny(format!(
             "`{relative}` is outside the claim's declared scope; narrow the edit or re-declare \
@@ -565,14 +569,19 @@ fn branch_scope_denial(plan_path: &str, target: &str) -> Option<ToolPermissionDe
 /// source is `implement`. Returns `Some(Deny(..))` to block and `None` to fall
 /// through to the normal rule.
 ///
+/// `plan_identity` is the thread's recorded plan identity — a store plan id or
+/// a legacy `progress.json` path. It is resolved to the store's plan id and the
+/// next node is read from the plan store (the shared read path with
+/// `graph_tool`); no `progress.json` file is consulted.
+///
 /// Kill switch (D3): `ZED_PLAN_GATE=off` disables the gate.
 pub fn plan_gate(
     tool_name: &str,
     kind: acp::ToolKind,
     inputs: &[String],
-    plan_path: Option<&str>,
+    plan_identity: Option<&str>,
 ) -> Option<ToolPermissionDecision> {
-    let plan_path = plan_path?;
+    let plan_identity = plan_identity?;
     if matches!(std::env::var("ZED_PLAN_GATE"), Ok(value) if value.eq_ignore_ascii_case("off")) {
         return None;
     }
@@ -589,14 +598,14 @@ pub fn plan_gate(
     {
         if let (Some(target_root), Some(plan_root)) = (
             git_toplevel(Path::new(target)),
-            git_toplevel(Path::new(plan_path)),
+            git_toplevel(Path::new(plan_identity)),
         ) {
             if target_root == plan_root {
                 return None;
             }
         }
     }
-    let next = crate::next_plan_node(plan_path)?;
+    let next = crate::next_plan_node(plan_identity)?;
     // Source/git mutations are frozen while a non-implement node is ready,
     // except at the `merge`/`release` human gates, where the git merge/push
     // into the protected ref is the node's action and the human's out-of-band
@@ -613,7 +622,7 @@ pub fn plan_gate(
         .first()
         .filter(|value| !value.starts_with("operation:"))
     {
-        if let Some(denial) = branch_scope_denial(plan_path, target) {
+        if let Some(denial) = branch_scope_denial(plan_identity, target) {
             return Some(denial);
         }
     }
@@ -2675,12 +2684,13 @@ mod tests {
             "next": ["verify"],
             "blocker": null
         }"#;
-        std::fs::write(&plan, state).unwrap();
+        crate::seed_plan_state_for_test(&plan, state);
         plan.to_string_lossy().into_owned()
     }
 
     #[test]
     fn plan_gate_allows_edits_in_the_plan_worktree() {
+        let _store = crate::isolated_plan_store_for_test();
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at_verify_progress(worktree.path());
         let target = worktree
@@ -2692,8 +2702,50 @@ mod tests {
         assert!(plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)).is_none());
     }
 
+    /// The Layer-2 gate derives from the plan store: with no `progress.json`
+    /// file anywhere on disk (the Phase 2 fixture only seeds the store), the
+    /// gate still denies a mutation at a non-implement node and allows one at
+    /// `implement`. Falsifying condition for Phase 3: a gate that needed a
+    /// `progress.json` file on disk would fall through (or deny wrongly).
+    #[test]
+    fn plan_gate_works_without_a_progress_json_file_on_disk() {
+        let _store = crate::isolated_plan_store_for_test();
+        let plan_worktree = tempfile::tempdir().unwrap();
+        let code_worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
+        let target = code_worktree.path().join("src").join("main.rs");
+        let inputs = vec![target.to_string_lossy().into_owned()];
+
+        // Next = verify (not implement): the edit is denied.
+        let plan_path = ready_at_verify_progress(plan_worktree.path());
+        assert!(
+            !plan_worktree
+                .path()
+                .join("plans")
+                .join("progress.json")
+                .exists(),
+            "the fixture must not create a progress.json file on disk"
+        );
+        assert!(matches!(
+            plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)),
+            Some(ToolPermissionDecision::Deny(_))
+        ));
+
+        // Next = implement: the edit is allowed, still with no file on disk.
+        let plan_path = ready_at(plan_worktree.path(), &["plan", "promote", "claim", "fork"]);
+        assert!(
+            !plan_worktree
+                .path()
+                .join("plans")
+                .join("progress.json")
+                .exists()
+        );
+        assert!(plan_gate("write_file", acp::ToolKind::Edit, &inputs, Some(&plan_path)).is_none());
+    }
+
     #[test]
     fn plan_gate_still_denies_edits_in_the_code_worktree() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         let code_worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
@@ -2709,6 +2761,7 @@ mod tests {
 
     #[test]
     fn plan_gate_still_denies_git_operations() {
+        let _store = crate::isolated_plan_store_for_test();
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at_verify_progress(worktree.path());
         let inputs = vec!["operation:commit protected:false".to_string()];
@@ -2721,6 +2774,7 @@ mod tests {
 
     #[test]
     fn plan_gate_allows_merge_at_merge_node() {
+        let _store = crate::isolated_plan_store_for_test();
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at(
             worktree.path(),
@@ -2742,6 +2796,7 @@ mod tests {
 
     #[test]
     fn plan_gate_allows_wip_branch_push() {
+        let _store = crate::isolated_plan_store_for_test();
         let worktree = tempfile::tempdir().unwrap();
         let plan_path = ready_at_verify_progress(worktree.path());
         let inputs = vec!["operation:push ref:wip/graph-gate-push-fix protected:false".to_string()];
@@ -2764,12 +2819,13 @@ mod tests {
             r#"{{"plan": "GATE_FIXTURE", "repo": "zed", "done": [{}], "current": "", "next": [], "blocker": null}}"#,
             done_json.join(",")
         );
-        std::fs::write(&plan, state).unwrap();
+        crate::seed_plan_state_for_test(&plan, &state);
         plan.to_string_lossy().into_owned()
     }
 
     #[test]
     fn edit_refused_before_implement() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         let code_worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
@@ -2785,6 +2841,7 @@ mod tests {
 
     #[test]
     fn edit_allowed_at_implement() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         let code_worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(code_worktree.path().join(".git")).unwrap();
@@ -2812,7 +2869,7 @@ mod tests {
             r#"{{"plan": "GATE_FIXTURE", "repo": "zed", "done": [{}], "current": "", "next": ["implement"], "blocker": null}}"#,
             done_json
         );
-        std::fs::write(&plan, state).unwrap();
+        crate::seed_plan_state_for_test(&plan, &state);
         plan.to_string_lossy().into_owned()
     }
 
@@ -2836,6 +2893,7 @@ mod tests {
 
     #[test]
     fn edit_refused_on_feature() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         write_claim_ledger(
             plan_worktree.path(),
@@ -2861,6 +2919,7 @@ mod tests {
 
     #[test]
     fn edit_refused_on_foreign_wip_branch() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         write_claim_ledger(
             plan_worktree.path(),
@@ -2886,6 +2945,7 @@ mod tests {
 
     #[test]
     fn edit_refused_outside_claim() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         write_claim_ledger(
             plan_worktree.path(),
@@ -2911,6 +2971,7 @@ mod tests {
 
     #[test]
     fn edit_allowed_on_own_wip_branch_within_claim() {
+        let _store = crate::isolated_plan_store_for_test();
         let plan_worktree = tempfile::tempdir().unwrap();
         write_claim_ledger(
             plan_worktree.path(),
@@ -2988,6 +3049,7 @@ mod tests {
 
     #[test]
     fn driver_delegation_gate_blocks_driver_terminal_on_delegate_only_nodes() {
+        let _store = crate::isolated_plan_store_for_test();
         let worktree = tempfile::tempdir().unwrap();
 
         // `terminal` is the driver's deterministic-action tool only on
