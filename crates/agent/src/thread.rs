@@ -1387,6 +1387,14 @@ enum CompletionError {
     Other(#[from] anyhow::Error),
 }
 
+/// The user-facing message when a turn stops because the thread is about to
+/// exceed its context budget (see `LanguageModel::max_context_budget`). Shared
+/// with the subagent stop path in `agent.rs` so both surfaces say the same
+/// thing.
+pub const CONTEXT_LIMIT_STOP_MESSAGE: &str = "The agent is nearing the end of its context window and has been \
+     stopped. You can prompt the thread again to have the agent wrap up \
+     or hand off its work.";
+
 pub enum ThreadModel {
     Ready(LanguageModel),
     Unresolved(SelectedModel),
@@ -2982,6 +2990,21 @@ impl Thread {
             })
     }
 
+    /// Whether the upcoming request would push the thread past its model's safe
+    /// context budget (input + reserved output). When true the turn must stop
+    /// with a handoff rather than send — the request would otherwise reach the
+    /// provider and be rejected (400/429) with no clean stop.
+    fn context_budget_exceeded(&self, request: &LanguageModelRequest) -> bool {
+        let Some(model) = self.model() else {
+            return false;
+        };
+        let reserved_output = model.max_output_tokens().unwrap_or(0);
+        let estimated_input = estimate_request_input_tokens(request);
+        estimated_input
+            .saturating_add(reserved_output)
+            > model.max_context_budget()
+    }
+
     pub(crate) fn subagent_partial_output(&self) -> String {
         subagent_partial_output_from_messages(&self.messages, self.pending_message.as_ref())
     }
@@ -3388,6 +3411,9 @@ impl Thread {
         let mut intent = CompletionIntent::UserPrompt;
         // Set when a refusal fallback occurs so subsequent iterations use the fallback model.
         let mut refusal_fallback_model: Option<LanguageModel> = None;
+        // Tracks whether the budget gate below already forced one compaction
+        // attempt this turn, so a failing forced compaction doesn't loop.
+        let mut forced_compaction_attempted = false;
         loop {
             match Self::perform_compaction_if_needed(
                 this,
@@ -3481,6 +3507,34 @@ impl Thread {
                 this.current_request_token_usage = TokenUsage::default();
                 anyhow::Ok((model, provider, request))
             })??;
+
+            // Phases 2-4: a request whose estimated input plus reserved output
+            // would exceed the model's safe budget must not be sent — the API
+            // would reject it (400/429) with no clean stop. Force one
+            // compaction below the ceiling; if that can't recover, emit a
+            // handoff and stop with the "nearing the context limit" message.
+            if this.read_with(cx, |this, _| this.context_budget_exceeded(&request))? {
+                if !forced_compaction_attempted {
+                    forced_compaction_attempted = true;
+                    match Self::perform_forced_compaction(
+                        this,
+                        event_stream,
+                        cancellation_rx.clone(),
+                        cx,
+                    )
+                    .await
+                    {
+                        Ok(ControlFlow::Continue(())) => continue,
+                        Ok(ControlFlow::Break(())) => return Ok(()),
+                        Err(error) => {
+                            log::error!(
+                                "Forced compaction before context-limit stop failed: {error}"
+                            );
+                        }
+                    }
+                }
+                return Self::stop_at_context_limit(this, event_stream, cx).await;
+            }
 
             telemetry::event!(
                 "Agent Thread Completion",
@@ -3833,6 +3887,100 @@ impl Thread {
                 }
             }
         }
+    }
+
+    /// Phase 3: forces a compaction below the context ceiling when the request
+    /// would otherwise exceed the model's safe budget, regardless of the
+    /// auto-compact threshold. Uses the same plan machinery as normal
+    /// auto-compaction but compacts in place (no fork) — the thread is about
+    /// to be stopped with a handoff if this cannot recover.
+    async fn perform_forced_compaction(
+        this: &WeakEntity<Self>,
+        event_stream: &ThreadEventStream,
+        cancellation_rx: watch::Receiver<bool>,
+        cx: &mut AsyncApp,
+    ) -> Result<ControlFlow<()>> {
+        let Some((model, plan, insertion_ix)) = this.update(cx, |this, cx| {
+            let insertion_ix = this.forced_compaction_target_ix()?;
+            let model = this.compaction_model(cx)?;
+            let plan = this.build_compaction_plan(insertion_ix, &model, cx);
+            this.current_request_token_usage = TokenUsage::default();
+            if this.pending_compaction_telemetry.is_none() {
+                this.pending_compaction_telemetry =
+                    this.build_compaction_telemetry("auto", &model, cx);
+            }
+            Some((model, plan, insertion_ix))
+        })?
+        else {
+            return Ok(ControlFlow::Continue(()));
+        };
+
+        match plan {
+            CompactionPlan::Single { request } => {
+                Self::stream_compaction(
+                    this,
+                    event_stream,
+                    cancellation_rx,
+                    model,
+                    request,
+                    CompactionInsertion::Auto { insertion_ix },
+                    cx,
+                )
+                .await
+            }
+            CompactionPlan::MapReduce { chunks } => {
+                Self::stream_map_reduce_compaction(
+                    this,
+                    event_stream,
+                    cancellation_rx,
+                    model,
+                    chunks,
+                    CompactionInsertion::Auto { insertion_ix },
+                    cx,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Phase 4: marks the token usage as exceeded, emits a self-contained
+    /// handoff, and stops the turn with the "nearing the context limit"
+    /// message. Called when the request would exceed the model's budget and a
+    /// forced compaction could not recover.
+    async fn stop_at_context_limit(
+        this: &WeakEntity<Self>,
+        event_stream: &ThreadEventStream,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let handoff = this.update(cx, |this, cx| {
+            this.mark_token_limit_exceeded(None, cx);
+            this.build_context_handoff()
+        })?;
+        if let Some(handoff) = handoff {
+            event_stream.send_text(&handoff);
+        }
+        Err(anyhow!(CONTEXT_LIMIT_STOP_MESSAGE))
+    }
+
+    /// Builds a deterministic (no model call) handoff a fresh thread can resume
+    /// from: the thread's goal (title), a bounded recent-state excerpt, and the
+    /// next step. Deterministic so it can never itself be rate-limited.
+    fn build_context_handoff(&self) -> Option<String> {
+        let mut handoff = String::from("## Handoff\n\n");
+        if let Some(title) = self.title.as_ref() {
+            let title = title.trim();
+            if !title.is_empty() {
+                handoff.push_str("**Goal:** ");
+                handoff.push_str(title);
+                handoff.push_str("\n\n");
+            }
+        }
+        handoff.push_str("**State (recent):**\n");
+        handoff.push_str(&bounded_recent_messages_markdown(&self.messages));
+        handoff.push_str(
+            "\n**Next step:** continue this work in a fresh thread using the goal and state above.\n",
+        );
+        Some(handoff)
     }
 
     async fn stream_compaction(
@@ -6010,6 +6158,23 @@ fn request_message_token_count(message: &LanguageModelRequestMessage) -> u64 {
     }
 }
 
+/// Rough token estimate for a full completion request: the sum of its message
+/// tokens plus the serialized tool definitions, matching the same
+/// `COMPACTION_BYTES_PER_TOKEN` heuristic used everywhere else. Used by the
+/// context-budget gate (`Thread::context_budget_exceeded`) to stop a turn
+/// before the provider rejects an over-window request.
+fn estimate_request_input_tokens(request: &LanguageModelRequest) -> u64 {
+    let message_tokens: u64 = request
+        .messages
+        .iter()
+        .map(request_message_token_count)
+        .sum();
+    let tool_tokens = serde_json::to_string(&request.tools)
+        .map(|json| estimate_text_tokens(&json))
+        .unwrap_or(0);
+    message_tokens.saturating_add(tool_tokens)
+}
+
 fn request_message_byte_len(message: &LanguageModelRequestMessage) -> usize {
     message.content.iter().map(message_content_byte_len).sum()
 }
@@ -7005,6 +7170,17 @@ pub(crate) fn messages_to_markdown(messages: &[Arc<Message>]) -> String {
         markdown.push_str(&message.to_markdown());
     }
     markdown
+}
+
+/// How many trailing messages the context-limit handoff excerpts for its
+/// "state" section, and the byte cap on that excerpt.
+const CONTEXT_HANDOFF_MAX_MESSAGES: usize = 8;
+const CONTEXT_HANDOFF_MAX_BYTES: usize = 8 * 1024;
+
+fn bounded_recent_messages_markdown(messages: &[Arc<Message>]) -> String {
+    let start = messages.len().saturating_sub(CONTEXT_HANDOFF_MAX_MESSAGES);
+    let markdown = messages_to_markdown(&messages[start..]);
+    crate::db::truncate_at_char_boundary(&markdown, CONTEXT_HANDOFF_MAX_BYTES).to_string()
 }
 
 fn extend_request_history_until(
@@ -9801,6 +9977,53 @@ mod tests {
                 assert_eq!(thread.compaction_message_target_ix(cx), Some(1));
             });
         });
+    }
+
+    #[gpui::test]
+    async fn test_context_budget_exceeded_respects_model_budget(cx: &mut TestAppContext) {
+        let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
+        let model = fake.update_model("fake", |model| {
+            model.max_token_count = 1_000_000;
+            model.max_input_tokens = 1_000_000;
+            model.max_output_tokens = Some(100_000);
+            model.max_context_budget = Some(900_000);
+        });
+
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+        });
+
+        // ~400 tokens of input + 100_000 reserved = ~100_400, below the budget.
+        let below_budget = LanguageModelRequest {
+            messages: vec![LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec![MessageContent::Text("a".repeat(400 * 4))],
+                cache: false,
+                reasoning_details: None,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            !thread
+                .read_with(cx, |thread, _| thread.context_budget_exceeded(&below_budget))
+                .unwrap()
+        );
+
+        // ~801_000 tokens of input + 100_000 reserved = ~901_000, over the budget.
+        let over_budget = LanguageModelRequest {
+            messages: vec![LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec![MessageContent::Text("a".repeat(801_000 * 4))],
+                cache: false,
+                reasoning_details: None,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            thread
+                .read_with(cx, |thread, _| thread.context_budget_exceeded(&over_budget))
+                .unwrap()
+        );
     }
 
     #[gpui::test]
