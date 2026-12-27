@@ -8,16 +8,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::graph_tool::with_plan_store;
-use crate::{AgentTool, SiblingThreadRequest, ThreadEnvironment, ToolCallEventStream, ToolInput};
+use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 
 /// Drive the composer queue: enqueue plans, dequeue them, read the queue, and
-/// fan out one driver thread per queued plan (up to the concurrency budget).
+/// fan out one orchestrator sub-agent per queued plan (up to the concurrency
+/// budget).
 ///
 /// The composer is the top Serenity thread. `fan_out` reads the persisted
 /// queue from `plan_store`, selects the queued plans up to the budget, spawns
-/// one sibling driver thread per plan (seeded with the driver brief and linked
-/// to its plan), and records each new driver's session id as the plan's queue
-/// holder so the queue row and the driver's graph executor agree.
+/// one nested orchestrator sub-agent per plan (seeded with the driver brief),
+/// and records each new orchestrator's session id as the plan's queue holder
+/// so the queue row and the orchestrator's graph executor agree. The nested
+/// orchestrator in turn spawns one role-scoped sub-agent per dev-flow node.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct ComposerToolInput {
@@ -51,7 +53,7 @@ pub enum ComposerOperation {
     Dequeue,
     /// List the composer queue.
     Queue,
-    /// Start one driver thread per queued plan, up to the budget.
+    /// Start one orchestrator sub-agent per queued plan, up to the budget.
     FanOut,
 }
 
@@ -74,7 +76,7 @@ pub struct ComposerQueueEntry {
     pub holder: Option<String>,
 }
 
-/// A driver thread started by `fan_out`.
+/// An orchestrator sub-agent started by `fan_out`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComposerDriver {
     pub plan_id: String,
@@ -111,22 +113,23 @@ fn fanout_budget(entries: &[plan_store::QueueEntry]) -> i64 {
         .unwrap_or(plan_store::DEFAULT_QUEUE_CONCURRENCY_BUDGET)
 }
 
-/// The prompt a driver thread is seeded with: the plan-driver loop, restated
-/// as orchestration instructions.
+/// The prompt a nested orchestrator sub-agent is seeded with: the plan-driver
+/// loop, restated as orchestration instructions.
 pub(crate) fn driver_brief(plan_id: &str) -> String {
     format!(
-        "You are the driver thread for plan `{plan_id}`. Drive its dev-flow to acceptance-ready \
-         by orchestrating, not doing: use the `graph` tool to `coordinate` before each step, and \
-         for each agent-run node (`plan`, `claim`/`fork`, `implement`, `accept`) delegate the \
-         work to a role-scoped sub-agent via `spawn_agent` — set the sub-agent's `tools` to \
-         the role's allowlist, put the full task in the message, and wait for its final \
-         message, which is the node's artifact. Validate the artifact, then `advance` the gate. \
-         Run `verify` and `compile` yourself on the compiler VM; do not spawn a sub-agent for \
-         them. `merge`, `release`, and `complete` are human gates — stop and ask, never advance \
-         past them. If the plan itself is wrong (a missing step, a wrong acceptance criterion, \
-         a bad re-slice), propose the amendment as an edit-file diff the operator accepts — \
-         never rewrite or complete the plan unilaterally. When you stop, report the plan's \
-         current node and spend."
+        "You are the orchestrator sub-agent for plan `{plan_id}`. Drive its dev-flow to \
+         acceptance-ready by orchestrating, not doing: load the `dev-flow`, `plan-manager`, and \
+         `plan-driver` skills via the `skill` tool, then use the `graph` tool to `coordinate` \
+         before each step, and for each agent-run node (`plan`, `claim`/`fork`, `implement`, \
+         `accept`) delegate the work to a role-scoped sub-agent via `spawn_agent` — set the \
+         sub-agent's `tools` to the role's allowlist, put the full task in the message, and wait \
+         for its final message, which is the node's artifact. Validate the artifact, then \
+         `advance` the gate. Run `verify` and `compile` yourself on the compiler VM; do not spawn \
+         a sub-agent for them. `merge`, `release`, and `complete` are human gates — stop and \
+         ask, never advance past them. If the plan itself is wrong (a missing step, a wrong \
+         acceptance criterion, a bad re-slice), propose the amendment as an edit-file diff the \
+         operator accepts — never rewrite or complete the plan unilaterally. When you stop, \
+         report the plan's current node and spend."
     )
 }
 
@@ -150,7 +153,7 @@ impl AgentTool for ComposerTool {
                 ComposerOperation::Enqueue => "Enqueueing plan".into(),
                 ComposerOperation::Dequeue => "Dequeueing plan".into(),
                 ComposerOperation::Queue => "Reading composer queue".into(),
-                ComposerOperation::FanOut => "Fanning out driver threads".into(),
+                ComposerOperation::FanOut => "Fanning out orchestrator sub-agents".into(),
             },
             Err(_) => "Composer".into(),
         }
@@ -243,56 +246,65 @@ impl AgentTool for ComposerTool {
                         .total_budget
                         .unwrap_or_else(|| fanout_budget(&entries));
                     let selected = plan_store::select_queued_for_fanout(&entries, budget);
+                    let orchestrator_tools = crate::role_tool_allowlist("orchestrator")
+                        .iter()
+                        .map(|tool| tool.to_string())
+                        .collect::<Vec<_>>();
                     let mut drivers = Vec::new();
                     for entry in selected {
                         let title = format!("Driver: {}", entry.plan_id);
-                        let request = SiblingThreadRequest {
-                            title: title.clone().into(),
-                            prompt: driver_brief(&entry.plan_id),
-                            auto_submit: true,
-                            focus: false,
-                            agent_id: None,
-                            model: None,
-                            use_new_worktree: false,
-                            worktree_name: None,
-                            base_ref: None,
-                            plan_path: Some(entry.plan_id.clone()),
-                            driver: true,
-                        };
-                        match self.environment.create_sibling_thread(request, cx).await {
-                            Ok(info) => {
-                                if let Some(session_id) = info.session_id.as_deref() {
-                                    let plan_id = entry.plan_id.clone();
-                                    let holder = session_id.to_string();
-                                    if let Err(error) = with_plan_store(|store| {
-                                        store.mark_queue_running(&plan_id, &holder)
-                                    }) {
-                                        log::error!(
-                                            "[COMPOSER] failed to mark plan `{}` running for \
-                                             driver {session_id}: {error:#}",
-                                            entry.plan_id
-                                        );
-                                    }
-                                } else {
-                                    log::error!(
-                                        "[COMPOSER] driver thread for `{}` returned no session \
-                                         id; leaving its queue row queued",
-                                        entry.plan_id
-                                    );
-                                }
-                                drivers.push(ComposerDriver {
-                                    plan_id: entry.plan_id,
-                                    session_id: info.session_id,
-                                    title: info.title.to_string(),
-                                });
-                            }
+                        let subagent = match cx.update(|cx| {
+                            self.environment.create_subagent(
+                                title.clone(),
+                                None,
+                                Some(orchestrator_tools.clone()),
+                                cx,
+                            )
+                        }) {
+                            Ok(subagent) => subagent,
                             Err(error) => {
                                 log::error!(
-                                    "[COMPOSER] failed to start driver thread for `{}`: {error:#}",
+                                    "[COMPOSER] failed to start orchestrator sub-agent for \
+                                     `{}`: {error:#}",
                                     entry.plan_id
                                 );
+                                continue;
                             }
+                        };
+                        let session_id = subagent.id();
+                        if let Err(error) = with_plan_store(|store| {
+                            store.mark_queue_running(&entry.plan_id, &session_id.to_string())
+                        }) {
+                            log::error!(
+                                "[COMPOSER] failed to mark plan `{}` running for orchestrator \
+                                 {session_id}: {error:#}",
+                                entry.plan_id
+                            );
                         }
+                        let plan_id_for_driver = entry.plan_id.clone();
+                        let plan_id_for_brief = entry.plan_id.clone();
+                        // Each orchestrator runs its dev-flow turn concurrently: one
+                        // detached task per sub-agent, so `fan_out` returns promptly
+                        // with `Started` and the composer can observe via `queue`.
+                        cx.spawn(async move |cx| {
+                            // `cx` here is scoped to the composer thread's app handle;
+                            // the subagent turn itself is driven through the async app.
+                            if let Err(error) = subagent
+                                .send(driver_brief(&plan_id_for_brief), cx)
+                                .await
+                            {
+                                log::error!(
+                                    "[COMPOSER] orchestrator sub-agent for `{plan_id_for_driver}` \
+                                     failed: {error:#}"
+                                );
+                            }
+                        })
+                        .detach();
+                        drivers.push(ComposerDriver {
+                            plan_id: entry.plan_id,
+                            session_id: Some(session_id.to_string()),
+                            title,
+                        });
                     }
                     Ok(ComposerToolOutput::Started { drivers })
                 }
