@@ -337,6 +337,7 @@ fn language_model(model: &deepseek::Model) -> LanguageModel {
         tool_choice_support: LanguageModelToolChoiceSupport::ALL,
         supports_images: model.supports_images(),
         max_output_tokens: model.max_output_tokens(),
+        max_context_budget: Some(model.max_context_budget()),
         ..LanguageModel::new(
             LanguageModelId::from(model.id().to_string()),
             LanguageModelName::from(model.display_name().to_string()),
