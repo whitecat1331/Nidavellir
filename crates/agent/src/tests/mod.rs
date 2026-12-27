@@ -274,6 +274,7 @@ impl crate::ThreadEnvironment for FakeThreadEnvironment {
                 agent_id: "zed".into(),
                 model: None,
                 warning: None,
+                session_id: Some("fake-sibling-session".into()),
             }))
         } else {
             Task::ready(Err(anyhow!(
@@ -8095,7 +8096,8 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
 
     // Like the LSP/rename tools, sibling-thread tools are registered
     // unconditionally and gated only at exposure time. The registration must
-    // be visible regardless of the flag's current value.
+    // be visible regardless of the flag's current value. `composer` is
+    // registered too and is not staff-gated at all.
     thread.read_with(cx, |thread, _| {
         for name in &sibling_tool_names {
             assert!(
@@ -8103,6 +8105,10 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
                 "expected sibling-thread tool {name} to be registered"
             );
         }
+        assert!(
+            thread.has_registered_tool(ComposerTool::NAME),
+            "expected the composer tool to be registered"
+        );
     });
 
     // Flag explicitly off: a completion request must omit the tools.
@@ -8123,6 +8129,12 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
              but completion tools were: {tool_names:?}"
         );
     }
+    // `composer` is not staff-gated: it must be exposed regardless of the flag.
+    assert!(
+        tool_names.iter().any(|t| t == ComposerTool::NAME),
+        "expected {} to be exposed even with the flag off, got: {tool_names:?}",
+        ComposerTool::NAME,
+    );
     // Sanity check: an unrelated default tool should still be exposed.
     assert!(
         tool_names.iter().any(|t| t == ReadFileTool::NAME),
@@ -8131,7 +8143,8 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
     fake.end_last(&model);
     cx.run_until_parked();
 
-    // Flag explicitly on: the next completion request must include both tools.
+    // Flag explicitly on: the next completion request must include both tools
+    // (and `composer`, which is gated by nothing).
     set_flag_override("on", cx);
     thread
         .update(cx, |thread, cx| {
@@ -8149,6 +8162,11 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
              but completion tools were: {tool_names:?}"
         );
     }
+    assert!(
+        tool_names.iter().any(|t| t == ComposerTool::NAME),
+        "expected {} to remain exposed when the flag is on, got: {tool_names:?}",
+        ComposerTool::NAME,
+    );
 }
 
 #[gpui::test]
@@ -10771,4 +10789,67 @@ async fn test_dump_tool_schema_sizes(cx: &mut TestAppContext) {
         "TOOL_SCHEMA_TOTAL\ttools={}\tdesc={total_desc}\tschema={total_schema}",
         rows.len()
     );
+}
+
+#[gpui::test]
+async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAppContext) {
+    init_test(cx);
+    let _store_guard = crate::isolated_plan_store_for_test();
+
+    // Seed the queue: three queued plans, budget 2 -> only the first two in
+    // queue_rank order should get a driver thread.
+    crate::with_plan_store(|store| {
+        store.enqueue_plan("plan-a", 10, 1, None)?;
+        store.enqueue_plan("plan-b", 20, 1, None)?;
+        store.enqueue_plan("plan-c", 30, 1, None)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let environment = Rc::new(FakeThreadEnvironment::default().with_sibling_threads());
+    let tool = Arc::new(ComposerTool::new(environment.clone()));
+    let (event_stream, _rx) = ToolCallEventStream::test();
+
+    let input = ComposerToolInput {
+        operation: ComposerOperation::FanOut,
+        plan_id: None,
+        rank: None,
+        budget: None,
+        total_budget: Some(2),
+    };
+    let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
+    let result = task.await.unwrap();
+
+    let drivers = match result {
+        ComposerToolOutput::Started { drivers } => drivers,
+        other => panic!("expected Started, got {other:?}"),
+    };
+    assert_eq!(drivers.len(), 2, "budget 2 should start two drivers");
+    assert_eq!(drivers[0].plan_id, "plan-a");
+    assert_eq!(drivers[1].plan_id, "plan-b");
+
+    let requests = environment.sibling_thread_requests();
+    assert_eq!(requests.len(), 2);
+    for (request, plan_id) in requests.iter().zip(["plan-a", "plan-b"]) {
+        assert!(request.driver, "composer drivers must set driver: true");
+        assert_eq!(request.plan_path.as_deref(), Some(plan_id));
+        assert_eq!(request.title.to_string(), format!("Driver: {plan_id}"));
+        assert!(request.prompt.contains("orchestrating, not doing"));
+    }
+
+    // Each started driver's session id is recorded as its plan's queue holder.
+    crate::with_plan_store(|store| {
+        let entry = store.queue_entry("plan-a")?.expect("plan-a queue row");
+        assert_eq!(entry.state, "running");
+        assert_eq!(entry.holder.as_deref(), Some("fake-sibling-session"));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn test_composer_driver_brief_orchestrates() {
+    let brief = driver_brief("my-plan");
+    assert!(brief.contains("orchestrating, not doing"));
+    assert!(brief.contains("my-plan"));
 }

@@ -689,13 +689,13 @@ fn authorized_from_store(authorized: &plan_store::AuthorizedGate) -> AuthorizedG
 /// `test_store`), so a `graph` op never touches the developer's real store or a
 /// sibling test's state.
 #[cfg(not(test))]
-fn with_plan_store<T>(f: impl FnOnce(&plan_store::PlanStore) -> Result<T>) -> Result<T> {
+pub(crate) fn with_plan_store<T>(f: impl FnOnce(&plan_store::PlanStore) -> Result<T>) -> Result<T> {
     let store = plan_store::PlanStore::open_default()?;
     f(&store)
 }
 
 #[cfg(test)]
-fn with_plan_store<T>(f: impl FnOnce(&plan_store::PlanStore) -> Result<T>) -> Result<T> {
+pub(crate) fn with_plan_store<T>(f: impl FnOnce(&plan_store::PlanStore) -> Result<T>) -> Result<T> {
     let store = test_plan_store();
     f(&store)
 }
