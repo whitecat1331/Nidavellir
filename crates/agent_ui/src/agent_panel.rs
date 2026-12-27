@@ -1022,6 +1022,10 @@ pub struct CreateThreadOptions {
     /// Tag the new thread as executing this dev-flow plan. The plan page's
     /// composer sets it so the plan-scoped thread sidebar can find the thread.
     pub plan_path: Option<String>,
+    /// Mark the new thread as the plan's persistent driver thread (mirrors
+    /// `agent::Thread::driver` when `plan_path` is also set). Used by the
+    /// composer's fan-out so each queued plan gets its own driver.
+    pub driver: bool,
 }
 
 pub(crate) struct AgentThread {
@@ -3353,20 +3357,25 @@ impl AgentPanel {
         }
         let conversation_view = thread.conversation_view;
         let thread_id = conversation_view.read(cx).thread_id;
-        if let Some(plan_path) = options.plan_path {
+        let plan_path = options.plan_path;
+        let is_driver = plan_path.is_some() && options.driver;
+        if let Some(plan_path) = plan_path {
             if let Some(native_thread) = conversation_view.read(cx).as_native_thread(cx) {
                 native_thread.update(cx, |thread, cx| {
                     thread.set_plan_path(Some(plan_path.clone()), cx);
+                    thread.set_driver(is_driver, cx);
                 });
             }
-            // Mirror the plan link into the sidebar metadata store now, so the
-            // thread's plan badge appears without waiting for a later
-            // conversation event (which may race thread creation).
+            // Mirror the plan link (and driver marker) into the sidebar metadata
+            // store now, so the thread's plan badge and driver badge appear
+            // without waiting for a later conversation event (which may race
+            // thread creation).
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 if let Some(metadata) = store.entry(thread_id) {
                     store.save(
                         ThreadMetadata {
                             plan_path: Some(plan_path),
+                            driver: is_driver,
                             ..metadata.clone()
                         },
                         cx,
@@ -5687,6 +5696,7 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
                 work_dirs: None,
                 focus: request.focus,
                 plan_path: None,
+                driver: false,
             };
 
             // If the caller asked for a fresh worktree, open a new workspace

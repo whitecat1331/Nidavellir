@@ -994,6 +994,25 @@ pub fn plan_id_from_path(path: &str) -> String {
     stem.to_ascii_lowercase().replace('_', "-")
 }
 
+/// The queue holder key for a driver thread: the same hyphenated id the
+/// sidebar thread metadata stores, so the queue row and the thread agree on
+/// which driver owns the plan.
+fn driver_holder_key(thread_id: agent_ui::ThreadId) -> String {
+    thread_id.to_key_string()
+}
+
+/// The total concurrency budget a fan-out uses when the caller does not pass
+/// one: the first positive `queue_budget` in queue order (the composer's
+/// persisted budget), or the composer's default budget (`2`) when no queued
+/// row sets one.
+fn fanout_budget(entries: &[plan_store::QueueEntry]) -> i64 {
+    entries
+        .iter()
+        .filter_map(|entry| entry.budget)
+        .find(|budget| *budget > 0)
+        .unwrap_or(plan_store::DEFAULT_QUEUE_CONCURRENCY_BUDGET)
+}
+
 /// Reveal a plan in the tree by expanding the `root` to category to subcategory
 /// path that leads to it (or, for a slice, its parent plan's `slices` group).
 fn expand_path_to_plan(
@@ -1070,6 +1089,8 @@ struct PageData {
     slices: Vec<RelationChip>,
     dev_flow: Vec<DevFlowNode>,
     debugger_scoped: bool,
+    /// This plan's composer-queue row when it is queued (none otherwise).
+    queue: Option<plan_store::QueueEntry>,
 }
 
 /// The plan navigation `Item` (main editor area, not a bottom `Panel`).
@@ -1092,6 +1113,9 @@ pub struct PlanGraph {
     conversation_view: Option<Entity<agent_ui::ConversationView>>,
     coordinator_view: Option<Entity<agent_ui::ConversationView>>,
     driver_started: bool,
+    /// The composer queue, refreshed alongside the queue readout and fan-out
+    /// control so the page shows the owning driver per plan.
+    queue: Vec<plan_store::QueueEntry>,
     threads: Vec<agent::DbThreadMetadata>,
     amendments: Vec<AmendmentRow>,
 }
@@ -1135,6 +1159,7 @@ impl PlanGraph {
             conversation_view: None,
             coordinator_view: None,
             driver_started: false,
+            queue: Vec::new(),
             threads: Vec::new(),
             amendments: Vec::new(),
         };
@@ -1187,6 +1212,10 @@ impl PlanGraph {
             .into_iter()
             .map(|plan| (plan.id.clone(), plan))
             .collect();
+        self.queue = store.queue_entries().unwrap_or_else(|error| {
+            log::error!("[GRAPH] failed to read composer queue: {error:#}");
+            Vec::new()
+        });
     }
 
     fn search_query(&self, cx: &App) -> String {
@@ -1235,6 +1264,7 @@ impl PlanGraph {
         self.page_stack.push(plan_id.to_string());
         self.load_page(plan_id);
         self.refresh_threads(cx);
+        self.refresh_queue();
         self.refresh_amendments();
         self.conversation_view = None;
         self.driver_started = false;
@@ -1248,6 +1278,7 @@ impl PlanGraph {
             Some(plan_id) => {
                 self.load_page(&plan_id);
                 self.refresh_threads(cx);
+                self.refresh_queue();
                 self.refresh_amendments();
                 self.conversation_view = None;
                 self.driver_started = false;
@@ -1338,6 +1369,7 @@ impl PlanGraph {
             slices,
             dev_flow: dev_flow_from_rows(&done, evidence),
             debugger_scoped: store.debugger_scoped(plan_id).unwrap_or(false),
+            queue: store.queue_entry(plan_id).unwrap_or(None),
         });
     }
 
@@ -1358,6 +1390,16 @@ impl PlanGraph {
             .entries()
             .filter(|thread| thread.plan_path == Some(plan_id.clone()))
             .collect();
+    }
+
+    /// The composer queue: queued/running/paused plans in `queue_rank` order,
+    /// read from the store so the fan-out control and its readout reflect the
+    /// persisted queue rather than an in-memory map.
+    fn refresh_queue(&mut self) {
+        self.queue = Self::open_store().queue_entries().unwrap_or_else(|error| {
+            log::error!("[GRAPH] failed to read composer queue: {error:#}");
+            Vec::new()
+        });
     }
 
     fn refresh_amendments(&mut self) {
@@ -1549,6 +1591,97 @@ impl PlanGraph {
         cx.notify();
     }
 
+    /// Start one driver thread per queued plan, up to the composer's concurrency
+    /// budget, and record each driver as its plan's queue holder.
+    ///
+    /// This is the N-plan version of `start_driver`: the selection comes from
+    /// `PlanStore::queue_entries()` in `queue_rank` order (capped by the total
+    /// concurrency budget, `total_budget` or the composer's persisted
+    /// `queue_budget`, default 2), each plan gets the same `driver_brief` seed
+    /// auto-submitted, and its queue row is marked `running` with the
+    /// newly-created driver thread as holder. The driver thread itself runs the
+    /// existing `plan-driver` loop through the graph tool; no new driver loop is
+    /// introduced here.
+    fn fan_out_drivers(
+        &mut self,
+        total_budget: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = Self::open_store();
+        let entries = store.queue_entries().unwrap_or_else(|error| {
+            log::error!("[GRAPH] failed to read composer queue: {error:#}");
+            Vec::new()
+        });
+        let budget = total_budget.unwrap_or_else(|| fanout_budget(&entries));
+        let selected = plan_store::select_queued_for_fanout(&entries, budget);
+        if selected.is_empty() {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            log::error!("[GRAPH] cannot fan out drivers: workspace is no longer available");
+            return;
+        };
+        for entry in selected {
+            match Self::start_driver_thread(&workspace, &entry.plan_id, window, cx) {
+                Ok(driver_id) => {
+                    log::debug!(
+                        "[GRAPH] started driver thread {driver_id:?} for queued plan `{}`",
+                        entry.plan_id
+                    );
+                }
+                Err(error) => {
+                    log::error!(
+                        "[GRAPH] failed to start driver thread for `{}`: {error:#}",
+                        entry.plan_id
+                    );
+                }
+            }
+        }
+        self.refresh_queue();
+        cx.notify();
+    }
+
+    /// Spawn one driver thread for a queued plan: the same `driver_brief` the
+    /// single-plan `start_driver` seeds, the plan linked so `graph`/`switch_role`
+    /// know which plan the thread drives, then record the thread as the plan's
+    /// queue holder so the queue row and the driver agree.
+    fn start_driver_thread(
+        workspace: &Entity<Workspace>,
+        plan_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<agent_ui::ThreadId, String> {
+        let brief = Self::driver_brief(plan_id);
+        let panel = workspace
+            .read(cx)
+            .panel::<agent_ui::AgentPanel>(cx)
+            .ok_or_else(|| "workspace has no agent panel".to_string())?;
+        let driver_id = panel.update(cx, |panel, cx| {
+            panel.create_thread_with_options(
+                agent_ui::CreateThreadOptions {
+                    title: Some(format!("Driver: {plan_id}").into()),
+                    initial_content: Some(agent_ui::AgentInitialContent::ContentBlock {
+                        blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(brief))],
+                        auto_submit: true,
+                    }),
+                    agent: Some(agent_ui::Agent::NativeAgent),
+                    focus: false,
+                    plan_path: Some(plan_id.to_string()),
+                    driver: true,
+                    ..agent_ui::CreateThreadOptions::default()
+                },
+                agent_ui::AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            )
+        });
+        Self::open_store()
+            .mark_queue_running(plan_id, &driver_holder_key(driver_id))
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(driver_id)
+    }
+
     fn driver_brief(plan_id: &str) -> String {
         format!(
             "You are the driver thread for plan `{plan_id}`. Drive its dev-flow to \
@@ -1725,6 +1858,13 @@ impl PlanGraph {
             .child(Button::new("tree-history", "History").on_click(
                 cx.listener(|this: &mut PlanGraph, _: &ClickEvent, _, cx| this.toggle_history(cx)),
             ))
+            .when(!self.queue.is_empty(), |this| {
+                this.child(Button::new("composer-fan-out", "Fan out drivers").on_click(
+                    cx.listener(|this: &mut PlanGraph, _: &ClickEvent, window, cx| {
+                        this.fan_out_drivers(None, window, cx);
+                    }),
+                ))
+            })
             .child(
                 Label::new("click a branch to expand · click a plan to open it")
                     .size(LabelSize::XSmall)
@@ -2286,6 +2426,17 @@ impl PlanGraph {
                                         h_flex()
                                             .gap_2()
                                             .items_center()
+                                            .when_some(page.queue.clone(), |this, queue| {
+                                                this.child(
+                                                    Label::new(format!(
+                                                        "Queue: {} (holder {})",
+                                                        queue.state,
+                                                        queue.holder.as_deref().unwrap_or("—")
+                                                    ))
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
+                                                )
+                                            })
                                             .when(self.driver_started, |this| {
                                                 this.child(
                                                     Label::new("Driver running")
@@ -3432,5 +3583,33 @@ mod tests {
         assert!(brief.contains("human gates"));
         assert!(brief.contains("SOME_PLAN"));
         assert!(!brief.contains("run `implement`"));
+    }
+
+    #[test]
+    fn fanout_budget_uses_the_first_positive_queue_budget() {
+        let entry = |plan_id: &str, budget: Option<i64>| plan_store::QueueEntry {
+            plan_id: plan_id.to_string(),
+            state: plan_store::QUEUE_STATE_QUEUED.to_string(),
+            rank: None,
+            budget,
+            holder: None,
+            updated_at: None,
+        };
+        assert_eq!(fanout_budget(&[]), 2);
+        assert_eq!(fanout_budget(&[entry("A", None), entry("B", Some(3))]), 3);
+        assert_eq!(
+            fanout_budget(&[entry("A", Some(1)), entry("B", Some(3))]),
+            1
+        );
+        assert_eq!(fanout_budget(&[entry("A", Some(0))]), 2);
+    }
+
+    #[test]
+    fn driver_holder_key_is_a_hyphenated_uuid() {
+        let thread_id = agent_ui::ThreadId::new();
+        let key = driver_holder_key(thread_id);
+        assert_eq!(key, thread_id.to_key_string());
+        assert_eq!(key.len(), 36);
+        assert_eq!(key.chars().filter(|c| *c == '-').count(), 4);
     }
 }
