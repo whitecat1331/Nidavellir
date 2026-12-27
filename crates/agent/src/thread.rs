@@ -1,5 +1,5 @@
 use crate::{
-    ApplyCodeActionTool, AskUserTool, BrowserTool, CodeActionStore, ContainerTool,
+    ApplyCodeActionTool, AskUserTool, BrowserTool, CodeActionStore, ComposerTool, ContainerTool,
     ContextServerRegistry, CopyPathTool, CreateDirectoryTool, CreateThreadTool, DbLanguageModel,
     DbThread, DebuggerTool, DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool, FindPathTool,
     FindReferencesTool, GetCodeActionsTool, GitTool, GoToDefinitionTool, GraphTool, GrepTool,
@@ -2536,6 +2536,7 @@ impl Thread {
         // to the model is gated by `CreateThreadToolFeatureFlag` in
         // `Thread::enabled_tools`.
         self.add_tool(CreateThreadTool::new(environment.clone()));
+        self.add_tool(ComposerTool::new(environment.clone()));
         // Stable-channel UI driver. Installing the host and exposing this tool
         // are gated by the same channel predicate, so a dev/nightly/preview
         // build has neither.

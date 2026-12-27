@@ -1,6 +1,7 @@
 mod apply_code_action_tool;
 mod ask_user_tool;
 mod browser_tool;
+mod composer_tool;
 mod container_tool;
 mod context_server_registry;
 mod copy_path_tool;
@@ -87,6 +88,7 @@ where
 pub use apply_code_action_tool::*;
 pub use ask_user_tool::*;
 pub use browser_tool::*;
+pub use composer_tool::*;
 pub use container_tool::*;
 pub use context_server_registry::*;
 pub use copy_path_tool::*;
@@ -228,6 +230,7 @@ tools! {
     ApplyCodeActionTool,
     AskUserTool,
     ContainerTool,
+    ComposerTool,
     CopyPathTool,
     CreateDirectoryTool,
     CreateThreadTool,
@@ -276,7 +279,7 @@ pub fn tool_feature_flag_enabled(tool_name: &str, cx: &App) -> bool {
         | GetCodeActionsTool::NAME
         | ApplyCodeActionTool::NAME
         | GoToDefinitionTool::NAME => cx.has_flag::<LspToolFeatureFlag>(),
-        CreateThreadTool::NAME | ListAgentsAndModelsTool::NAME => {
+        CreateThreadTool::NAME | ComposerTool::NAME | ListAgentsAndModelsTool::NAME => {
             cx.has_flag::<CreateThreadToolFeatureFlag>()
         }
         // Ships on the stable channel; off in every dev/nightly/preview build.
