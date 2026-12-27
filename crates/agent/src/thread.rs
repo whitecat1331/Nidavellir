@@ -10019,6 +10019,36 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_context_handoff_includes_goal_state_and_next_step(cx: &mut TestAppContext) {
+        let (thread, _event_stream, _fake) = setup_thread_for_test(cx).await;
+        let handoff = cx.update(|cx| {
+            thread.update(cx, |thread, _cx| {
+                thread.title = Some("Finish the frobnicator".into());
+                thread.messages.push(user_text_message(
+                    ClientUserMessageId::new(),
+                    "remember to wire the flux capacitor",
+                ));
+                thread
+                    .messages
+                    .push(agent_text_message("wired the flux capacitor"));
+                thread.build_context_handoff()
+            })
+        });
+        let handoff = handoff.expect("a handoff should be produced");
+        assert!(handoff.contains("## Handoff"), "handoff: {handoff}");
+        assert!(
+            handoff.contains("**Goal:** Finish the frobnicator"),
+            "handoff: {handoff}"
+        );
+        assert!(
+            handoff.contains("**State (recent):**"),
+            "handoff: {handoff}"
+        );
+        assert!(handoff.contains("**Next step:**"), "handoff: {handoff}");
+        assert!(handoff.contains("flux capacitor"), "handoff: {handoff}");
+    }
+
+    #[gpui::test]
     async fn test_compaction_threshold_accounts_for_max_output_tokens(cx: &mut TestAppContext) {
         let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
         let model = fake.update_model("fake", |model| model.max_output_tokens = Some(32_000));
