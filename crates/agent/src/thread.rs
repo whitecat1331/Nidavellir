@@ -965,6 +965,12 @@ pub struct SiblingThreadRequest {
     /// Git ref (branch, tag, or commit) to base the new worktree on.
     /// Only relevant when `use_new_worktree` is true.
     pub base_ref: Option<String>,
+    /// The dev-flow plan this thread is executing, if any. The composer's
+    /// fan-out links each driver thread to its plan so `graph`/`switch_role`
+    /// know which plan the thread drives.
+    pub plan_path: Option<String>,
+    /// Whether the new thread is the plan's persistent driver thread (D15).
+    pub driver: bool,
 }
 
 /// Information returned when a sibling thread is successfully created.
@@ -981,6 +987,10 @@ pub struct SiblingThreadInfo {
     /// unusual worktree layout that affected how the new worktree was set
     /// up). Empty when nothing noteworthy happened.
     pub warning: Option<String>,
+    /// The new thread's ACP session id in string form (its graph executor id).
+    /// The composer's fan-out records this as the driver's `queue_holder` so
+    /// the queue row and the driver's `executor` agree.
+    pub session_id: Option<String>,
 }
 
 /// A request to start a debug session through the workspace debugger UI.
@@ -4264,6 +4274,8 @@ impl Thread {
                         use_new_worktree: false,
                         worktree_name: None,
                         base_ref: None,
+                        plan_path: None,
+                        driver: false,
                     };
                     environment.create_sibling_thread(request, cx).await
                 }

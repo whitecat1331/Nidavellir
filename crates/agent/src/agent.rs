@@ -2429,6 +2429,8 @@ impl NativeAgent {
                         use_new_worktree: false,
                         worktree_name: None,
                         base_ref: None,
+                        plan_path: None,
+                        driver: false,
                     },
                     cx,
                 )
@@ -4933,6 +4935,7 @@ mod internal_tests {
                 agent_id: "zed".into(),
                 model: None,
                 warning: None,
+                session_id: None,
             }))
         }
 
