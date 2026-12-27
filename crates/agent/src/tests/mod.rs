@@ -170,6 +170,7 @@ impl crate::TerminalHandle for FakeTerminalHandle {
 struct FakeSubagentHandle {
     session_id: acp::SessionId,
     send_task: Shared<Task<String>>,
+    sent_messages: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl SubagentHandle for FakeSubagentHandle {
@@ -181,10 +182,23 @@ impl SubagentHandle for FakeSubagentHandle {
         unimplemented!()
     }
 
-    fn send(&self, _message: String, cx: &AsyncApp) -> Task<Result<String>> {
+    fn send(&self, message: String, cx: &AsyncApp) -> Task<Result<String>> {
+        self.sent_messages
+            .lock()
+            .expect("sent_messages mutex poisoned")
+            .push(message);
         let task = self.send_task.clone();
         cx.background_spawn(async move { Ok(task.await) })
     }
+}
+
+/// One recorded `create_subagent` call on `FakeThreadEnvironment`.
+#[derive(Debug, Clone)]
+struct RecordedSubagent {
+    label: String,
+    tools: Option<Vec<String>>,
+    session_id: acp::SessionId,
+    sent_messages: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 #[derive(Default)]
@@ -195,9 +209,26 @@ pub(crate) struct FakeThreadEnvironment {
     terminal_output_limits: std::cell::RefCell<Vec<Option<u64>>>,
     sibling_threads: std::cell::RefCell<Vec<crate::SiblingThreadRequest>>,
     sibling_threads_enabled: bool,
+    subagent_creations: std::cell::RefCell<Vec<RecordedSubagent>>,
+    next_subagent_id: Arc<AtomicUsize>,
 }
 
 impl FakeThreadEnvironment {
+    /// Opt into `create_subagent` support: each call returns a distinct
+    /// session id and records the label, tool allowlist, and messages sent to
+    /// the orchestrator. Off by default so tests that never fan out subagents
+    /// don't have to supply a send task.
+    pub(crate) fn with_subagent(self, send_task: Shared<Task<String>>) -> Self {
+        Self {
+            subagent_handle: Some(Rc::new(FakeSubagentHandle {
+                session_id: acp::SessionId::new("unused-subagent-handle"),
+                send_task,
+                sent_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
+            })),
+            ..self
+        }
+    }
+
     pub(crate) fn with_terminal(self, terminal_handle: FakeTerminalHandle) -> Self {
         Self {
             terminal_handle: Some(terminal_handle.into()),
@@ -223,6 +254,32 @@ impl FakeThreadEnvironment {
 
     pub(crate) fn terminal_output_limits(&self) -> Vec<Option<u64>> {
         self.terminal_output_limits.borrow().clone()
+    }
+
+    /// Each `create_subagent` call: the label and tool allowlist it was
+    /// created with, plus the distinct session id it was minted.
+    pub(crate) fn subagent_creations(&self) -> Vec<(String, Option<Vec<String>>, acp::SessionId)> {
+        self.subagent_creations
+            .borrow()
+            .iter()
+            .map(|recorded| {
+                (
+                    recorded.label.clone(),
+                    recorded.tools.clone(),
+                    recorded.session_id.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Messages delivered to the sub-agent with the given session id, in order.
+    pub(crate) fn subagent_messages(&self, session_id: &acp::SessionId) -> Vec<String> {
+        self.subagent_creations
+            .borrow()
+            .iter()
+            .find(|recorded| &recorded.session_id == session_id)
+            .map(|recorded| recorded.sent_messages.lock().expect("sent_messages mutex poisoned").clone())
+            .unwrap_or_default()
     }
 }
 
@@ -250,16 +307,31 @@ impl crate::ThreadEnvironment for FakeThreadEnvironment {
 
     fn create_subagent(
         &self,
-        _label: String,
+        label: String,
         _model: Option<AgentModelId>,
-        _tools: Option<Vec<String>>,
+        tools: Option<Vec<String>>,
         _cx: &mut App,
     ) -> Result<Rc<dyn SubagentHandle>> {
-        Ok(self
+        let index = self.next_subagent_id.fetch_add(1, Ordering::SeqCst);
+        let session_id = acp::SessionId::new(format!("fake-subagent-{index}"));
+        let send_task = self
             .subagent_handle
             .clone()
-            .expect("Subagent handle not available on FakeThreadEnvironment")
-            as Rc<dyn SubagentHandle>)
+            .expect("Subagent send_task not available on FakeThreadEnvironment")
+            .send_task
+            .clone();
+        let sent_messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        self.subagent_creations.borrow_mut().push(RecordedSubagent {
+            label,
+            tools,
+            session_id: session_id.clone(),
+            sent_messages: sent_messages.clone(),
+        });
+        Ok(Rc::new(FakeSubagentHandle {
+            session_id,
+            send_task,
+            sent_messages,
+        }) as Rc<dyn SubagentHandle>)
     }
 
     fn create_sibling_thread(
@@ -7846,6 +7918,66 @@ async fn test_max_subagent_depth_prevents_tool_registration(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+async fn test_depth_one_orchestrator_can_spawn_depth_two_subagent(cx: &mut TestAppContext) {
+    let fake = init_test(cx);
+
+    cx.update(|cx| {
+        cx.update_flags(true, vec!["subagents".to_string()]);
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/test"), json!({})).await;
+    let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+    let project_context = cx.new(|_cx| ProjectContext::default());
+    let context_server_store = project.read_with(cx, |project, _| project.context_server_store());
+    let context_server_registry =
+        cx.new(|cx| ContextServerRegistry::new(context_server_store.clone(), cx));
+    let model = fake.model("fake");
+    let environment = Rc::new(cx.update(|cx| {
+        FakeThreadEnvironment::default().with_terminal(FakeTerminalHandle::new_never_exits(cx))
+    }));
+
+    let root_thread = cx.new(|cx| {
+        Thread::new(
+            project.clone(),
+            project_context,
+            context_server_registry,
+            Templates::new(),
+            Some(model.clone()),
+            cx,
+        )
+    });
+    let orchestrator_thread = cx.new(|cx| {
+        let mut thread = Thread::new_subagent(&root_thread, None, cx);
+        thread.add_default_tools(environment.clone(), cx);
+        thread
+    });
+
+    // Depth 1 (the nested orchestrator) still gets `spawn_agent` so it can
+    // delegate each agent-run node to a role-scoped depth-2 sub-agent.
+    orchestrator_thread.read_with(cx, |thread, _| {
+        assert_eq!(thread.depth(), 1);
+        assert!(
+            thread.has_registered_tool(SpawnAgentTool::NAME),
+            "depth-1 orchestrator should have spawn_agent"
+        );
+    });
+
+    let role_subagent_thread = cx.new(|cx| {
+        let mut thread = Thread::new_subagent(&orchestrator_thread, None, cx);
+        thread.add_default_tools(environment, cx);
+        thread
+    });
+    role_subagent_thread.read_with(cx, |thread, _| {
+        assert_eq!(thread.depth(), 2);
+        assert!(
+            !thread.has_registered_tool(SpawnAgentTool::NAME),
+            "depth-2 role sub-agent should not have spawn_agent"
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
     let fake = init_test(cx);
 
@@ -10797,7 +10929,7 @@ async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAp
     let _store_guard = crate::isolated_plan_store_for_test();
 
     // Seed the queue: three queued plans, budget 2 -> only the first two in
-    // queue_rank order should get a driver thread.
+    // queue_rank order should get an orchestrator sub-agent.
     crate::with_plan_store(|store| {
         store.enqueue_plan("plan-a", 10, 1, None)?;
         store.enqueue_plan("plan-b", 20, 1, None)?;
@@ -10806,7 +10938,12 @@ async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAp
     })
     .unwrap();
 
-    let environment = Rc::new(FakeThreadEnvironment::default().with_sibling_threads());
+    let send_task = cx
+        .update(|cx| {
+            cx.spawn(async move |_cx| "orchestrator turn complete".to_string())
+                .shared()
+        });
+    let environment = Rc::new(FakeThreadEnvironment::default().with_subagent(send_task));
     #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(ComposerTool::new(environment.clone()));
     let (event_stream, _rx) = ToolCallEventStream::test();
@@ -10828,21 +10965,64 @@ async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAp
     assert_eq!(drivers.len(), 2, "budget 2 should start two drivers");
     assert_eq!(drivers[0].plan_id, "plan-a");
     assert_eq!(drivers[1].plan_id, "plan-b");
+    assert_eq!(drivers[0].title, "Driver: plan-a");
+    assert_eq!(drivers[1].title, "Driver: plan-b");
 
-    let requests = environment.sibling_thread_requests();
-    assert_eq!(requests.len(), 2);
-    for (request, plan_id) in requests.iter().zip(["plan-a", "plan-b"]) {
-        assert!(request.driver, "composer drivers must set driver: true");
-        assert_eq!(request.plan_path.as_deref(), Some(plan_id));
-        assert_eq!(request.title.to_string(), format!("Driver: {plan_id}"));
-        assert!(request.prompt.contains("orchestrating, not doing"));
+    // Fan-out now spawns nested orchestrator sub-agents, not sibling threads.
+    assert!(
+        environment.sibling_thread_requests().is_empty(),
+        "composer must not spawn sibling driver threads"
+    );
+    let creations = environment.subagent_creations();
+    assert_eq!(creations.len(), 2, "one orchestrator sub-agent per plan");
+    let expected_session_ids = [
+        acp::SessionId::new("fake-subagent-0"),
+        acp::SessionId::new("fake-subagent-1"),
+    ];
+    for ((label, tools, session_id), plan_id) in
+        creations.iter().zip(["plan-a", "plan-b"])
+    {
+        assert_eq!(label, &format!("Driver: {plan_id}"));
+        let tools = tools.as_ref().expect("orchestrator tools should be set");
+        for required in ["spawn_agent", "skill", "edit_file"] {
+            assert!(
+                tools.iter().any(|tool| tool == required),
+                "orchestrator allowlist should include `{required}`"
+            );
+        }
+        assert!(
+            !tools.iter().any(|tool| tool == "ask_user"),
+            "orchestrator allowlist should not include `ask_user`"
+        );
+        assert!(session_id.to_string().starts_with("fake-subagent-"));
+    }
+    assert_eq!(drivers[0].session_id.as_deref(), Some("fake-subagent-0"));
+    assert_eq!(drivers[1].session_id.as_deref(), Some("fake-subagent-1"));
+    assert_eq!(
+        creations[0].2, expected_session_ids[0],
+        "each orchestrator sub-agent gets a distinct session id"
+    );
+    assert_eq!(creations[1].2, expected_session_ids[1]);
+
+    // Wait for the detached orchestrator turns to be driven, then assert the
+    // driver brief reached each sub-agent.
+    cx.run_until_parked();
+    for (session_id, plan_id) in expected_session_ids.iter().zip(["plan-a", "plan-b"]) {
+        let messages = environment.subagent_messages(session_id);
+        assert_eq!(messages.len(), 1, "orchestrator should receive one brief");
+        assert!(messages[0].contains("orchestrating, not doing"));
+        assert!(messages[0].contains(plan_id));
+        assert!(messages[0].contains("dev-flow"));
     }
 
-    // Each started driver's session id is recorded as its plan's queue holder.
+    // Each started orchestrator's session id is recorded as its plan's queue
+    // holder.
     crate::with_plan_store(|store| {
-        let entry = store.queue_entry("plan-a")?.expect("plan-a queue row");
-        assert_eq!(entry.state, "running");
-        assert_eq!(entry.holder.as_deref(), Some("fake-sibling-session"));
+        for (plan_id, session_id) in [("plan-a", "fake-subagent-0"), ("plan-b", "fake-subagent-1")] {
+            let entry = store.queue_entry(plan_id)?.expect("queue row");
+            assert_eq!(entry.state, "running");
+            assert_eq!(entry.holder.as_deref(), Some(session_id));
+        }
         Ok(())
     })
     .unwrap();
