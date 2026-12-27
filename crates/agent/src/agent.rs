@@ -4076,11 +4076,7 @@ impl SubagentHandle for NativeSubagentHandle {
                         task.await
                     } else {
                         thread.update(cx, |thread, cx| thread.cancel(cx)).await;
-                        Err(anyhow!(
-                            "The agent is nearing the end of its context window and has been \
-                             stopped. You can prompt the thread again to have the agent wrap up \
-                             or hand off its work."
-                        ))
+                        Err(anyhow!(crate::thread::CONTEXT_LIMIT_STOP_MESSAGE))
                     }
                 }
             };
