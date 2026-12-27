@@ -3000,9 +3000,7 @@ impl Thread {
         };
         let reserved_output = model.max_output_tokens().unwrap_or(0);
         let estimated_input = estimate_request_input_tokens(request);
-        estimated_input
-            .saturating_add(reserved_output)
-            > model.max_context_budget()
+        estimated_input.saturating_add(reserved_output) > model.max_context_budget()
     }
 
     pub(crate) fn subagent_partial_output(&self) -> String {
@@ -10005,7 +10003,8 @@ mod tests {
         };
         assert!(
             !thread
-                .read_with(cx, |thread, _| thread.context_budget_exceeded(&below_budget))
+                .read_with(cx, |thread, _| thread
+                    .context_budget_exceeded(&below_budget))
                 .unwrap()
         );
 
