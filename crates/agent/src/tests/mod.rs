@@ -8092,15 +8092,12 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
         thread
     });
 
-    let sibling_tool_names = [
-        CreateThreadTool::NAME,
-        ComposerTool::NAME,
-        ListAgentsAndModelsTool::NAME,
-    ];
+    let sibling_tool_names = [CreateThreadTool::NAME, ListAgentsAndModelsTool::NAME];
 
     // Like the LSP/rename tools, sibling-thread tools are registered
     // unconditionally and gated only at exposure time. The registration must
-    // be visible regardless of the flag's current value.
+    // be visible regardless of the flag's current value. `composer` is
+    // registered too and is not staff-gated at all.
     thread.read_with(cx, |thread, _| {
         for name in &sibling_tool_names {
             assert!(
@@ -8108,6 +8105,10 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
                 "expected sibling-thread tool {name} to be registered"
             );
         }
+        assert!(
+            thread.has_registered_tool(ComposerTool::NAME),
+            "expected the composer tool to be registered"
+        );
     });
 
     // Flag explicitly off: a completion request must omit the tools.
@@ -8128,6 +8129,12 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
              but completion tools were: {tool_names:?}"
         );
     }
+    // `composer` is not staff-gated: it must be exposed regardless of the flag.
+    assert!(
+        tool_names.iter().any(|t| t == ComposerTool::NAME),
+        "expected {} to be exposed even with the flag off, got: {tool_names:?}",
+        ComposerTool::NAME,
+    );
     // Sanity check: an unrelated default tool should still be exposed.
     assert!(
         tool_names.iter().any(|t| t == ReadFileTool::NAME),
@@ -8136,7 +8143,8 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
     fake.end_last(&model);
     cx.run_until_parked();
 
-    // Flag explicitly on: the next completion request must include both tools.
+    // Flag explicitly on: the next completion request must include both tools
+    // (and `composer`, which is gated by nothing).
     set_flag_override("on", cx);
     thread
         .update(cx, |thread, cx| {
@@ -8154,6 +8162,11 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
              but completion tools were: {tool_names:?}"
         );
     }
+    assert!(
+        tool_names.iter().any(|t| t == ComposerTool::NAME),
+        "expected {} to remain exposed when the flag is on, got: {tool_names:?}",
+        ComposerTool::NAME,
+    );
 }
 
 #[gpui::test]

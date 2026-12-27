@@ -279,7 +279,7 @@ pub fn tool_feature_flag_enabled(tool_name: &str, cx: &App) -> bool {
         | GetCodeActionsTool::NAME
         | ApplyCodeActionTool::NAME
         | GoToDefinitionTool::NAME => cx.has_flag::<LspToolFeatureFlag>(),
-        CreateThreadTool::NAME | ComposerTool::NAME | ListAgentsAndModelsTool::NAME => {
+        CreateThreadTool::NAME | ListAgentsAndModelsTool::NAME => {
             cx.has_flag::<CreateThreadToolFeatureFlag>()
         }
         // Ships on the stable channel; off in every dev/nightly/preview build.
