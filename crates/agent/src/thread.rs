@@ -10001,12 +10001,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(
-            !thread
-                .read_with(cx, |thread, _| thread
-                    .context_budget_exceeded(&below_budget))
-                .unwrap()
-        );
+        assert!(!thread.read_with(cx, |thread, _| {
+            thread.context_budget_exceeded(&below_budget)
+        }));
 
         // ~801_000 tokens of input + 100_000 reserved = ~901_000, over the budget.
         let over_budget = LanguageModelRequest {
@@ -10018,11 +10015,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(
-            thread
-                .read_with(cx, |thread, _| thread.context_budget_exceeded(&over_budget))
-                .unwrap()
-        );
+        assert!(thread.read_with(cx, |thread, _| thread.context_budget_exceeded(&over_budget)));
     }
 
     #[gpui::test]
