@@ -1022,6 +1022,10 @@ pub struct CreateThreadOptions {
     /// Tag the new thread as executing this dev-flow plan. The plan page's
     /// composer sets it so the plan-scoped thread sidebar can find the thread.
     pub plan_path: Option<String>,
+    /// Mark the new thread as the plan's persistent driver thread (mirrors
+    /// `agent::Thread::driver` when `plan_path` is also set). Used by the
+    /// composer's fan-out so each queued plan gets its own driver.
+    pub driver: bool,
 }
 
 pub(crate) struct AgentThread {
@@ -3312,7 +3316,7 @@ impl AgentPanel {
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> ThreadId {
+    ) -> (ThreadId, Option<acp::SessionId>) {
         let (agent, override_used) = if self.project.read(cx).is_via_collab() {
             (Agent::NativeAgent, false)
         } else if let Some(override_agent) = options.agent {
@@ -3353,20 +3357,47 @@ impl AgentPanel {
         }
         let conversation_view = thread.conversation_view;
         let thread_id = conversation_view.read(cx).thread_id;
-        if let Some(plan_path) = options.plan_path {
-            if let Some(native_thread) = conversation_view.read(cx).as_native_thread(cx) {
-                native_thread.update(cx, |thread, cx| {
-                    thread.set_plan_path(Some(plan_path.clone()), cx);
-                });
-            }
-            // Mirror the plan link into the sidebar metadata store now, so the
-            // thread's plan badge appears without waiting for a later
-            // conversation event (which may race thread creation).
+        let session_id = conversation_view
+            .read(cx)
+            .as_native_thread(cx)
+            .map(|native| native.read(cx).id().clone());
+        let plan_path = options.plan_path;
+        let is_driver = plan_path.is_some() && options.driver;
+        if let Some(plan_path) = plan_path {
+            // The native thread is constructed asynchronously once the
+            // connection establishes, so it usually does not exist yet at this
+            // point (`as_native_thread` is `None`). Apply the plan link and
+            // driver marker on the first `RootThreadUpdated` event that yields
+            // a native thread, mirroring the model-override subscription below.
+            let applied = Cell::new(false);
+            let plan_path_for_thread = plan_path.clone();
+            cx.subscribe(
+                &conversation_view,
+                move |_this, view, _event: &RootThreadUpdated, cx| {
+                    if applied.get() {
+                        return;
+                    }
+                    let Some(native_thread) = view.read(cx).as_native_thread(cx) else {
+                        return;
+                    };
+                    native_thread.update(cx, |thread, cx| {
+                        thread.set_plan_path(Some(plan_path_for_thread.clone()), cx);
+                        thread.set_driver(is_driver, cx);
+                    });
+                    applied.set(true);
+                },
+            )
+            .detach();
+            // Mirror the plan link (and driver marker) into the sidebar metadata
+            // store now, so the thread's plan badge and driver badge appear
+            // without waiting for a later conversation event (which may race
+            // thread creation).
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 if let Some(metadata) = store.entry(thread_id) {
                     store.save(
                         ThreadMetadata {
                             plan_path: Some(plan_path),
+                            driver: is_driver,
                             ..metadata.clone()
                         },
                         cx,
@@ -3386,7 +3417,7 @@ impl AgentPanel {
                 cx,
             );
         }
-        thread_id
+        (thread_id, session_id)
     }
 
     /// Opens a review subthread in a fresh git worktree copied from the active
@@ -3420,6 +3451,8 @@ impl AgentPanel {
             base_ref: None,
             auto_submit: false,
             focus: true,
+            plan_path: None,
+            driver: false,
         };
 
         let host = AgentPanelSiblingHost::new(cx.entity().downgrade(), window.window_handle());
@@ -3718,7 +3751,7 @@ impl AgentPanel {
                 "Continued from thread \"{title}\":\n\n{summary}"
             )))];
             this.update_in(cx, |this, window, cx| {
-                this.create_thread_with_options(
+                let (_thread_id, _session_id) = this.create_thread_with_options(
                     CreateThreadOptions {
                         title: Some(format!("{title} (continued)").into()),
                         initial_content: Some(AgentInitialContent::ContentBlock {
@@ -5633,6 +5666,47 @@ impl AgentPanelSiblingHost {
     }
 }
 
+/// Wait for a conversation view's root native thread to appear and return
+/// its `acp::SessionId`. The native thread is built asynchronously once the
+/// connection establishes, so a freshly created sibling thread's session id
+/// is usually not known yet when `create_thread_with_options` returns. The
+/// composer's fan-out records the session id as the driver's queue holder.
+async fn wait_for_root_session_id(
+    conversation_view: &Entity<ConversationView>,
+    cx: &mut gpui::AsyncApp,
+) -> Option<acp::SessionId> {
+    // The native thread may have appeared before this subscription is set up;
+    // check the current state first so we never wait for an event that already
+    // fired.
+    if let Some(session_id) = cx.update(|cx| {
+        conversation_view
+            .read(cx)
+            .as_native_thread(cx)
+            .map(|native_thread| native_thread.read(cx).id().clone())
+    }) {
+        return Some(session_id);
+    }
+    let (sender, receiver) = futures::channel::oneshot::channel::<Option<acp::SessionId>>();
+    let sender = std::cell::RefCell::new(Some(sender));
+    let subscription = cx.update(|cx| {
+        cx.subscribe(
+            conversation_view,
+            move |view, _event: &RootThreadUpdated, cx| {
+                let Some(native_thread) = view.read(cx).as_native_thread(cx) else {
+                    return;
+                };
+                let session_id = native_thread.read(cx).id().clone();
+                if let Some(sender) = sender.borrow_mut().take() {
+                    sender.send(Some(session_id)).ok();
+                }
+            },
+        )
+    });
+    let result = receiver.await.ok().flatten();
+    drop(subscription);
+    result
+}
+
 impl agent::SiblingThreadHost for AgentPanelSiblingHost {
     fn create_sibling_thread(
         &self,
@@ -5686,7 +5760,8 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
                 model: request.model.clone(),
                 work_dirs: None,
                 focus: request.focus,
-                plan_path: None,
+                plan_path: request.plan_path.clone(),
+                driver: request.driver,
             };
 
             // If the caller asked for a fresh worktree, open a new workspace
@@ -5759,30 +5834,46 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
             // call regardless of which panel ends up the target.
             let target_window = window;
 
-            // We deliberately don't wait for the new thread's session to
-            // become available here: there are currently no agent tools that
-            // operate on sibling threads by session ID, so requiring one would
-            // just introduce a race for no benefit.
-            let resolved_agent_id = target_window.update(cx, |_root, window, cx| {
-                target_panel.update(cx, |panel, cx| {
-                    panel.create_thread_with_options(
-                        options,
-                        AgentThreadSource::AgentPanel,
-                        window,
-                        cx,
-                    );
-                    let resolved_agent = agent_choice
-                        .clone()
-                        .unwrap_or_else(|| panel.selected_agent.clone());
-                    resolved_agent.id()
-                })
-            })??;
+            // Wait for the new thread's session id (its `acp::SessionId` in
+            // string form). The native thread is built asynchronously once the
+            // connection establishes, so `create_thread_with_options` usually
+            // returns `None` here; the composer's fan-out needs the session id
+            // as the driver's queue holder, so wait for the first
+            // `RootThreadUpdated` that yields one.
+            let (resolved_agent_id, thread_id, immediate_session_id) =
+                target_window.update(cx, |_root, window, cx| {
+                    target_panel.update(cx, |panel, cx| {
+                        let (thread_id, session_id) = panel.create_thread_with_options(
+                            options,
+                            AgentThreadSource::AgentPanel,
+                            window,
+                            cx,
+                        );
+                        let resolved_agent = agent_choice
+                            .clone()
+                            .unwrap_or_else(|| panel.selected_agent.clone());
+                        (resolved_agent.id(), thread_id, session_id)
+                    })
+                })??;
+            let session_id = match immediate_session_id {
+                Some(session_id) => Some(session_id),
+                None => {
+                    let conversation_view = target_panel.update(cx, |panel, cx| {
+                        panel.conversation_view_for_id(&thread_id, cx).cloned()
+                    })?;
+                    match conversation_view {
+                        Some(view) => wait_for_root_session_id(&view, cx).await,
+                        None => None,
+                    }
+                }
+            };
 
             Ok(agent::SiblingThreadInfo {
                 title,
                 agent_id: resolved_agent_id.0.to_string(),
                 model: request.model,
                 warning: worktree_warning,
+                session_id: session_id.map(|session_id| session_id.0.to_string()),
             })
         })
     }
@@ -11930,20 +12021,22 @@ mod tests {
             seed_text.to_string(),
         ))];
         let fork_thread_id = panel.update_in(cx, |panel, window, cx| {
-            panel.create_thread_with_options(
-                CreateThreadOptions {
-                    title: Some("Parent (continued)".into()),
-                    initial_content: Some(AgentInitialContent::ContentBlock {
-                        blocks: seed_blocks.clone(),
-                        auto_submit: false,
-                    }),
-                    focus: true,
-                    ..CreateThreadOptions::default()
-                },
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            )
+            panel
+                .create_thread_with_options(
+                    CreateThreadOptions {
+                        title: Some("Parent (continued)".into()),
+                        initial_content: Some(AgentInitialContent::ContentBlock {
+                            blocks: seed_blocks.clone(),
+                            auto_submit: false,
+                        }),
+                        focus: true,
+                        ..CreateThreadOptions::default()
+                    },
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+                .0
         });
         cx.run_until_parked();
 
@@ -17276,12 +17369,14 @@ mod tests {
         // Case 1: no agent override. The new thread should land in
         // `retained_threads` and `selected_agent` should be unchanged.
         let no_override_id = panel.update_in(&mut cx, |panel, window, cx| {
-            panel.create_thread_with_options(
-                CreateThreadOptions::default(),
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            )
+            panel
+                .create_thread_with_options(
+                    CreateThreadOptions::default(),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+                .0
         });
 
         panel.read_with(&cx, |panel, _cx| {
@@ -17305,15 +17400,17 @@ mod tests {
             id: "override-agent".into(),
         };
         let override_id = panel.update_in(&mut cx, |panel, window, cx| {
-            panel.create_thread_with_options(
-                CreateThreadOptions {
-                    agent: Some(override_agent.clone()),
-                    ..CreateThreadOptions::default()
-                },
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            )
+            panel
+                .create_thread_with_options(
+                    CreateThreadOptions {
+                        agent: Some(override_agent.clone()),
+                        ..CreateThreadOptions::default()
+                    },
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+                .0
         });
 
         panel.read_with(&cx, |panel, _cx| {
@@ -17344,15 +17441,17 @@ mod tests {
         });
 
         let focused_id = panel.update_in(&mut cx, |panel, window, cx| {
-            panel.create_thread_with_options(
-                CreateThreadOptions {
-                    focus: true,
-                    ..CreateThreadOptions::default()
-                },
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            )
+            panel
+                .create_thread_with_options(
+                    CreateThreadOptions {
+                        focus: true,
+                        ..CreateThreadOptions::default()
+                    },
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+                .0
         });
 
         panel.read_with(&cx, |panel, cx| {

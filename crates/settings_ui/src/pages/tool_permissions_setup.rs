@@ -1459,6 +1459,9 @@ mod tests {
             // Sibling/subagent thread creation delegates permission checks to
             // tool calls inside the spawned thread, not the spawning itself.
             "create_thread",
+            // Composer queue operations; drives the plan queue and spawns
+            // driver sibling threads, delegating permission checks the same way.
+            "composer",
             // Reads past agent threads; read-only, no permission checks.
             "thread_search",
             "spawn_agent",

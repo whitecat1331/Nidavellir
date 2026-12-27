@@ -43,9 +43,10 @@
 //!   (the researcher handoff artifact) | `handoff` |
 //! | `queue_state`, `queue_rank`, `queue_budget`, `queue_holder`,
 //!   `queue_updated_at` | the composer queue writer — `PlanStore::enqueue_plan` /
-//!   `dequeue_plan` / `set_queue_order` / `set_queue_budget` (the only writer of
-//!   these columns; `apply_graph_snapshot` and `roadmap.write_plan` leave them
-//!   untouched) | `queue_entries`, `queue_entry`, `queue_state` |
+//!   `dequeue_plan` / `set_queue_order` / `set_queue_budget` /
+//!   `mark_queue_running` (the only writer of these columns;
+//!   `apply_graph_snapshot` and `roadmap.write_plan` leave them untouched) |
+//!   `queue_entries`, `queue_entry`, `queue_state` |
 //!
 //! ## `phases`
 //!
@@ -660,6 +661,32 @@ pub struct QueueEntry {
     pub budget: Option<i64>,
     pub holder: Option<String>,
     pub updated_at: Option<String>,
+}
+
+/// Queue state of a plan waiting for a driver thread to pick it up.
+pub const QUEUE_STATE_QUEUED: &str = "queued";
+/// Queue state of a plan whose driver thread has been spawned.
+pub const QUEUE_STATE_RUNNING: &str = "running";
+
+/// The composer's default concurrency budget: how many queued plans a fan-out
+/// starts driving at once when neither the caller nor the queue row sets one.
+pub const DEFAULT_QUEUE_CONCURRENCY_BUDGET: i64 = 2;
+
+/// The queued plans a fan-out should start, in `queue_rank` order, capped at
+/// `total_budget` drivers (each plan occupies one driver slot).
+///
+/// `entries` is expected in `queue_rank` order (the order `queue_entries()`
+/// returns); only plans whose state is `queued` are selected, so a plan a
+/// previous fan-out already marked `running` is not started a second time. A
+/// budget of 0 (or less) selects nothing.
+pub fn select_queued_for_fanout(entries: &[QueueEntry], total_budget: i64) -> Vec<QueueEntry> {
+    let cap = total_budget.max(0) as usize;
+    entries
+        .iter()
+        .filter(|entry| entry.state == QUEUE_STATE_QUEUED)
+        .take(cap)
+        .cloned()
+        .collect()
 }
 
 pub struct PlanStore {
@@ -2070,6 +2097,32 @@ impl PlanStore {
             UPDATE plans SET queue_budget = ?1, queue_updated_at = ?2 WHERE id = ?3
         "})?;
         update((budget, now, plan_id))
+    }
+
+    /// Mark a queued plan as running and record the driver thread that owns it.
+    /// Only the queue columns are written, and a plan that is not currently
+    /// queued is refused so the fan-out cannot re-own a plan another driver
+    /// already claimed. Returns the updated queue entry.
+    pub fn mark_queue_running(&self, plan_id: &str, holder: &str) -> Result<QueueEntry> {
+        let plan_id = normalize_plan_id(plan_id);
+        if self.queue_state(&plan_id)? != QUEUE_STATE_QUEUED {
+            anyhow::bail!("mark_queue_running: `{plan_id}` is not queued");
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut update = self
+            .connection
+            .exec_bound::<(String, String, String, String)>(indoc! {"
+            UPDATE plans SET queue_state = ?1, queue_holder = ?2, queue_updated_at = ?3
+            WHERE id = ?4
+        "})?;
+        update((
+            QUEUE_STATE_RUNNING.to_string(),
+            holder.to_string(),
+            now,
+            plan_id.clone(),
+        ))?;
+        self.queue_entry(&plan_id)?
+            .ok_or_else(|| anyhow::anyhow!("mark_queue_running: `{plan_id}` vanished after update"))
     }
 
     /// Refuse a queue mutation that names a plan the queue does not hold.
@@ -3526,6 +3579,74 @@ mod tests {
         assert_eq!(order, ["PLAN_C", "PLAN_A"]);
         assert_eq!(store.queue_state("PLAN_B").unwrap(), "none");
         assert!(store.queue_entry("PLAN_B").unwrap().is_none());
+    }
+
+    #[test]
+    fn mark_queue_running_sets_state_and_holder_for_a_queued_plan() {
+        let store = store();
+        store
+            .enqueue_plan("PLAN_A", 10, 2, Some("composer-v0-composer"))
+            .unwrap();
+
+        let entry = store.mark_queue_running("PLAN_A", "driver-1").unwrap();
+        assert_eq!(entry.state, "running");
+        assert_eq!(entry.holder.as_deref(), Some("driver-1"));
+        assert_eq!(entry.rank, Some(10));
+        assert_eq!(entry.budget, Some(2));
+        assert_eq!(store.queue_state("PLAN_A").unwrap(), "running");
+    }
+
+    #[test]
+    fn mark_queue_running_refuses_a_plan_that_is_not_queued() {
+        let store = store();
+        assert!(store.mark_queue_running("PLAN_A", "driver-1").is_err());
+
+        store.enqueue_plan("PLAN_A", 10, 2, None).unwrap();
+        store.mark_queue_running("PLAN_A", "driver-1").unwrap();
+        // A running plan is no longer `queued`, so a second fan-out cannot
+        // steal ownership from the driver that already claimed it.
+        assert!(store.mark_queue_running("PLAN_A", "driver-2").is_err());
+        assert_eq!(
+            store
+                .queue_entry("PLAN_A")
+                .unwrap()
+                .unwrap()
+                .holder
+                .as_deref(),
+            Some("driver-1")
+        );
+    }
+
+    #[test]
+    fn select_queued_for_fanout_caps_at_the_budget_in_rank_order() {
+        let store = store();
+        store.enqueue_plan("PLAN_A", 10, 1, None).unwrap();
+        store.enqueue_plan("PLAN_B", 20, 1, None).unwrap();
+        store.enqueue_plan("PLAN_C", 30, 1, None).unwrap();
+        let entries = store.queue_entries().unwrap();
+
+        let selected: Vec<String> = select_queued_for_fanout(&entries, 2)
+            .into_iter()
+            .map(|entry| entry.plan_id)
+            .collect();
+        assert_eq!(selected, ["PLAN_A", "PLAN_B"]);
+        assert!(select_queued_for_fanout(&entries, 0).is_empty());
+    }
+
+    #[test]
+    fn select_queued_for_fanout_skips_a_plan_that_is_already_running() {
+        let store = store();
+        store.enqueue_plan("PLAN_A", 10, 1, None).unwrap();
+        store.enqueue_plan("PLAN_B", 20, 1, None).unwrap();
+        store.enqueue_plan("PLAN_C", 30, 1, None).unwrap();
+        store.mark_queue_running("PLAN_A", "driver-a").unwrap();
+        let entries = store.queue_entries().unwrap();
+
+        let selected: Vec<String> = select_queued_for_fanout(&entries, 2)
+            .into_iter()
+            .map(|entry| entry.plan_id)
+            .collect();
+        assert_eq!(selected, ["PLAN_B", "PLAN_C"]);
     }
 
     #[test]
