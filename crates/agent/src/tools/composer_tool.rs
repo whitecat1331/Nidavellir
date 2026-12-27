@@ -289,9 +289,8 @@ impl AgentTool for ComposerTool {
                         cx.spawn(async move |cx| {
                             // `cx` here is scoped to the composer thread's app handle;
                             // the subagent turn itself is driven through the async app.
-                            if let Err(error) = subagent
-                                .send(driver_brief(&plan_id_for_brief), cx)
-                                .await
+                            if let Err(error) =
+                                subagent.send(driver_brief(&plan_id_for_brief), cx).await
                             {
                                 log::error!(
                                     "[COMPOSER] orchestrator sub-agent for `{plan_id_for_driver}` \

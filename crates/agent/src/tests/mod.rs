@@ -278,7 +278,13 @@ impl FakeThreadEnvironment {
             .borrow()
             .iter()
             .find(|recorded| &recorded.session_id == session_id)
-            .map(|recorded| recorded.sent_messages.lock().expect("sent_messages mutex poisoned").clone())
+            .map(|recorded| {
+                recorded
+                    .sent_messages
+                    .lock()
+                    .expect("sent_messages mutex poisoned")
+                    .clone()
+            })
             .unwrap_or_default()
     }
 }
@@ -10938,11 +10944,10 @@ async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAp
     })
     .unwrap();
 
-    let send_task = cx
-        .update(|cx| {
-            cx.spawn(async move |_cx| "orchestrator turn complete".to_string())
-                .shared()
-        });
+    let send_task = cx.update(|cx| {
+        cx.spawn(async move |_cx| "orchestrator turn complete".to_string())
+            .shared()
+    });
     let environment = Rc::new(FakeThreadEnvironment::default().with_subagent(send_task));
     #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(ComposerTool::new(environment.clone()));
@@ -10979,9 +10984,7 @@ async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAp
         acp::SessionId::new("fake-subagent-0"),
         acp::SessionId::new("fake-subagent-1"),
     ];
-    for ((label, tools, session_id), plan_id) in
-        creations.iter().zip(["plan-a", "plan-b"])
-    {
+    for ((label, tools, session_id), plan_id) in creations.iter().zip(["plan-a", "plan-b"]) {
         assert_eq!(label, &format!("Driver: {plan_id}"));
         let tools = tools.as_ref().expect("orchestrator tools should be set");
         for required in ["spawn_agent", "skill", "edit_file"] {
@@ -11018,7 +11021,8 @@ async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAp
     // Each started orchestrator's session id is recorded as its plan's queue
     // holder.
     crate::with_plan_store(|store| {
-        for (plan_id, session_id) in [("plan-a", "fake-subagent-0"), ("plan-b", "fake-subagent-1")] {
+        for (plan_id, session_id) in [("plan-a", "fake-subagent-0"), ("plan-b", "fake-subagent-1")]
+        {
             let entry = store.queue_entry(plan_id)?.expect("queue row");
             assert_eq!(entry.state, "running");
             assert_eq!(entry.holder.as_deref(), Some(session_id));
