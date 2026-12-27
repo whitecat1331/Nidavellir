@@ -10807,6 +10807,7 @@ async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAp
     .unwrap();
 
     let environment = Rc::new(FakeThreadEnvironment::default().with_sibling_threads());
+    #[allow(clippy::arc_with_non_send_sync)]
     let tool = Arc::new(ComposerTool::new(environment.clone()));
     let (event_stream, _rx) = ToolCallEventStream::test();
 
