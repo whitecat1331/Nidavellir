@@ -3370,6 +3370,7 @@ impl AgentPanel {
             // driver marker on the first `RootThreadUpdated` event that yields
             // a native thread, mirroring the model-override subscription below.
             let applied = Cell::new(false);
+            let plan_path_for_thread = plan_path.clone();
             cx.subscribe(
                 &conversation_view,
                 move |_this, view, _event: &RootThreadUpdated, cx| {
@@ -3380,7 +3381,7 @@ impl AgentPanel {
                         return;
                     };
                     native_thread.update(cx, |thread, cx| {
-                        thread.set_plan_path(Some(plan_path.clone()), cx);
+                        thread.set_plan_path(Some(plan_path_for_thread.clone()), cx);
                         thread.set_driver(is_driver, cx);
                     });
                     applied.set(true);
@@ -5860,7 +5861,10 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
                     let conversation_view = target_panel.update(cx, |panel, cx| {
                         panel.conversation_view_for_id(&thread_id, cx).cloned()
                     })?;
-                    wait_for_root_session_id(&conversation_view, cx).await
+                    match conversation_view {
+                        Some(view) => wait_for_root_session_id(&view, cx).await,
+                        None => None,
+                    }
                 }
             };
 
