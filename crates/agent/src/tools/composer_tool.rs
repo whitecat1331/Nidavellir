@@ -195,7 +195,7 @@ impl AgentTool for ComposerTool {
                     }
                 }
                 ComposerOperation::Dequeue => {
-                    let Some(plan_id) = input.plan_id.clone() else {
+                    let Some(plan_id) = input.plan_id else {
                         return Err(ComposerToolOutput::Error {
                             error: "`dequeue` requires `plan_id`".to_string(),
                         });
