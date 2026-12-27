@@ -32,6 +32,13 @@
 //! This crate owns the *only* route/gate table and the decision + mutation
 //! logic. The agent's `graph` tool wraps it with file/store persistence, and the
 //! plan UI calls `coordinate`/`advance` directly, so the two can never disagree.
+//!
+//! **Implementer self-check before commit.** The laptop is not a build machine;
+//! a commit landed here is untested until the verify gate on the compiler VM.
+//! To catch compile errors before committing, run a targeted check on the VMs
+//! (`cargo check -p plan_store -p agent`, `cargo test -p plan_flow`) through
+//! `zed-tools/buildbox/verify_gate.py run --owner <holder> --branch <branch> -- …`.
+//! The verify gate should then surface only behavioral regressions.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -218,20 +225,48 @@ enum ArtifactContract {
     Any,
     /// A non-empty artifact is required.
     NonEmpty,
+    /// The artifact must be a workstream claim id — the exact id used by
+    /// `verify_setup` and `active_claim` to resolve the ledger entry.
+    ClaimId,
+    /// The artifact must be a bare branch name (`wip/<slug>` or `<slug>`) — the
+    /// exact string `verify_setup` compares against the claim's branch.
+    BranchName,
     /// The artifact must be a git commit sha (7–40 hexadecimal characters).
     CommitSha,
 }
 
 fn artifact_contract(node: &str) -> ArtifactContract {
     match node {
-        // A claim produces a workstream id; a fork produces a branch name.
-        // Accept produces an evidence reference (a VERIFY report + live call),
-        // never an empty "I ran it" claim.
-        "claim" | "fork" | "accept" => ArtifactContract::NonEmpty,
+        // A claim produces a bare workstream id; a fork produces a bare branch
+        // name. Both are compared exactly against the ledger by `verify_setup`,
+        // so a verbose sentence or a path is refused here rather than surfacing
+        // as a setup failure at `implement`. Accept produces an evidence
+        // reference, never an empty "I ran it" claim.
+        "claim" => ArtifactContract::ClaimId,
+        "fork" => ArtifactContract::BranchName,
+        "accept" => ArtifactContract::NonEmpty,
         // Compile/merge/release produce a build, merge, or release commit sha.
         "compile" | "merge" | "release" => ArtifactContract::CommitSha,
         _ => ArtifactContract::Any,
     }
+}
+
+/// A bare claim id: one whitespace-free token (the ledger's `id` is matched
+/// verbatim, so anything with spaces or path separators is a prose artifact).
+pub fn is_claim_id(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(char::is_whitespace)
+        && !value.contains('/')
+        && !value.contains('\\')
+}
+
+/// A bare branch name: `wip/<slug>` or `<slug>` — one whitespace-free token
+/// with no description around it.
+pub fn is_branch_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(char::is_whitespace)
+        && !value.contains(':')
+        && !value.contains('\\')
 }
 
 pub fn validate_artifact(node: &str, artifact: &str) -> Result<(), String> {
@@ -242,6 +277,24 @@ pub fn validate_artifact(node: &str, artifact: &str) -> Result<(), String> {
                 Err(format!("{node} requires a non-empty artifact"))
             } else {
                 Ok(())
+            }
+        }
+        ArtifactContract::ClaimId => {
+            if is_claim_id(artifact) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{node} requires a bare claim id (one token, e.g. `claim-1`), got {artifact:?}"
+                ))
+            }
+        }
+        ArtifactContract::BranchName => {
+            if is_branch_name(artifact) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{node} requires a bare branch name (`wip/<slug>` or `<slug>`), got {artifact:?}"
+                ))
             }
         }
         ArtifactContract::CommitSha => {
@@ -258,6 +311,26 @@ pub fn validate_artifact(node: &str, artifact: &str) -> Result<(), String> {
             }
         }
     }
+}
+
+/// The declared back-edge a failed gate gives to `node`, if any. Only a gate
+/// that actually failed re-opens the node it points back to.
+pub fn back_edge_source<'a>(state: &'a GraphState, node: &str) -> Option<&'a str> {
+    GATE_NODES.iter().copied().find(|gate| {
+        BACK_EDGES.contains(&(*gate, node))
+            && state
+                .done
+                .iter()
+                .any(|entry| entry.node == *gate && entry.failed)
+    })
+}
+
+/// Whether `node` may be begun now: it is ready, it is a failed node awaiting
+/// retry, or a failed gate declares a `BACK_EDGES` edge back to it (B-3).
+fn beginable(state: &GraphState, node: &str) -> bool {
+    derive_next(state).iter().any(|ready| ready == node)
+        || retry_candidate(state).as_deref() == Some(node)
+        || back_edge_source(state, node).is_some()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -881,6 +954,24 @@ pub fn coordinate(state: &mut GraphState, ask: bool, now: DateTime<Utc>) -> Deci
     }
 }
 
+/// Abandon a stale active window without a `graph init` reset (B-4). A
+/// sub-agent's `begin` leaves `active` naming its own executor; when that
+/// sub-agent finishes without advancing, the driver clears the stale window
+/// here and `begin`s again. Clearing always succeeds: the window is advisory
+/// liveness, never a lock, and the driver may be a different executor than the
+/// one that began it.
+pub fn abandon(state: &mut GraphState, executor: Option<&str>) -> Result<String, String> {
+    let Some(active) = state.active.take() else {
+        return Ok("no node was active".to_string());
+    };
+    state.next = derive_next(state);
+    let requester = executor.unwrap_or("unknown executor");
+    Ok(format!(
+        "cleared the {} window held by {} (requested by {requester})",
+        active.node, active.executor
+    ))
+}
+
 /// Start a node, recording the executor identity and the active window.
 pub fn begin(
     state: &mut GraphState,
@@ -896,7 +987,7 @@ pub fn begin(
     }
     if let Some(active) = &state.active {
         return Err(format!(
-            "{} is already active ({}) — finish or heartbeat it before beginning {node}",
+            "{} is already active ({}) — finish it with `advance` or clear it with `graph abandon` before beginning {node}",
             active.node, active.executor
         ));
     }
@@ -905,10 +996,8 @@ pub fn begin(
             "{node} is a human gate and is never auto-dispatched; coordinate pauses before it"
         ));
     }
-    if !derive_next(state).iter().any(|ready| ready == node) {
-        if retry_candidate(state).as_deref() != Some(node) {
-            return Err(format!("{node} is not ready"));
-        }
+    if !beginable(state, node) {
+        return Err(format!("{node} is not ready"));
     }
     let timestamp = now.to_rfc3339();
     state.active = Some(ActiveNode {
@@ -1020,6 +1109,9 @@ pub fn advance(
             "a failed {node} attempt must carry a structured failure record (what failed, why, suggestion)"
         ));
     }
+    // A live window for a different node still blocks the transition; a window
+    // the caller no longer holds (a finished sub-agent's stale `active`) is
+    // overwritten below rather than blocking the driver forever (B-4).
     if let Some(active) = &state.active {
         if active.node != node {
             return Err(format!(
@@ -1280,9 +1372,11 @@ pub fn advance_with_reality(
     }
     // Layer C (author side): a gate node needs a real byproduct, not a shape.
     verify_gates(node, reality, executor)?;
-    // Layer B: a work node must be begun before it is advanced, by the same
-    // executor, and its byproduct must postdate the begin window — closing the
-    // one-pass backfill. Human gates are authorized out-of-band, not `begin`.
+    // Layer B: a work node must be begun before it is advanced, and its
+    // byproduct must postdate the begin window — closing the one-pass backfill.
+    // A different executor may still advance a node begun by a finished
+    // sub-agent: the active window is liveness, not a lock (B-4). Human gates
+    // are authorized out-of-band, not `begin`.
     if !is_human_gate(node) {
         let active = state
             .active
@@ -1293,14 +1387,6 @@ pub fn advance_with_reality(
                 "{node} cannot advance while {} is active ({})",
                 active.node, active.executor
             ));
-        }
-        if let Some(executor) = executor {
-            if executor != active.executor.as_str() {
-                return Err(format!(
-                    "{node} was begun by {} but advanced by {executor}",
-                    active.executor
-                ));
-            }
         }
         if let Some(artifact_at) = artifact_at {
             if let Some(started_at) = parse_time(&active.started_at) {

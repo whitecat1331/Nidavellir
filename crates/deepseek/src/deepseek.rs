@@ -128,6 +128,21 @@ impl Model {
         }
     }
 
+    /// The context budget the agent may fill before it must stop and hand off,
+    /// deliberately below `max_token_count`. The "1 token ≈ 4 bytes" estimate
+    /// under-counts DeepSeek's real tokenizer (a live 2026-12-26 thread
+    /// estimated ~568K per request but the API rejected ~1.08M), so this
+    /// leaves enough headroom that the *real* input plus reserved output stays
+    /// inside the window even after the estimate's under-count.
+    pub fn max_context_budget(&self) -> u64 {
+        let budget = match self {
+            Self::V4Pro => 900_000,
+            Self::V4Flash | Self::Flash => 900_000,
+            Self::Custom { max_tokens, .. } => *max_tokens * 9 / 10,
+        };
+        budget.min(self.max_token_count())
+    }
+
     pub fn supports_images(&self) -> bool {
         match self {
             Self::Flash => true,
@@ -500,10 +515,40 @@ pub async fn stream_completion(
     } else {
         let mut body = String::new();
         response.body_mut().read_to_string(&mut body).await?;
+        log::error!("DeepSeek API error: {} {}", response.status(), body);
         anyhow::bail!(
             "Failed to connect to DeepSeek API: {} {}",
             response.status(),
             body,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_context_budget_is_below_the_window() {
+        assert_eq!(Model::V4Pro.max_context_budget(), 900_000);
+        assert_eq!(Model::V4Flash.max_context_budget(), 900_000);
+        assert_eq!(Model::Flash.max_context_budget(), 900_000);
+        // A custom window is scaled by 9/10 and never exceeds the window.
+        let custom = Model::Custom {
+            name: "custom".into(),
+            display_name: None,
+            max_tokens: 100_000,
+            max_output_tokens: Some(20_000),
+            supports_images: false,
+        };
+        assert_eq!(custom.max_context_budget(), 90_000);
+        let tiny = Model::Custom {
+            name: "tiny".into(),
+            display_name: None,
+            max_tokens: 10,
+            max_output_tokens: None,
+            supports_images: false,
+        };
+        assert_eq!(tiny.max_context_budget(), 9);
     }
 }
