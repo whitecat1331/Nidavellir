@@ -12006,7 +12006,11 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let subagent_view = (*thread_view).clone();
-        let session_id = thread_view.read(cx).thread.read(cx).session_id().clone();
+        let session_id = tool_call
+            .subagent_session_info
+            .as_ref()
+            .map(|info| info.session_id.clone())
+            .unwrap_or_else(|| thread_view.read(cx).thread.read(cx).session_id().clone());
 
         let is_canceled_or_failed = matches!(
             tool_call.status(),
