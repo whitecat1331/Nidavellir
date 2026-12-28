@@ -12131,10 +12131,9 @@ impl ThreadView {
                 window,
                 cx,
             )
-        }
+            .into_any_element()
     }
 
-    fn render_subagent
     fn subagent_error_message(
         &self,
         status: &ToolCallStatus,
