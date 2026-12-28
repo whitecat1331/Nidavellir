@@ -206,7 +206,25 @@ pub fn role_tool_allowlist(role: &str) -> &'static [&'static str] {
             "spawn_agent",
             "ask_user",
         ],
-        "orchestrator" | "thread-coordinator" => &[
+        "orchestrator" => &[
+            "read_file",
+            "grep",
+            "list_directory",
+            "find_path",
+            "list_agents_and_models",
+            "thread_search",
+            "memory",
+            "skill",
+            "graph",
+            "switch_role",
+            "terminal",
+            "git",
+            "create_directory",
+            "write_file",
+            "edit_file",
+            "spawn_agent",
+        ],
+        "thread-coordinator" => &[
             "read_file",
             "grep",
             "list_directory",
@@ -490,6 +508,7 @@ mod tests {
     fn test_role_tool_allowlist_is_valid_and_role_appropriate() {
         for role in [
             "researcher",
+            "orchestrator",
             "thread-coordinator",
             "implementer",
             "deterministic-verifier",
@@ -511,6 +530,21 @@ mod tests {
         assert!(role_tool_allowlist("implementer").contains(&"write_file"));
         assert!(!role_tool_allowlist("deterministic-verifier").contains(&"edit_file"));
         assert!(!role_tool_allowlist("deterministic-verifier").contains(&"git"));
+    }
+
+    #[test]
+    fn test_orchestrator_allowlist_can_load_skills_and_edit_plans() {
+        // A nested orchestrator sub-agent loads the dev-flow skills and
+        // proposes plan amendments, so it needs `skill` and `edit_file`.
+        let orchestrator = role_tool_allowlist("orchestrator");
+        assert!(orchestrator.contains(&"skill"));
+        assert!(orchestrator.contains(&"edit_file"));
+        assert!(orchestrator.contains(&"spawn_agent"));
+
+        // Only the orchestrator gained these; thread-coordinator is unchanged.
+        let coordinator = role_tool_allowlist("thread-coordinator");
+        assert!(!coordinator.contains(&"skill"));
+        assert!(!coordinator.contains(&"edit_file"));
     }
 
     #[test]
