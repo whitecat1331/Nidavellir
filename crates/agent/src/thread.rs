@@ -2540,7 +2540,7 @@ impl Thread {
         // to the model is gated by `CreateThreadToolFeatureFlag` in
         // `Thread::enabled_tools`.
         self.add_tool(CreateThreadTool::new(environment.clone()));
-        self.add_tool(ComposerTool::new(environment.clone()));
+        self.add_tool(ComposerTool::new());
         // Stable-channel UI driver. Installing the host and exposing this tool
         // are gated by the same channel predicate, so a dev/nightly/preview
         // build has neither.

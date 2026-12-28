@@ -4,21 +4,22 @@ use gpui::{App, SharedString, Task};
 use language_model::LanguageModelToolResultContent;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use super::graph_tool::with_plan_store;
-use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
+use crate::{AgentTool, ToolCallEventStream, ToolInput};
 
 /// Drive the composer queue: enqueue plans, dequeue them, read the queue, and
-/// fan out one orchestrator sub-agent per queued plan (up to the concurrency
+/// fan out orchestrator sub-agents, one per queued plan (up to the concurrency
 /// budget).
 ///
 /// The composer is the top Serenity thread. `fan_out` reads the persisted
-/// queue from `plan_store`, selects the queued plans up to the budget, spawns
-/// one nested orchestrator sub-agent per plan (seeded with the driver brief),
-/// and records each new orchestrator's session id as the plan's queue holder
-/// so the queue row and the orchestrator's graph executor agree. The nested
+/// queue from `plan_store`, selects the queued plans up to the budget, and
+/// returns one spawn spec (label, message, tools) per plan *without spawning*
+/// — a single tool call can carry only one `subagent_session_info`, so the
+/// composer then calls `spawn_agent` once per spec (passing label, message, and
+/// tools verbatim) and finally calls `dispatch { plan_id, session_id }` per
+/// result so the queue holder records the orchestrator session id. The nested
 /// orchestrator in turn spawns one role-scoped sub-agent per dev-flow node.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -26,9 +27,15 @@ pub struct ComposerToolInput {
     /// Which composer operation to run.
     pub operation: ComposerOperation,
 
-    /// The plan to enqueue or dequeue (required for `enqueue` / `dequeue`).
+    /// The plan to enqueue, dequeue, or dispatch (required for `enqueue` /
+    /// `dequeue` / `dispatch`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+
+    /// The orchestrator session id to record as the queue holder (required for
+    /// `dispatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 
     /// Queue rank for `enqueue` (lower runs first). Defaults to 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,15 +60,18 @@ pub enum ComposerOperation {
     Dequeue,
     /// List the composer queue.
     Queue,
-    /// Start one orchestrator sub-agent per queued plan, up to the budget.
+    /// Select queued plans up to the budget and return one spawn spec per plan
+    /// (label, message, tools) without spawning any sub-agent.
     FanOut,
+    /// Record the orchestrator session id that owns a queued plan.
+    Dispatch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ComposerToolOutput {
     Queue { entries: Vec<ComposerQueueEntry> },
-    Started { drivers: Vec<ComposerDriver> },
+    Prepared { drivers: Vec<PreparedDriver> },
     Success { message: String },
     Error { error: String },
 }
@@ -76,12 +86,14 @@ pub struct ComposerQueueEntry {
     pub holder: Option<String>,
 }
 
-/// An orchestrator sub-agent started by `fan_out`.
+/// A spawn spec `fan_out` returns: pass these verbatim to one `spawn_agent`
+/// call so the orchestrator renders as a sub-agent card in the composer thread.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComposerDriver {
+pub struct PreparedDriver {
     pub plan_id: String,
-    pub session_id: Option<String>,
-    pub title: String,
+    pub label: String,
+    pub message: String,
+    pub tools: Vec<String>,
 }
 
 impl From<ComposerToolOutput> for LanguageModelToolResultContent {
@@ -92,13 +104,11 @@ impl From<ComposerToolOutput> for LanguageModelToolResultContent {
     }
 }
 
-pub struct ComposerTool {
-    environment: Rc<dyn ThreadEnvironment>,
-}
+pub struct ComposerTool;
 
 impl ComposerTool {
-    pub fn new(environment: Rc<dyn ThreadEnvironment>) -> Self {
-        Self { environment }
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -154,6 +164,7 @@ impl AgentTool for ComposerTool {
                 ComposerOperation::Dequeue => "Dequeueing plan".into(),
                 ComposerOperation::Queue => "Reading composer queue".into(),
                 ComposerOperation::FanOut => "Fanning out orchestrator sub-agents".into(),
+                ComposerOperation::Dispatch => "Dispatching plan orchestrator".into(),
             },
             Err(_) => "Composer".into(),
         }
@@ -250,62 +261,40 @@ impl AgentTool for ComposerTool {
                         .iter()
                         .map(|tool| tool.to_string())
                         .collect::<Vec<_>>();
-                    let mut drivers = Vec::new();
-                    for entry in selected {
-                        let title = format!("Driver: {}", entry.plan_id);
-                        let subagent = match cx.update(|cx| {
-                            self.environment.create_subagent(
-                                title.clone(),
-                                None,
-                                Some(orchestrator_tools.clone()),
-                                cx,
-                            )
-                        }) {
-                            Ok(subagent) => subagent,
-                            Err(error) => {
-                                log::error!(
-                                    "[COMPOSER] failed to start orchestrator sub-agent for \
-                                     `{}`: {error:#}",
-                                    entry.plan_id
-                                );
-                                continue;
-                            }
-                        };
-                        let session_id = subagent.id();
-                        if let Err(error) = with_plan_store(|store| {
-                            store.mark_queue_running(&entry.plan_id, &session_id.to_string())
-                        }) {
-                            log::error!(
-                                "[COMPOSER] failed to mark plan `{}` running for orchestrator \
-                                 {session_id}: {error:#}",
-                                entry.plan_id
-                            );
-                        }
-                        let plan_id_for_driver = entry.plan_id.clone();
-                        let plan_id_for_brief = entry.plan_id.clone();
-                        // Each orchestrator runs its dev-flow turn concurrently: one
-                        // detached task per sub-agent, so `fan_out` returns promptly
-                        // with `Started` and the composer can observe via `queue`.
-                        cx.spawn(async move |cx| {
-                            // `cx` here is scoped to the composer thread's app handle;
-                            // the subagent turn itself is driven through the async app.
-                            if let Err(error) =
-                                subagent.send(driver_brief(&plan_id_for_brief), cx).await
-                            {
-                                log::error!(
-                                    "[COMPOSER] orchestrator sub-agent for `{plan_id_for_driver}` \
-                                     failed: {error:#}"
-                                );
-                            }
+                    let drivers = selected
+                        .into_iter()
+                        .map(|entry| PreparedDriver {
+                            plan_id: entry.plan_id.clone(),
+                            label: format!("Driver: {}", entry.plan_id),
+                            message: driver_brief(&entry.plan_id),
+                            tools: orchestrator_tools.clone(),
                         })
-                        .detach();
-                        drivers.push(ComposerDriver {
-                            plan_id: entry.plan_id,
-                            session_id: Some(session_id.to_string()),
-                            title,
+                        .collect();
+                    Ok(ComposerToolOutput::Prepared { drivers })
+                }
+                ComposerOperation::Dispatch => {
+                    let Some(plan_id) = input.plan_id else {
+                        return Err(ComposerToolOutput::Error {
+                            error: "`dispatch` requires `plan_id`".to_string(),
                         });
+                    };
+                    let Some(session_id) = input.session_id else {
+                        return Err(ComposerToolOutput::Error {
+                            error: "`dispatch` requires `session_id`".to_string(),
+                        });
+                    };
+                    let result =
+                        with_plan_store(|store| store.mark_queue_running(&plan_id, &session_id));
+                    match result {
+                        Ok(_) => Ok(ComposerToolOutput::Success {
+                            message: format!(
+                                "Dispatched plan `{plan_id}` to orchestrator {session_id}"
+                            ),
+                        }),
+                        Err(error) => Err(ComposerToolOutput::Error {
+                            error: format!("failed to dispatch plan `{plan_id}`: {error:#}"),
+                        }),
                     }
-                    Ok(ComposerToolOutput::Started { drivers })
                 }
             }
         })
