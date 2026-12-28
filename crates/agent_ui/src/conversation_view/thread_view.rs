@@ -12066,6 +12066,15 @@ impl ThreadView {
             .when(is_canceled_or_failed, |this| this.border_dashed())
             .border_color(self.tool_card_border_color(cx))
             .overflow_hidden()
+            .on_scroll_wheel(cx.listener({
+                let list_state = list_state.clone();
+                move |_this, event: &gpui::ScrollWheelEvent, window, cx| {
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    list_state.scroll_by(-delta.y);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     // Include the tool call id so the same subagent session
@@ -12113,14 +12122,19 @@ impl ThreadView {
             .child(overlay)
             .custom_scrollbars(
                 Scrollbars::always_visible(ScrollAxes::Vertical)
+                    .id(format!(
+                        "subagent-preview-scrollbar-{}-{}",
+                        session_id, tool_call.id.0
+                    ))
                     .tracked_scroll_handle(&list_state)
                     .style(ScrollbarStyle::Regular),
                 window,
                 cx,
             )
-            .into_any_element()
+        }
     }
 
+    fn render_subagent
     fn subagent_error_message(
         &self,
         status: &ToolCallStatus,
