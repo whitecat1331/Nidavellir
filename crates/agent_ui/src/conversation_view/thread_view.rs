@@ -12006,7 +12006,11 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let subagent_view = (*thread_view).clone();
-        let session_id = thread_view.read(cx).thread.read(cx).session_id().clone();
+        let session_id = tool_call
+            .subagent_session_info
+            .as_ref()
+            .map(|info| info.session_id.clone())
+            .unwrap_or_else(|| thread_view.read(cx).thread.read(cx).session_id().clone());
 
         let is_canceled_or_failed = matches!(
             tool_call.status(),
@@ -12056,6 +12060,7 @@ impl ThreadView {
         }
 
         v_flex()
+            .relative()
             .w_full()
             .border_t_1()
             .when(is_canceled_or_failed, |this| this.border_dashed())
@@ -12117,6 +12122,10 @@ impl ThreadView {
             .child(overlay)
             .custom_scrollbars(
                 Scrollbars::always_visible(ScrollAxes::Vertical)
+                    .id(format!(
+                        "subagent-preview-scrollbar-{}-{}",
+                        session_id, tool_call.id.0
+                    ))
                     .tracked_scroll_handle(&list_state)
                     .style(ScrollbarStyle::Regular),
                 window,
