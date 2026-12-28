@@ -169,7 +169,6 @@ impl crate::TerminalHandle for FakeTerminalHandle {
 
 struct FakeSubagentHandle {
     session_id: acp::SessionId,
-    send_task: Shared<Task<String>>,
 }
 
 impl SubagentHandle for FakeSubagentHandle {
@@ -178,23 +177,31 @@ impl SubagentHandle for FakeSubagentHandle {
     }
 
     fn num_entries(&self, _cx: &App) -> usize {
-        unimplemented!()
+        0
     }
 
-    fn send(&self, _message: String, cx: &AsyncApp) -> Task<Result<String>> {
-        let task = self.send_task.clone();
-        cx.background_spawn(async move { Ok(task.await) })
+    fn send(&self, _message: String, _cx: &AsyncApp) -> Task<Result<String>> {
+        Task::ready(Ok("subagent turn complete".to_string()))
     }
+}
+
+/// One recorded `create_subagent` call on `FakeThreadEnvironment`.
+#[derive(Debug, Clone)]
+struct RecordedSubagent {
+    label: String,
+    tools: Option<Vec<String>>,
+    session_id: acp::SessionId,
 }
 
 #[derive(Default)]
 pub(crate) struct FakeThreadEnvironment {
     terminal_handle: Option<Rc<FakeTerminalHandle>>,
-    subagent_handle: Option<Rc<FakeSubagentHandle>>,
     terminal_creations: Arc<AtomicUsize>,
     terminal_output_limits: std::cell::RefCell<Vec<Option<u64>>>,
     sibling_threads: std::cell::RefCell<Vec<crate::SiblingThreadRequest>>,
     sibling_threads_enabled: bool,
+    subagent_creations: std::cell::RefCell<Vec<RecordedSubagent>>,
+    next_subagent_id: Arc<AtomicUsize>,
 }
 
 impl FakeThreadEnvironment {
@@ -224,6 +231,22 @@ impl FakeThreadEnvironment {
     pub(crate) fn terminal_output_limits(&self) -> Vec<Option<u64>> {
         self.terminal_output_limits.borrow().clone()
     }
+
+    /// Each `create_subagent` call: the label and tool allowlist it was
+    /// created with, plus the distinct session id it was minted.
+    pub(crate) fn subagent_creations(&self) -> Vec<(String, Option<Vec<String>>, acp::SessionId)> {
+        self.subagent_creations
+            .borrow()
+            .iter()
+            .map(|recorded| {
+                (
+                    recorded.label.clone(),
+                    recorded.tools.clone(),
+                    recorded.session_id.clone(),
+                )
+            })
+            .collect()
+    }
 }
 
 impl crate::ThreadEnvironment for FakeThreadEnvironment {
@@ -250,16 +273,19 @@ impl crate::ThreadEnvironment for FakeThreadEnvironment {
 
     fn create_subagent(
         &self,
-        _label: String,
+        label: String,
         _model: Option<AgentModelId>,
-        _tools: Option<Vec<String>>,
+        tools: Option<Vec<String>>,
         _cx: &mut App,
     ) -> Result<Rc<dyn SubagentHandle>> {
-        Ok(self
-            .subagent_handle
-            .clone()
-            .expect("Subagent handle not available on FakeThreadEnvironment")
-            as Rc<dyn SubagentHandle>)
+        let index = self.next_subagent_id.fetch_add(1, Ordering::SeqCst);
+        let session_id = acp::SessionId::new(format!("fake-subagent-{index}"));
+        self.subagent_creations.borrow_mut().push(RecordedSubagent {
+            label,
+            tools,
+            session_id: session_id.clone(),
+        });
+        Ok(Rc::new(FakeSubagentHandle { session_id }) as Rc<dyn SubagentHandle>)
     }
 
     fn create_sibling_thread(
@@ -7846,6 +7872,66 @@ async fn test_max_subagent_depth_prevents_tool_registration(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+async fn test_depth_one_orchestrator_can_spawn_depth_two_subagent(cx: &mut TestAppContext) {
+    let fake = init_test(cx);
+
+    cx.update(|cx| {
+        cx.update_flags(true, vec!["subagents".to_string()]);
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/test"), json!({})).await;
+    let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+    let project_context = cx.new(|_cx| ProjectContext::default());
+    let context_server_store = project.read_with(cx, |project, _| project.context_server_store());
+    let context_server_registry =
+        cx.new(|cx| ContextServerRegistry::new(context_server_store.clone(), cx));
+    let model = fake.model("fake");
+    let environment = Rc::new(cx.update(|cx| {
+        FakeThreadEnvironment::default().with_terminal(FakeTerminalHandle::new_never_exits(cx))
+    }));
+
+    let root_thread = cx.new(|cx| {
+        Thread::new(
+            project.clone(),
+            project_context,
+            context_server_registry,
+            Templates::new(),
+            Some(model.clone()),
+            cx,
+        )
+    });
+    let orchestrator_thread = cx.new(|cx| {
+        let mut thread = Thread::new_subagent(&root_thread, None, cx);
+        thread.add_default_tools(environment.clone(), cx);
+        thread
+    });
+
+    // Depth 1 (the nested orchestrator) still gets `spawn_agent` so it can
+    // delegate each agent-run node to a role-scoped depth-2 sub-agent.
+    orchestrator_thread.read_with(cx, |thread, _| {
+        assert_eq!(thread.depth(), 1);
+        assert!(
+            thread.has_registered_tool(SpawnAgentTool::NAME),
+            "depth-1 orchestrator should have spawn_agent"
+        );
+    });
+
+    let role_subagent_thread = cx.new(|cx| {
+        let mut thread = Thread::new_subagent(&orchestrator_thread, None, cx);
+        thread.add_default_tools(environment, cx);
+        thread
+    });
+    role_subagent_thread.read_with(cx, |thread, _| {
+        assert_eq!(thread.depth(), 2);
+        assert!(
+            !thread.has_registered_tool(SpawnAgentTool::NAME),
+            "depth-2 role sub-agent should not have spawn_agent"
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
     let fake = init_test(cx);
 
@@ -10792,12 +10878,10 @@ async fn test_dump_tool_schema_sizes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAppContext) {
+async fn test_composer_fan_out_prepares_one_spawn_spec_per_queued_plan(cx: &mut TestAppContext) {
     init_test(cx);
     let _store_guard = crate::isolated_plan_store_for_test();
 
-    // Seed the queue: three queued plans, budget 2 -> only the first two in
-    // queue_rank order should get a driver thread.
     crate::with_plan_store(|store| {
         store.enqueue_plan("plan-a", 10, 1, None)?;
         store.enqueue_plan("plan-b", 20, 1, None)?;
@@ -10806,14 +10890,15 @@ async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAp
     })
     .unwrap();
 
-    let environment = Rc::new(FakeThreadEnvironment::default().with_sibling_threads());
+    let environment = Rc::new(FakeThreadEnvironment::default());
     #[allow(clippy::arc_with_non_send_sync)]
-    let tool = Arc::new(ComposerTool::new(environment.clone()));
+    let tool = Arc::new(ComposerTool::new());
     let (event_stream, _rx) = ToolCallEventStream::test();
 
     let input = ComposerToolInput {
         operation: ComposerOperation::FanOut,
         plan_id: None,
+        session_id: None,
         rank: None,
         budget: None,
         total_budget: Some(2),
@@ -10822,27 +10907,84 @@ async fn test_composer_fan_out_starts_one_driver_per_queued_plan(cx: &mut TestAp
     let result = task.await.unwrap();
 
     let drivers = match result {
-        ComposerToolOutput::Started { drivers } => drivers,
-        other => panic!("expected Started, got {other:?}"),
+        ComposerToolOutput::Prepared { drivers } => drivers,
+        other => panic!("expected Prepared, got {other:?}"),
     };
-    assert_eq!(drivers.len(), 2, "budget 2 should start two drivers");
-    assert_eq!(drivers[0].plan_id, "plan-a");
-    assert_eq!(drivers[1].plan_id, "plan-b");
+    let driver_plan_ids: Vec<&str> = drivers
+        .iter()
+        .map(|driver| driver.plan_id.as_str())
+        .collect();
+    assert_eq!(driver_plan_ids, vec!["plan-a", "plan-b"]);
+    assert_eq!(drivers[0].label, "Driver: plan-a");
+    assert_eq!(drivers[1].label, "Driver: plan-b");
 
-    let requests = environment.sibling_thread_requests();
-    assert_eq!(requests.len(), 2);
-    for (request, plan_id) in requests.iter().zip(["plan-a", "plan-b"]) {
-        assert!(request.driver, "composer drivers must set driver: true");
-        assert_eq!(request.plan_path.as_deref(), Some(plan_id));
-        assert_eq!(request.title.to_string(), format!("Driver: {plan_id}"));
-        assert!(request.prompt.contains("orchestrating, not doing"));
+    for (driver, plan_id) in drivers.iter().zip(["plan-a", "plan-b"]) {
+        assert!(driver.message.contains("orchestrating, not doing"));
+        assert!(driver.message.contains(plan_id));
+        assert!(driver.message.contains("dev-flow"));
+        for required in ["spawn_agent", "skill", "edit_file"] {
+            assert!(
+                driver.tools.iter().any(|tool| tool == required),
+                "orchestrator allowlist should include `{required}`"
+            );
+        }
+        assert!(
+            !driver.tools.iter().any(|tool| tool == "ask_user"),
+            "orchestrator allowlist should not include `ask_user`"
+        );
     }
 
-    // Each started driver's session id is recorded as its plan's queue holder.
+    assert!(
+        environment.subagent_creations().is_empty(),
+        "fan_out must not spawn sub-agents"
+    );
+
     crate::with_plan_store(|store| {
-        let entry = store.queue_entry("plan-a")?.expect("plan-a queue row");
+        for plan_id in ["plan-a", "plan-b"] {
+            let entry = store.queue_entry(plan_id)?.expect("queue row");
+            assert_eq!(entry.state, "queued");
+            assert_eq!(entry.holder, None);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+async fn test_composer_dispatch_marks_queue_running_with_holder(cx: &mut TestAppContext) {
+    init_test(cx);
+    let _store_guard = crate::isolated_plan_store_for_test();
+
+    crate::with_plan_store(|store| {
+        store.enqueue_plan("plan-a", 10, 1, None)?;
+        Ok(())
+    })
+    .unwrap();
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    let tool = Arc::new(ComposerTool::new());
+    let (event_stream, _rx) = ToolCallEventStream::test();
+
+    let input = ComposerToolInput {
+        operation: ComposerOperation::Dispatch,
+        plan_id: Some("plan-a".into()),
+        session_id: Some("orchestrator-1".into()),
+        rank: None,
+        budget: None,
+        total_budget: None,
+    };
+    let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
+    let result = task.await.unwrap();
+
+    assert!(
+        matches!(result, ComposerToolOutput::Success { .. }),
+        "expected Success, got {result:?}"
+    );
+
+    crate::with_plan_store(|store| {
+        let entry = store.queue_entry("plan-a")?.expect("queue row");
         assert_eq!(entry.state, "running");
-        assert_eq!(entry.holder.as_deref(), Some("fake-sibling-session"));
+        assert_eq!(entry.holder.as_deref(), Some("orchestrator-1"));
         Ok(())
     })
     .unwrap();
