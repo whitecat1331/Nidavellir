@@ -176,7 +176,7 @@ impl AgentTool for ComposerTool {
         _event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |_cx| {
             let input = input.recv().await.map_err(|e| ComposerToolOutput::Error {
                 error: format!("Failed to receive composer tool input: {e}"),
             })?;
