@@ -81,7 +81,11 @@ const TOOL_CALL_INTERRUPTED_BY_FOLLOW_UP_MESSAGE: &str =
     "Permission denied: user sent a follow-up message instead of approving the tool call.";
 pub(crate) const FOLLOW_UP_PERMISSION_DENIED_OPTION_ID: &str = "follow_up_permission_denied";
 pub const MAX_TOOL_NAME_LENGTH: usize = 64;
-pub const MAX_SUBAGENT_DEPTH: u8 = 1;
+/// Depth ceiling for nested sub-agents: root (0) → orchestrator sub-agent (1)
+/// → role-scoped sub-agent (2). The composer's nested fan-out spawns an
+/// orchestrator at depth 1, which in turn spawns its node sub-agents at depth
+/// 2; anything deeper is refused.
+pub const MAX_SUBAGENT_DEPTH: u8 = 2;
 
 pub(crate) fn provider_compatible_tool_name(tool_name: &str) -> String {
     let mut sanitized = String::new();
@@ -2536,7 +2540,7 @@ impl Thread {
         // to the model is gated by `CreateThreadToolFeatureFlag` in
         // `Thread::enabled_tools`.
         self.add_tool(CreateThreadTool::new(environment.clone()));
-        self.add_tool(ComposerTool::new(environment.clone()));
+        self.add_tool(ComposerTool::new());
         // Stable-channel UI driver. Installing the host and exposing this tool
         // are gated by the same channel predicate, so a dev/nightly/preview
         // build has neither.
