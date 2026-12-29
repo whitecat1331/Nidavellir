@@ -14,7 +14,7 @@ use acp_thread::{
 };
 use agent::{
     SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue, SkillLoadingIssueKind,
-    SkillLoadingIssuesUpdated, ThreadSandbox, VerifiedSandboxStatus,
+    SkillLoadingIssuesUpdated, TOOL_CANCELED_MESSAGE, ThreadSandbox, VerifiedSandboxStatus,
 };
 use agent_settings::UserAgentsMd;
 use agent_skills::MAX_SKILL_DESCRIPTION_LEN;
@@ -11698,7 +11698,7 @@ impl ThreadView {
         let is_cancelled = matches!(tool_call.status(), ToolCallStatus::Canceled)
             || tool_call.content().iter().any(|c| match c {
                 ToolCallContent::ContentBlock { block, .. } => {
-                    block.text_content(cx) == Some("User canceled")
+                    block.text_content(cx) == Some(TOOL_CANCELED_MESSAGE)
                 }
                 _ => false,
             });
@@ -12145,7 +12145,7 @@ impl ThreadView {
                 if let ToolCallContent::ContentBlock { block, .. } = content {
                     if let Some(source) = block.text_content(cx).filter(|source| !source.is_empty())
                     {
-                        if source == "User canceled" {
+                        if source == TOOL_CANCELED_MESSAGE {
                             return None;
                         } else {
                             return Some(SharedString::from(source));

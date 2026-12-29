@@ -873,6 +873,53 @@ async fn test_basic_tool_calls(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_incomplete_tool_input_emits_canceled_stop(cx: &mut TestAppContext) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            thread.add_tool(EchoTool);
+            thread.send(ClientUserMessageId::new(), ["Run the echo tool."], cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Stream a tool use whose input never completes before the stream ends.
+    // `EchoTool` does not support input streaming, so no tool task is scheduled
+    // and the pending tool call must still be transitioned out of `Pending`.
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: "incomplete_1".into(),
+            name: EchoTool::NAME.into(),
+            raw_input: "{\"text\":".into(),
+            input: language_model::LanguageModelToolUseInput::Json(json!({"text": "hi"})),
+            is_input_complete: false,
+            thought_signature: None,
+        }),
+    );
+    fake.end_last(&model);
+    cx.run_until_parked();
+
+    let mut saw_cancelled_stop = false;
+    while let Some(event) = events.next().await {
+        if let Ok(ThreadEvent::Stop(acp::StopReason::Cancelled)) = event {
+            saw_cancelled_stop = true;
+        }
+    }
+
+    assert!(
+        saw_cancelled_stop,
+        "incomplete tool input should end the turn with StopReason::Cancelled"
+    );
+}
+
+#[gpui::test]
 #[cfg_attr(not(feature = "e2e"), ignore)]
 async fn test_streaming_tool_calls(cx: &mut TestAppContext) {
     let ThreadTest { thread, .. } = setup(cx, TestModel::Sonnet4).await;
