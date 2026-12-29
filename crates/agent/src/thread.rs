@@ -5313,8 +5313,7 @@ impl Thread {
             };
 
             if !message.tool_results.contains_key(&tool_use.id) {
-                cancelled_tool_calls
-                    .push(scoped_tool_call_id(owning_message_ix, &tool_use.id));
+                cancelled_tool_calls.push(scoped_tool_call_id(owning_message_ix, &tool_use.id));
                 message.tool_results.insert(
                     tool_use.id.clone(),
                     LanguageModelToolResult {
