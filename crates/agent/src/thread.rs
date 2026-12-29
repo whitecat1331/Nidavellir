@@ -76,7 +76,7 @@ use task::{DebugScenario, SharedTaskContext};
 use util::{ResultExt, debug_panic, markdown::MarkdownCodeBlock, paths::PathStyle};
 use uuid::Uuid;
 
-const TOOL_CANCELED_MESSAGE: &str = "Tool canceled by user";
+pub const TOOL_CANCELED_MESSAGE: &str = "Tool canceled by user";
 const TOOL_CALL_INTERRUPTED_BY_FOLLOW_UP_MESSAGE: &str =
     "Permission denied: user sent a follow-up message instead of approving the tool call.";
 pub(crate) const FOLLOW_UP_PERMISSION_DENIED_OPTION_ID: &str = "follow_up_permission_denied";
@@ -3386,9 +3386,13 @@ impl Thread {
                 _ = this.update(cx, |this, cx| this.flush_pending_message(cx));
 
                 match turn_result {
-                    Ok(()) => {
+                    Ok(had_incomplete_tool_input) => {
                         log::debug!("Turn execution completed");
-                        event_stream.send_stop(acp::StopReason::EndTurn);
+                        if had_incomplete_tool_input {
+                            event_stream.send_stop(acp::StopReason::Cancelled);
+                        } else {
+                            event_stream.send_stop(acp::StopReason::EndTurn);
+                        }
                     }
                     Err(error) => {
                         log::error!("Turn execution failed: {:?}", error);
@@ -3419,7 +3423,7 @@ impl Thread {
         event_stream: &ThreadEventStream,
         mut cancellation_rx: watch::Receiver<bool>,
         cx: &mut AsyncApp,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut attempt = 0;
         let mut intent = CompletionIntent::UserPrompt;
         // Set when a refusal fallback occurs so subsequent iterations use the fallback model.
@@ -3427,6 +3431,7 @@ impl Thread {
         // Tracks whether the budget gate below already forced one compaction
         // attempt this turn, so a failing forced compaction doesn't loop.
         let mut forced_compaction_attempted = false;
+        let mut had_incomplete_tool_input = false;
         loop {
             match Self::perform_compaction_if_needed(
                 this,
@@ -3445,7 +3450,7 @@ impl Thread {
                     this.update(cx, |this, _| {
                         this.emit_compaction_telemetry_outcome("canceled", None)
                     })?;
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(error) => {
                     log::error!("Compaction failed: {}", error);
@@ -3467,7 +3472,7 @@ impl Thread {
                                     this.update(cx, |this, _| {
                                         this.emit_compaction_telemetry_outcome("canceled", None)
                                     })?;
-                                    return Ok(());
+                                    return Ok(false);
                                 }
                                 Ok(ControlFlow::Continue(())) => {
                                     this.update(cx, |this, _| {
@@ -3538,7 +3543,7 @@ impl Thread {
                     .await
                     {
                         Ok(ControlFlow::Continue(())) => continue,
-                        Ok(ControlFlow::Break(())) => return Ok(()),
+                        Ok(ControlFlow::Break(())) => return Ok(false),
                         Err(error) => {
                             log::error!(
                                 "Forced compaction before context-limit stop failed: {error}"
@@ -3546,7 +3551,9 @@ impl Thread {
                         }
                     }
                 }
-                return Self::stop_at_context_limit(this, event_stream, cx).await;
+                return Self::stop_at_context_limit(this, event_stream, cx)
+                    .await
+                    .map(|()| false);
             }
 
             telemetry::event!(
@@ -3755,16 +3762,20 @@ impl Thread {
                 Self::process_tool_result(this, event_stream, cx, owning_message_ix, tool_result)?;
             }
 
-            this.update(cx, |this, cx| {
-                this.flush_pending_message(cx);
+            let cancelled_tool_calls = this.update(cx, |this, cx| {
+                let cancelled_tool_calls = this.flush_pending_message(cx);
                 if this.title.is_none() {
                     this.generate_title(cx);
                 }
+                cancelled_tool_calls
             })?;
+            if !cancelled_tool_calls.is_empty() {
+                had_incomplete_tool_input = true;
+            }
 
             if cancelled {
                 log::debug!("Turn cancelled by user, exiting");
-                return Ok(());
+                return Ok(false);
             }
 
             if let Some(error) = error {
@@ -3779,7 +3790,7 @@ impl Thread {
                 )
                 .await?
                 {
-                    ControlFlow::Break(_) => return Ok(()),
+                    ControlFlow::Break(_) => return Ok(false),
                     ControlFlow::Continue(_) => {}
                 }
                 this.update(cx, |this, _cx| {
@@ -3791,13 +3802,13 @@ impl Thread {
                     }
                 })?;
             } else if end_turn {
-                return Ok(());
+                return Ok(had_incomplete_tool_input);
             } else {
                 let end_at_boundary =
                     this.update(cx, |this, _| this.end_turn_at_next_boundary())?;
                 if end_at_boundary {
                     log::debug!("Steering message queued, ending turn at message boundary");
-                    return Ok(());
+                    return Ok(false);
                 }
                 intent = CompletionIntent::ToolResults;
                 attempt = 0;
@@ -5285,21 +5296,24 @@ impl Thread {
         self.pending_message.get_or_insert_default()
     }
 
-    fn flush_pending_message(&mut self, cx: &mut Context<Self>) {
+    fn flush_pending_message(&mut self, cx: &mut Context<Self>) -> Vec<acp::ToolCallId> {
         let Some(mut message) = self.pending_message.take() else {
-            return;
+            return Vec::new();
         };
 
         if message.content.is_empty() {
-            return;
+            return Vec::new();
         }
 
+        let owning_message_ix = self.messages.len();
+        let mut cancelled_tool_calls = Vec::new();
         for content in &message.content {
             let AgentMessageContent::ToolUse(tool_use) = content else {
                 continue;
             };
 
             if !message.tool_results.contains_key(&tool_use.id) {
+                cancelled_tool_calls.push(scoped_tool_call_id(owning_message_ix, &tool_use.id));
                 message.tool_results.insert(
                     tool_use.id.clone(),
                     LanguageModelToolResult {
@@ -5318,7 +5332,8 @@ impl Thread {
         self.messages.push(Arc::new(Message::Agent(message)));
         self.updated_at = Utc::now();
         self.clear_summary();
-        cx.notify()
+        cx.notify();
+        cancelled_tool_calls
     }
 
     pub(crate) fn build_completion_request(
