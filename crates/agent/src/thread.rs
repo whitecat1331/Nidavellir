@@ -3551,7 +3551,9 @@ impl Thread {
                         }
                     }
                 }
-                return Self::stop_at_context_limit(this, event_stream, cx).await;
+                return Self::stop_at_context_limit(this, event_stream, cx)
+                    .await
+                    .map(|()| false);
             }
 
             telemetry::event!(
