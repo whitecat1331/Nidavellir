@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::rc::Rc;
 use std::sync::Arc;
+use util::ResultExt;
 
 use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 
@@ -73,6 +74,12 @@ pub struct SpawnAgentToolInput {
     /// unrestricted subagent (plan 1.33 Phase 6 role-scoped allowlist).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+    /// When true, spawn the sub-agent and return its session id immediately
+    /// (non-blocking); the sub-agent's final report is delivered back to this
+    /// thread as a steering message when it completes. Used by the composer's
+    /// asynchronous fan-out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_blocking: Option<bool>,
 }
 
 fn deserialize_session_id<'de, D>(deserializer: D) -> Result<Option<acp::SessionId>, D::Error>
@@ -196,6 +203,7 @@ impl AgentTool for SpawnAgentTool {
                 session_id,
                 model,
                 tools,
+                non_blocking,
             } = input;
             let (subagent, mut session_info) = cx.update(|cx| {
                 let subagent = match (session_id, model) {
@@ -232,6 +240,30 @@ impl AgentTool for SpawnAgentTool {
 
                 Ok((subagent, session_info))
             })?;
+
+            if non_blocking == Some(true) {
+                let subagent_for_task = subagent.clone();
+                let message_for_task = message.clone();
+                cx.spawn(async move |cx| {
+                    let output = match subagent_for_task.send(message_for_task, cx).await {
+                        Ok(output) => truncate_subagent_output(&output),
+                        Err(error) => truncate_subagent_output(&error.to_string()),
+                    };
+                    subagent_for_task
+                        .report_to_parent(output, cx)
+                        .await
+                        .log_err();
+                })
+                .detach();
+
+                let session_id = session_info.session_id.clone();
+                return Ok(SpawnAgentToolOutput::Success {
+                    session_id,
+                    session_info,
+                    output: "Spawned non-blocking sub-agent; its final report will be delivered as a steering message when it completes."
+                        .to_string(),
+                });
+            }
 
             let send_result = subagent.send(message, cx).await;
 
@@ -353,6 +385,24 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(input.session_id.unwrap().to_string(), "existing-session");
+    }
+
+    #[test]
+    fn deserializes_non_blocking() {
+        let input: SpawnAgentToolInput = serde_json::from_value(json!({
+            "label": "l",
+            "message": "m",
+            "non_blocking": true,
+        }))
+        .unwrap();
+        assert_eq!(input.non_blocking, Some(true));
+
+        let input: SpawnAgentToolInput = serde_json::from_value(json!({
+            "label": "l",
+            "message": "m",
+        }))
+        .unwrap();
+        assert_eq!(input.non_blocking, None);
     }
 
     #[test]

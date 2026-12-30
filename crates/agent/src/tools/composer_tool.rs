@@ -18,9 +18,14 @@ use crate::{AgentTool, ToolCallEventStream, ToolInput};
 /// returns one spawn spec (label, message, tools) per plan *without spawning*
 /// — a single tool call can carry only one `subagent_session_info`, so the
 /// composer then calls `spawn_agent` once per spec (passing label, message, and
-/// tools verbatim) and finally calls `dispatch { plan_id, session_id }` per
-/// result so the queue holder records the orchestrator session id. The nested
-/// orchestrator in turn spawns one role-scoped sub-agent per dev-flow node.
+/// tools verbatim, with `non_blocking: true`) and finally calls
+/// `dispatch { plan_id, session_id }` per returned session id — all in one
+/// turn, so the queue holder is recorded at spawn and the composer ends its
+/// turn without waiting on any orchestrator. Each orchestrator's final report
+/// is later delivered back to the composer as a steering message, resuming it
+/// at a turn boundary so it can validate the artifact and advance that plan.
+/// The nested orchestrator in turn spawns one role-scoped sub-agent per
+/// dev-flow node.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct ComposerToolInput {
@@ -61,7 +66,8 @@ pub enum ComposerOperation {
     /// List the composer queue.
     Queue,
     /// Select queued plans up to the budget and return one spawn spec per plan
-    /// (label, message, tools) without spawning any sub-agent.
+    /// (label, message, tools); the composer spawns each spec non-blocking (with
+    /// `non_blocking: true`) and dispatches it immediately.
     FanOut,
     /// Record the orchestrator session id that owns a queued plan.
     Dispatch,
