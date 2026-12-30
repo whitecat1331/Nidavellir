@@ -847,6 +847,13 @@ pub trait SubagentHandle {
     fn num_entries(&self, cx: &App) -> usize;
     /// Runs a turn for a given message and returns both the response and the index of that output message.
     fn send(&self, message: String, cx: &AsyncApp) -> Task<Result<String>>;
+    /// Reports the sub-agent's final output back to the thread that spawned it.
+    /// Non-blocking spawns use this so a finished orchestrator can resume the
+    /// composer without the composer having waited on the turn. The default is
+    /// a no-op so test fakes that never report a completion still compile.
+    fn report_to_parent(&self, _output: String, _cx: &AsyncApp) -> Task<Result<()>> {
+        Task::ready(Ok(()))
+    }
 }
 
 pub trait ThreadEnvironment {
