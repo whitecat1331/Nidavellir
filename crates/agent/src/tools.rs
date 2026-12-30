@@ -1,3 +1,4 @@
+// Declares the agent tool submodules and shared helpers for the tool surface.
 mod apply_code_action_tool;
 mod ask_user_tool;
 mod browser_tool;
