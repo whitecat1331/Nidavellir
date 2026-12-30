@@ -1796,7 +1796,7 @@ impl ThreadView {
 
         if is_editor_empty {
             if let Some(entry) = self.message_queue.try_fast_track(is_generating) {
-                self.dispatch_queued_entry(entry, window, cx);
+                self.dispatch_queued_entry(entry, window, cx, true);
             }
             return;
         }
@@ -2586,7 +2586,12 @@ impl ThreadView {
             // mark the dispatch in flight to stop a second steering message from
             // cancelling this one's turn.
             self.steering_dispatch_in_flight = true;
-            self.dispatch_queued_entry(entry, window, cx);
+            // Don't cancel running sub-agents here. The thread is Idle on this
+            // branch, so there is no turn to cancel; the orchestrator reports
+            // that arrive while siblings are still running must not drain
+            // `running_subagents` and abort them (their `send()` would return
+            // "User canceled").
+            self.dispatch_queued_entry(entry, window, cx, false);
             return;
         }
 
@@ -2696,18 +2701,21 @@ impl ThreadView {
     ) {
         let is_generating = self.thread.read(cx).status() == acp_thread::ThreadStatus::Generating;
         if let Some(entry) = self.message_queue.send_now(id, is_generating) {
-            self.dispatch_queued_entry(entry, window, cx);
+            self.dispatch_queued_entry(entry, window, cx, true);
         }
     }
 
     /// The shared "actually send this entry" path, used by fast-track,
     /// auto-processing on Stopped, and "Send Now". The entry must already have
-    /// been removed from the queue.
+    /// been removed from the queue. `cancel_running` cancels the running turn
+    /// (and any sub-agents) before sending; steering dispatch from an Idle
+    /// thread passes `false` so sibling orchestrators are not aborted.
     pub fn dispatch_queued_entry(
         &mut self,
         entry: QueueEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
+        cancel_running: bool,
     ) {
         self.sync_queue_flag_to_native_thread(cx);
 
@@ -2733,7 +2741,11 @@ impl ThreadView {
             })
             .is_some();
 
-        let cancelled = self.thread.update(cx, |thread, cx| thread.cancel(cx));
+        let cancelled = if cancel_running {
+            self.thread.update(cx, |thread, cx| thread.cancel(cx))
+        } else {
+            Task::ready(())
+        };
 
         let workspace = self.workspace.clone();
 

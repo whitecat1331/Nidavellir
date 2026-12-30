@@ -2005,7 +2005,7 @@ impl ConversationView {
                             .message_queue
                             .on_generation_stopped(is_first_editor_focused)
                         {
-                            active.dispatch_queued_entry(entry, window, cx);
+                            active.dispatch_queued_entry(entry, window, cx, true);
                             true
                         } else {
                             false
