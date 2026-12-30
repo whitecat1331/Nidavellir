@@ -335,6 +335,7 @@ impl Conversation {
                     | AcpThreadEvent::EntriesRemoved(_)
                     | AcpThreadEvent::Retry(_)
                     | AcpThreadEvent::SubagentSpawned(_)
+                    | AcpThreadEvent::SubagentCompleted { .. }
                     | AcpThreadEvent::Stopped { .. }
                     | AcpThreadEvent::Error
                     | AcpThreadEvent::LoadError(_)
@@ -755,6 +756,7 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::ModeUpdated(_)
         | AcpThreadEvent::ConfigOptionsUpdated(_)
         | AcpThreadEvent::SubagentSpawned(_)
+        | AcpThreadEvent::SubagentCompleted { .. }
         | AcpThreadEvent::NoticesUpdated
         | AcpThreadEvent::PromptUpdated => false,
     }
@@ -1872,6 +1874,23 @@ impl ConversationView {
             }
             AcpThreadEvent::SubagentSpawned(subagent_session_id) => {
                 self.load_subagent_session(subagent_session_id.clone(), session_id, window, cx)
+            }
+            AcpThreadEvent::SubagentCompleted { output, .. } => {
+                // A non-blocking sub-agent (e.g. an orchestrator the composer
+                // spawned) finished its turn. Deliver its report to the thread
+                // that spawned it as a steering message so that thread resumes
+                // at the next turn boundary and validates the artifact, rather
+                // than waiting on the child inside its own turn.
+                if let Some(active) = self.thread_view(&session_id) {
+                    let text = format!("Sub-agent report (session {session_id}):\n\n{output}");
+                    let content =
+                        vec![acp_v1::ContentBlock::Text(acp_v1::TextContent::new(
+                            text,
+                        ))];
+                    active.update(cx, |active, cx| {
+                        active.add_steering_message(content, window, cx);
+                    });
+                }
             }
             AcpThreadEvent::ToolAuthorizationRequested(_) => {
                 self.notify_with_sound("Waiting for tool confirmation", IconName::Info, window, cx);

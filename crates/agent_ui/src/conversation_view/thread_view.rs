@@ -2525,6 +2525,65 @@ impl ThreadView {
         cx.notify();
     }
 
+    /// Enqueue a system-originated steering message (e.g. a non-blocking
+    /// sub-agent's final report). Unlike `add_to_queue`, this always marks the
+    /// entry `steer: true` so it interrupts a generating thread at the next
+    /// turn boundary, and when the thread is already idle it dispatches
+    /// immediately so the parent resumes without waiting for a stop event that
+    /// will never arrive.
+    pub fn add_steering_message(
+        &mut self,
+        content: Vec<acp_v1::ContentBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.message_queue.next_id();
+
+        let editor = cx.new(|cx| {
+            let mut editor = MessageEditor::new(
+                self.workspace.clone(),
+                self.project.clone(),
+                None,
+                self.session_capabilities.clone(),
+                self.agent_id.clone(),
+                "",
+                EditorMode::AutoHeight {
+                    min_lines: 1,
+                    max_lines: Some(10),
+                },
+                window,
+                cx,
+            );
+            editor.set_read_only(true, cx);
+            editor.set_message(content.clone(), window, cx);
+            editor
+        });
+
+        let subscription =
+            cx.subscribe_in(&editor, window, move |this, _editor, event, window, cx| {
+                this.handle_queue_editor_event(id, event, window, cx);
+            });
+
+        let entry = QueueEntry {
+            id,
+            content,
+            tracked_buffers: Vec::new(),
+            steer: true,
+            editor,
+            _subscription: subscription,
+        };
+
+        let is_idle = self.thread.read(cx).status() == acp_thread::ThreadStatus::Idle;
+        if is_idle {
+            self.dispatch_queued_entry(entry, window, cx);
+            return;
+        }
+
+        self.message_queue.enqueue(entry);
+        self.sync_queue_flag_to_native_thread(cx);
+        cx.notify();
+    }
+
     fn handle_queue_editor_event(
         &mut self,
         id: QueueEntryId,
