@@ -1883,10 +1883,7 @@ impl ConversationView {
                 // than waiting on the child inside its own turn.
                 if let Some(active) = self.thread_view(&session_id) {
                     let text = format!("Sub-agent report (session {session_id}):\n\n{output}");
-                    let content =
-                        vec![acp_v1::ContentBlock::Text(acp_v1::TextContent::new(
-                            text,
-                        ))];
+                    let content = vec![acp_v1::ContentBlock::Text(acp_v1::TextContent::new(text))];
                     active.update(cx, |active, cx| {
                         active.add_steering_message(content, window, cx);
                     });

@@ -5219,10 +5219,7 @@ impl AcpThread {
         output: String,
         cx: &mut Context<Self>,
     ) {
-        cx.emit(AcpThreadEvent::SubagentCompleted {
-            session_id,
-            output,
-        });
+        cx.emit(AcpThreadEvent::SubagentCompleted { session_id, output });
     }
 
     pub fn update_token_usage(&mut self, usage: Option<TokenUsage>, cx: &mut Context<Self>) {
