@@ -1802,6 +1802,9 @@ impl ConversationView {
             AcpThreadEvent::StatusChanged => {
                 if let Some(active) = self.thread_view(&session_id) {
                     active.update(cx, |active, cx| {
+                        // The turn has now started (or stopped), so the idle
+                        // fast-path in `add_steering_message` is safe to reuse.
+                        active.clear_steering_dispatch_in_flight(cx);
                         active.sync_reported_activity(cx);
                         active.sync_generating_indicator(cx);
                     });

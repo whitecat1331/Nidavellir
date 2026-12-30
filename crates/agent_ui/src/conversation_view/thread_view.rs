@@ -624,6 +624,12 @@ pub struct ThreadView {
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
     pub message_queue: MessageQueue,
+    /// Guards the idle fast-path in `add_steering_message`. `dispatch_queued_entry`
+    /// sends asynchronously, so the thread still reads `Idle` until the turn
+    /// actually starts. While a dispatch is in flight, additional steering
+    /// messages must queue instead of dispatching, otherwise the second
+    /// `thread.cancel()` cancels the first report's just-started turn.
+    steering_dispatch_in_flight: bool,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v1::ToolCallId>,
     pub is_loading_contents: bool,
@@ -1052,6 +1058,7 @@ impl ThreadView {
             should_be_following: false,
             editing_message: None,
             message_queue: MessageQueue::default(),
+            steering_dispatch_in_flight: false,
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
@@ -2574,7 +2581,11 @@ impl ThreadView {
         };
 
         let is_idle = self.thread.read(cx).status() == acp_thread::ThreadStatus::Idle;
-        if is_idle {
+        if is_idle && !self.steering_dispatch_in_flight {
+            // The thread reads `Idle` until the spawned send actually starts, so
+            // mark the dispatch in flight to stop a second steering message from
+            // cancelling this one's turn.
+            self.steering_dispatch_in_flight = true;
             self.dispatch_queued_entry(entry, window, cx);
             return;
         }
@@ -2657,6 +2668,13 @@ impl ThreadView {
         self.message_queue.toggle_steer(id);
         self.sync_queue_flag_to_native_thread(cx);
         cx.notify();
+    }
+
+    pub fn clear_steering_dispatch_in_flight(&mut self, cx: &mut Context<Self>) {
+        if self.steering_dispatch_in_flight {
+            self.steering_dispatch_in_flight = false;
+            cx.notify();
+        }
     }
 
     pub fn sync_queue_flag_to_native_thread(&self, cx: &mut Context<Self>) {
