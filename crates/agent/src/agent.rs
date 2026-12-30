@@ -4153,9 +4153,14 @@ impl SubagentHandle for NativeSubagentHandle {
         cx.spawn(async move |cx| {
             parent_acp_thread
                 .update(cx, |thread, cx| {
-                    thread.subagent_completed(session_id, output, cx)
+                    thread.subagent_completed(session_id.clone(), output, cx)
                 })
-                .map_err(|error| anyhow!("parent acp thread unavailable: {error}"))
+                .map_err(|error| {
+                    log::error!(
+                        "Failed to report sub-agent {session_id} to parent acp thread: {error}"
+                    );
+                    anyhow!("parent acp thread unavailable: {error}")
+                })
         })
     }
 }
