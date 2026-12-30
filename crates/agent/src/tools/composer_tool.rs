@@ -124,7 +124,9 @@ fn fanout_budget(entries: &[plan_store::QueueEntry]) -> i64 {
 }
 
 /// The prompt a nested orchestrator sub-agent is seeded with: the plan-driver
-/// loop, restated as orchestration instructions.
+/// loop plus its resource-arbiter rules (serialize the compiler VM via
+/// `verify_gate.py run`, and hit `claim.py merge-check --plan` before merging),
+/// restated as orchestration instructions.
 pub(crate) fn driver_brief(plan_id: &str) -> String {
     format!(
         "You are the orchestrator sub-agent for plan `{plan_id}`. Drive its dev-flow to \
@@ -134,9 +136,15 @@ pub(crate) fn driver_brief(plan_id: &str) -> String {
          `accept`) delegate the work to a role-scoped sub-agent via `spawn_agent` — set the \
          sub-agent's `tools` to the role's allowlist, put the full task in the message, and wait \
          for its final message, which is the node's artifact. Validate the artifact, then \
-         `advance` the gate. Run `verify` and `compile` yourself on the compiler VM; do not spawn \
-         a sub-agent for them. `merge`, `release`, and `complete` are human gates — stop and \
-         ask, never advance past them. If the plan itself is wrong (a missing step, a wrong \
+         `advance` the gate. Run `verify` and `compile` yourself on the compiler VM, one build at \
+         a time: route them through `zed-tools/buildbox/verify_gate.py run` (it holds \
+         `~/.verify-lock` on `zed-linux-build`); on a `REFUSED: … lock held` exit the resource is \
+         busy — wait and retry, do not record a failed gate and do not proceed past it. Before \
+         `merge`, run `zed-tools/workstreams/claim.py merge-check <id> --plan <plan-id>`; a \
+         `hard: actual file collision`, `hard: same branch`, or `hard: same file(s)` result is a \
+         claim collision — pause that plan's driver and surface it to the operator, never \
+         silently merge on top of it. `merge`, `release`, and `complete` are human gates — stop \
+         and ask, never advance past them. If the plan itself is wrong (a missing step, a wrong \
          acceptance criterion, a bad re-slice), propose the amendment as an edit-file diff the \
          operator accepts — never rewrite or complete the plan unilaterally. When you stop, \
          report the plan's current node and spend."
@@ -298,5 +306,34 @@ impl AgentTool for ComposerTool {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod driver_brief_tests {
+    use super::driver_brief;
+
+    #[test]
+    fn names_the_resource_arbiter_rules() {
+        let brief = driver_brief("my-plan");
+        assert!(
+            brief.contains("zed-tools/buildbox/verify_gate.py run"),
+            "seed prompt must route verify/compile through the shared build gate"
+        );
+        assert!(
+            brief.contains("REFUSED") && brief.contains("wait and retry"),
+            "seed prompt must wait and retry on a busy compiler-VM lock rather than fail the gate"
+        );
+        assert!(
+            brief.contains("zed-tools/workstreams/claim.py merge-check <id> --plan <plan-id>"),
+            "seed prompt must run the claim merge-check before merging"
+        );
+        assert!(brief.contains("hard: actual file collision"));
+        assert!(brief.contains("hard: same branch"));
+        assert!(brief.contains("hard: same file(s)"));
+        assert!(
+            brief.contains("pause that plan's driver and surface it to the operator"),
+            "seed prompt must pause on a claim collision instead of merging over it"
+        );
     }
 }
