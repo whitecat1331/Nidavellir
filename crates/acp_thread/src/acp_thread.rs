@@ -3593,6 +3593,11 @@ pub enum AcpThreadEvent {
     ElicitationResponded(ElicitationEntryId),
     Retry(RetryStatus),
     SubagentSpawned(acp_v1::SessionId),
+    /// A non-blocking sub-agent finished its turn; `output` is its final text.
+    SubagentCompleted {
+        session_id: acp_v1::SessionId,
+        output: String,
+    },
     Stopped {
         activity_generation: u64,
         activity_duration: Option<Duration>,
@@ -3737,6 +3742,7 @@ impl AcpThread {
                 | AcpThreadEvent::EntryUpdated(_)
                 | AcpThreadEvent::Retry(_)
                 | AcpThreadEvent::SubagentSpawned(_)
+                | AcpThreadEvent::SubagentCompleted { .. }
                 | AcpThreadEvent::Stopped { .. }
                 | AcpThreadEvent::Error
                 | AcpThreadEvent::LoadError(_)
@@ -5205,6 +5211,15 @@ impl AcpThread {
 
     pub fn subagent_spawned(&mut self, session_id: acp_v1::SessionId, cx: &mut Context<Self>) {
         cx.emit(AcpThreadEvent::SubagentSpawned(session_id));
+    }
+
+    pub fn subagent_completed(
+        &mut self,
+        session_id: acp_v1::SessionId,
+        output: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(AcpThreadEvent::SubagentCompleted { session_id, output });
     }
 
     pub fn update_token_usage(&mut self, usage: Option<TokenUsage>, cx: &mut Context<Self>) {

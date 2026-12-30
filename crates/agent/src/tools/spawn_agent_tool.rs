@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::rc::Rc;
 use std::sync::Arc;
+use util::ResultExt;
 
 use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 
@@ -73,6 +74,12 @@ pub struct SpawnAgentToolInput {
     /// unrestricted subagent (plan 1.33 Phase 6 role-scoped allowlist).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+    /// When true, spawn the sub-agent and return its session id immediately
+    /// (non-blocking); the sub-agent's final report is delivered back to this
+    /// thread as a steering message when it completes. Used by the composer's
+    /// asynchronous fan-out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_blocking: Option<bool>,
 }
 
 fn deserialize_session_id<'de, D>(deserializer: D) -> Result<Option<acp::SessionId>, D::Error>
@@ -196,6 +203,7 @@ impl AgentTool for SpawnAgentTool {
                 session_id,
                 model,
                 tools,
+                non_blocking,
             } = input;
             let (subagent, mut session_info) = cx.update(|cx| {
                 let subagent = match (session_id, model) {
@@ -233,56 +241,79 @@ impl AgentTool for SpawnAgentTool {
                 Ok((subagent, session_info))
             })?;
 
-            let send_result = subagent.send(message, cx).await;
+            if non_blocking == Some(true) {
+                let subagent_for_task = subagent.clone();
+                cx.spawn(async move |cx| {
+                    let output = match subagent_for_task.send(message, cx).await {
+                        Ok(output) => truncate_subagent_output(&output),
+                        Err(error) => truncate_subagent_output(&error.to_string()),
+                    };
+                    subagent_for_task
+                        .report_to_parent(output, cx)
+                        .await
+                        .log_err();
+                })
+                .detach();
 
-            let status = if send_result.is_ok() {
-                "completed"
+                let session_id = session_info.session_id.clone();
+                Ok(SpawnAgentToolOutput::Success {
+                    session_id,
+                    session_info,
+                    output: "Spawned non-blocking sub-agent; its final report will be delivered as a steering message when it completes."
+                        .to_string(),
+                })
             } else {
-                "error"
-            };
-            telemetry::event!(
-                "Subagent Completed",
-                subagent_session = session_info.session_id.to_string(),
-                status,
-            );
+                let send_result = subagent.send(message, cx).await;
 
-            session_info.message_end_index =
-                cx.update(|cx| Some(subagent.num_entries(cx).saturating_sub(1)));
+                let status = if send_result.is_ok() {
+                    "completed"
+                } else {
+                    "error"
+                };
+                telemetry::event!(
+                    "Subagent Completed",
+                    subagent_session = session_info.session_id.to_string(),
+                    status,
+                );
 
-            let meta = Some(acp::Meta::from_iter([(
-                SUBAGENT_SESSION_INFO_META_KEY.into(),
-                serde_json::json!(&session_info),
-            )]));
+                session_info.message_end_index =
+                    cx.update(|cx| Some(subagent.num_entries(cx).saturating_sub(1)));
 
-            let (output, result) = match send_result {
-                Ok(output) => {
-                    let output = truncate_subagent_output(&output);
-                    (
-                        output.clone(),
-                        Ok(SpawnAgentToolOutput::Success {
-                            session_id: session_info.session_id.clone(),
-                            session_info,
-                            output,
-                        }),
-                    )
-                }
-                Err(e) => {
-                    let error = truncate_subagent_output(&e.to_string());
-                    (
-                        error.clone(),
-                        Err(SpawnAgentToolOutput::Error {
-                            session_id: Some(session_info.session_id.clone()),
-                            error,
-                            session_info: Some(session_info),
-                        }),
-                    )
-                }
-            };
-            event_stream.update_fields_with_meta(
-                acp::ToolCallUpdateFields::new().content(vec![output.into()]),
-                meta,
-            );
-            result
+                let meta = Some(acp::Meta::from_iter([(
+                    SUBAGENT_SESSION_INFO_META_KEY.into(),
+                    serde_json::json!(&session_info),
+                )]));
+
+                let (output, result) = match send_result {
+                    Ok(output) => {
+                        let output = truncate_subagent_output(&output);
+                        (
+                            output.clone(),
+                            Ok(SpawnAgentToolOutput::Success {
+                                session_id: session_info.session_id.clone(),
+                                session_info,
+                                output,
+                            }),
+                        )
+                    }
+                    Err(e) => {
+                        let error = truncate_subagent_output(&e.to_string());
+                        (
+                            error.clone(),
+                            Err(SpawnAgentToolOutput::Error {
+                                session_id: Some(session_info.session_id.clone()),
+                                error,
+                                session_info: Some(session_info),
+                            }),
+                        )
+                    }
+                };
+                event_stream.update_fields_with_meta(
+                    acp::ToolCallUpdateFields::new().content(vec![output.into()]),
+                    meta,
+                );
+                result
+            }
         })
     }
 
@@ -353,6 +384,24 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(input.session_id.unwrap().to_string(), "existing-session");
+    }
+
+    #[test]
+    fn deserializes_non_blocking() {
+        let input: SpawnAgentToolInput = serde_json::from_value(json!({
+            "label": "l",
+            "message": "m",
+            "non_blocking": true,
+        }))
+        .unwrap();
+        assert_eq!(input.non_blocking, Some(true));
+
+        let input: SpawnAgentToolInput = serde_json::from_value(json!({
+            "label": "l",
+            "message": "m",
+        }))
+        .unwrap();
+        assert_eq!(input.non_blocking, None);
     }
 
     #[test]

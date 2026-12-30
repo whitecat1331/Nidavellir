@@ -624,6 +624,12 @@ pub struct ThreadView {
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
     pub message_queue: MessageQueue,
+    /// Guards the idle fast-path in `add_steering_message`. `dispatch_queued_entry`
+    /// sends asynchronously, so the thread still reads `Idle` until the turn
+    /// actually starts. While a dispatch is in flight, additional steering
+    /// messages must queue instead of dispatching, otherwise the second
+    /// `thread.cancel()` cancels the first report's just-started turn.
+    steering_dispatch_in_flight: bool,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v1::ToolCallId>,
     pub is_loading_contents: bool,
@@ -1052,6 +1058,7 @@ impl ThreadView {
             should_be_following: false,
             editing_message: None,
             message_queue: MessageQueue::default(),
+            steering_dispatch_in_flight: false,
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
@@ -1789,7 +1796,7 @@ impl ThreadView {
 
         if is_editor_empty {
             if let Some(entry) = self.message_queue.try_fast_track(is_generating) {
-                self.dispatch_queued_entry(entry, window, cx);
+                self.dispatch_queued_entry(entry, window, cx, true);
             }
             return;
         }
@@ -2525,6 +2532,74 @@ impl ThreadView {
         cx.notify();
     }
 
+    /// Enqueue a system-originated steering message (e.g. a non-blocking
+    /// sub-agent's final report). Unlike `add_to_queue`, this always marks the
+    /// entry `steer: true` so it interrupts a generating thread at the next
+    /// turn boundary, and when the thread is already idle it dispatches
+    /// immediately so the parent resumes without waiting for a stop event that
+    /// will never arrive.
+    pub fn add_steering_message(
+        &mut self,
+        content: Vec<acp_v1::ContentBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.message_queue.next_id();
+
+        let editor = cx.new(|cx| {
+            let mut editor = MessageEditor::new(
+                self.workspace.clone(),
+                self.project.clone(),
+                None,
+                self.session_capabilities.clone(),
+                self.agent_id.clone(),
+                "",
+                EditorMode::AutoHeight {
+                    min_lines: 1,
+                    max_lines: Some(10),
+                },
+                window,
+                cx,
+            );
+            editor.set_read_only(true, cx);
+            editor.set_message(content.clone(), window, cx);
+            editor
+        });
+
+        let subscription =
+            cx.subscribe_in(&editor, window, move |this, _editor, event, window, cx| {
+                this.handle_queue_editor_event(id, event, window, cx);
+            });
+
+        let entry = QueueEntry {
+            id,
+            content,
+            tracked_buffers: Vec::new(),
+            steer: true,
+            editor,
+            _subscription: subscription,
+        };
+
+        let is_idle = self.thread.read(cx).status() == acp_thread::ThreadStatus::Idle;
+        if is_idle && !self.steering_dispatch_in_flight {
+            // The thread reads `Idle` until the spawned send actually starts, so
+            // mark the dispatch in flight to stop a second steering message from
+            // cancelling this one's turn.
+            self.steering_dispatch_in_flight = true;
+            // Don't cancel running sub-agents here. The thread is Idle on this
+            // branch, so there is no turn to cancel; the orchestrator reports
+            // that arrive while siblings are still running must not drain
+            // `running_subagents` and abort them (their `send()` would return
+            // "User canceled").
+            self.dispatch_queued_entry(entry, window, cx, false);
+            return;
+        }
+
+        self.message_queue.enqueue(entry);
+        self.sync_queue_flag_to_native_thread(cx);
+        cx.notify();
+    }
+
     fn handle_queue_editor_event(
         &mut self,
         id: QueueEntryId,
@@ -2600,6 +2675,13 @@ impl ThreadView {
         cx.notify();
     }
 
+    pub fn clear_steering_dispatch_in_flight(&mut self, cx: &mut Context<Self>) {
+        if self.steering_dispatch_in_flight {
+            self.steering_dispatch_in_flight = false;
+            cx.notify();
+        }
+    }
+
     pub fn sync_queue_flag_to_native_thread(&self, cx: &mut Context<Self>) {
         if let Some(native_thread) = self.as_native_thread(cx) {
             // By default queued messages wait for the turn to fully complete.
@@ -2619,18 +2701,21 @@ impl ThreadView {
     ) {
         let is_generating = self.thread.read(cx).status() == acp_thread::ThreadStatus::Generating;
         if let Some(entry) = self.message_queue.send_now(id, is_generating) {
-            self.dispatch_queued_entry(entry, window, cx);
+            self.dispatch_queued_entry(entry, window, cx, true);
         }
     }
 
     /// The shared "actually send this entry" path, used by fast-track,
     /// auto-processing on Stopped, and "Send Now". The entry must already have
-    /// been removed from the queue.
+    /// been removed from the queue. `cancel_running` cancels the running turn
+    /// (and any sub-agents) before sending; steering dispatch from an Idle
+    /// thread passes `false` so sibling orchestrators are not aborted.
     pub fn dispatch_queued_entry(
         &mut self,
         entry: QueueEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
+        cancel_running: bool,
     ) {
         self.sync_queue_flag_to_native_thread(cx);
 
@@ -2656,7 +2741,11 @@ impl ThreadView {
             })
             .is_some();
 
-        let cancelled = self.thread.update(cx, |thread, cx| thread.cancel(cx));
+        let cancelled = if cancel_running {
+            self.thread.update(cx, |thread, cx| thread.cancel(cx))
+        } else {
+            Task::ready(())
+        };
 
         let workspace = self.workspace.clone();
 

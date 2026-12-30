@@ -3783,6 +3783,7 @@ impl NativeThreadEnvironment {
             subagent_thread,
             acp_thread,
             parent_thread_entity,
+            self.acp_thread.clone(),
         )) as _)
     }
 }
@@ -4006,6 +4007,7 @@ pub struct NativeSubagentHandle {
     parent_thread: WeakEntity<Thread>,
     subagent_thread: Entity<Thread>,
     acp_thread: Entity<acp_thread::AcpThread>,
+    parent_acp_thread: WeakEntity<AcpThread>,
 }
 
 impl NativeSubagentHandle {
@@ -4014,12 +4016,14 @@ impl NativeSubagentHandle {
         subagent_thread: Entity<Thread>,
         acp_thread: Entity<acp_thread::AcpThread>,
         parent_thread_entity: Entity<Thread>,
+        parent_acp_thread: WeakEntity<AcpThread>,
     ) -> Self {
         NativeSubagentHandle {
             session_id,
             subagent_thread,
             parent_thread: parent_thread_entity.downgrade(),
             acp_thread,
+            parent_acp_thread,
         }
     }
 }
@@ -4139,6 +4143,24 @@ impl SubagentHandle for NativeSubagentHandle {
                     }
                 })
             }
+        })
+    }
+
+    fn report_to_parent(&self, output: String, cx: &AsyncApp) -> Task<Result<()>> {
+        let parent_acp_thread = self.parent_acp_thread.clone();
+        let session_id = self.session_id.clone();
+
+        cx.spawn(async move |cx| {
+            parent_acp_thread
+                .update(cx, |thread, cx| {
+                    thread.subagent_completed(session_id.clone(), output, cx)
+                })
+                .map_err(|error| {
+                    log::error!(
+                        "Failed to report sub-agent {session_id} to parent acp thread: {error}"
+                    );
+                    anyhow!("parent acp thread unavailable: {error}")
+                })
         })
     }
 }

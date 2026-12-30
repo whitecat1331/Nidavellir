@@ -335,6 +335,7 @@ impl Conversation {
                     | AcpThreadEvent::EntriesRemoved(_)
                     | AcpThreadEvent::Retry(_)
                     | AcpThreadEvent::SubagentSpawned(_)
+                    | AcpThreadEvent::SubagentCompleted { .. }
                     | AcpThreadEvent::Stopped { .. }
                     | AcpThreadEvent::Error
                     | AcpThreadEvent::LoadError(_)
@@ -755,6 +756,7 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::ModeUpdated(_)
         | AcpThreadEvent::ConfigOptionsUpdated(_)
         | AcpThreadEvent::SubagentSpawned(_)
+        | AcpThreadEvent::SubagentCompleted { .. }
         | AcpThreadEvent::NoticesUpdated
         | AcpThreadEvent::PromptUpdated => false,
     }
@@ -1790,6 +1792,9 @@ impl ConversationView {
             .as_connected()
             .is_some_and(|connected| connected.threads.contains_key(&session_id));
         if !has_thread {
+            log::warn!(
+                "Dropping thread event for session {session_id}: no thread view has been loaded"
+            );
             return;
         };
         let is_subagent = thread.read(cx).parent_session_id().is_some();
@@ -1800,6 +1805,9 @@ impl ConversationView {
             AcpThreadEvent::StatusChanged => {
                 if let Some(active) = self.thread_view(&session_id) {
                     active.update(cx, |active, cx| {
+                        // The turn has now started (or stopped), so the idle
+                        // fast-path in `add_steering_message` is safe to reuse.
+                        active.clear_steering_dispatch_in_flight(cx);
                         active.sync_reported_activity(cx);
                         active.sync_generating_indicator(cx);
                     });
@@ -1872,6 +1880,28 @@ impl ConversationView {
             }
             AcpThreadEvent::SubagentSpawned(subagent_session_id) => {
                 self.load_subagent_session(subagent_session_id.clone(), session_id, window, cx)
+            }
+            AcpThreadEvent::SubagentCompleted {
+                session_id: subagent_session_id,
+                output,
+            } => {
+                // A non-blocking sub-agent (e.g. an orchestrator the composer
+                // spawned) finished its turn. Deliver its report to the thread
+                // that spawned it as a steering message so that thread resumes
+                // at the next turn boundary and validates the artifact, rather
+                // than waiting on the child inside its own turn.
+                if let Some(active) = self.thread_view(&session_id) {
+                    let text =
+                        format!("Sub-agent report (session {subagent_session_id}):\n\n{output}");
+                    let content = vec![acp_v1::ContentBlock::Text(acp_v1::TextContent::new(text))];
+                    active.update(cx, |active, cx| {
+                        active.add_steering_message(content, window, cx);
+                    });
+                } else {
+                    log::warn!(
+                        "Dropping sub-agent report from session {subagent_session_id}: parent thread view unavailable"
+                    );
+                }
             }
             AcpThreadEvent::ToolAuthorizationRequested(_) => {
                 self.notify_with_sound("Waiting for tool confirmation", IconName::Info, window, cx);
@@ -1975,7 +2005,7 @@ impl ConversationView {
                             .message_queue
                             .on_generation_stopped(is_first_editor_focused)
                         {
-                            active.dispatch_queued_entry(entry, window, cx);
+                            active.dispatch_queued_entry(entry, window, cx, false);
                             true
                         } else {
                             false

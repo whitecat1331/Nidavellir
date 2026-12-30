@@ -847,6 +847,13 @@ pub trait SubagentHandle {
     fn num_entries(&self, cx: &App) -> usize;
     /// Runs a turn for a given message and returns both the response and the index of that output message.
     fn send(&self, message: String, cx: &AsyncApp) -> Task<Result<String>>;
+    /// Reports the sub-agent's final output back to the thread that spawned it.
+    /// Non-blocking spawns use this so a finished orchestrator can resume the
+    /// composer without the composer having waited on the turn. The default is
+    /// a no-op so test fakes that never report a completion still compile.
+    fn report_to_parent(&self, _output: String, _cx: &AsyncApp) -> Task<Result<()>> {
+        Task::ready(Ok(()))
+    }
 }
 
 pub trait ThreadEnvironment {
@@ -2852,6 +2859,15 @@ impl Thread {
             }
         }
 
+        self.cancel_running_turn(cx)
+    }
+
+    /// Cancels the current running turn without cancelling any still-running
+    /// sub-agents. `run_turn` calls this when a new turn starts so a
+    /// non-blocking orchestrator still registered in `running_subagents` is not
+    /// aborted by its parent's next turn (its `send()` would return
+    /// "User canceled").
+    fn cancel_running_turn(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(running_turn) = self.running_turn.take() else {
             self.flush_pending_message(cx);
             return Task::ready(());
@@ -3358,7 +3374,7 @@ impl Thread {
         // to avoid a race where the detached cancel task might flush the NEW
         // turn's pending message instead of the old one.
         self.flush_pending_message(cx);
-        self.cancel(cx).detach();
+        self.cancel_running_turn(cx).detach();
 
         let (events_tx, events_rx) = mpsc::unbounded::<Result<ThreadEvent>>();
         let event_stream = ThreadEventStream::new(events_tx);
