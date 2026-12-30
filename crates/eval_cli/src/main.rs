@@ -1114,6 +1114,9 @@ fn log_acp_thread_event(
         acp_thread::AcpThreadEvent::SubagentSpawned(session_id) => {
             eprintln!("[eval-cli] subagent spawned: {session_id}");
         }
+        acp_thread::AcpThreadEvent::SubagentCompleted { session_id, output } => {
+            eprintln!("[eval-cli] subagent completed: {session_id} ({output})");
+        }
         _ => {}
     }
 }
