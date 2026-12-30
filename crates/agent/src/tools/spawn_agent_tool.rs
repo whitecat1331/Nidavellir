@@ -243,9 +243,8 @@ impl AgentTool for SpawnAgentTool {
 
             if non_blocking == Some(true) {
                 let subagent_for_task = subagent.clone();
-                let message_for_task = message.clone();
                 cx.spawn(async move |cx| {
-                    let output = match subagent_for_task.send(message_for_task, cx).await {
+                    let output = match subagent_for_task.send(message, cx).await {
                         Ok(output) => truncate_subagent_output(&output),
                         Err(error) => truncate_subagent_output(&error.to_string()),
                     };
@@ -257,64 +256,64 @@ impl AgentTool for SpawnAgentTool {
                 .detach();
 
                 let session_id = session_info.session_id.clone();
-                return Ok(SpawnAgentToolOutput::Success {
+                Ok(SpawnAgentToolOutput::Success {
                     session_id,
                     session_info,
                     output: "Spawned non-blocking sub-agent; its final report will be delivered as a steering message when it completes."
                         .to_string(),
-                });
-            }
-
-            let send_result = subagent.send(message, cx).await;
-
-            let status = if send_result.is_ok() {
-                "completed"
+                })
             } else {
-                "error"
-            };
-            telemetry::event!(
-                "Subagent Completed",
-                subagent_session = session_info.session_id.to_string(),
-                status,
-            );
+                let send_result = subagent.send(message, cx).await;
 
-            session_info.message_end_index =
-                cx.update(|cx| Some(subagent.num_entries(cx).saturating_sub(1)));
+                let status = if send_result.is_ok() {
+                    "completed"
+                } else {
+                    "error"
+                };
+                telemetry::event!(
+                    "Subagent Completed",
+                    subagent_session = session_info.session_id.to_string(),
+                    status,
+                );
 
-            let meta = Some(acp::Meta::from_iter([(
-                SUBAGENT_SESSION_INFO_META_KEY.into(),
-                serde_json::json!(&session_info),
-            )]));
+                session_info.message_end_index =
+                    cx.update(|cx| Some(subagent.num_entries(cx).saturating_sub(1)));
 
-            let (output, result) = match send_result {
-                Ok(output) => {
-                    let output = truncate_subagent_output(&output);
-                    (
-                        output.clone(),
-                        Ok(SpawnAgentToolOutput::Success {
-                            session_id: session_info.session_id.clone(),
-                            session_info,
-                            output,
-                        }),
-                    )
-                }
-                Err(e) => {
-                    let error = truncate_subagent_output(&e.to_string());
-                    (
-                        error.clone(),
-                        Err(SpawnAgentToolOutput::Error {
-                            session_id: Some(session_info.session_id.clone()),
-                            error,
-                            session_info: Some(session_info),
-                        }),
-                    )
-                }
-            };
-            event_stream.update_fields_with_meta(
-                acp::ToolCallUpdateFields::new().content(vec![output.into()]),
-                meta,
-            );
-            result
+                let meta = Some(acp::Meta::from_iter([(
+                    SUBAGENT_SESSION_INFO_META_KEY.into(),
+                    serde_json::json!(&session_info),
+                )]));
+
+                let (output, result) = match send_result {
+                    Ok(output) => {
+                        let output = truncate_subagent_output(&output);
+                        (
+                            output.clone(),
+                            Ok(SpawnAgentToolOutput::Success {
+                                session_id: session_info.session_id.clone(),
+                                session_info,
+                                output,
+                            }),
+                        )
+                    }
+                    Err(e) => {
+                        let error = truncate_subagent_output(&e.to_string());
+                        (
+                            error.clone(),
+                            Err(SpawnAgentToolOutput::Error {
+                                session_id: Some(session_info.session_id.clone()),
+                                error,
+                                session_info: Some(session_info),
+                            }),
+                        )
+                    }
+                };
+                event_stream.update_fields_with_meta(
+                    acp::ToolCallUpdateFields::new().content(vec![output.into()]),
+                    meta,
+                );
+                result
+            }
         })
     }
 
