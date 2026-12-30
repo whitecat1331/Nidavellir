@@ -2859,6 +2859,15 @@ impl Thread {
             }
         }
 
+        self.cancel_running_turn(cx)
+    }
+
+    /// Cancels the current running turn without cancelling any still-running
+    /// sub-agents. `run_turn` calls this when a new turn starts so a
+    /// non-blocking orchestrator still registered in `running_subagents` is not
+    /// aborted by its parent's next turn (its `send()` would return
+    /// "User canceled").
+    fn cancel_running_turn(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(running_turn) = self.running_turn.take() else {
             self.flush_pending_message(cx);
             return Task::ready(());
@@ -3365,7 +3374,7 @@ impl Thread {
         // to avoid a race where the detached cancel task might flush the NEW
         // turn's pending message instead of the old one.
         self.flush_pending_message(cx);
-        self.cancel(cx).detach();
+        self.cancel_running_turn(cx).detach();
 
         let (events_tx, events_rx) = mpsc::unbounded::<Result<ThreadEvent>>();
         let event_stream = ThreadEventStream::new(events_tx);
