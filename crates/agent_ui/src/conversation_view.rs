@@ -1891,9 +1891,8 @@ impl ConversationView {
                 // at the next turn boundary and validates the artifact, rather
                 // than waiting on the child inside its own turn.
                 if let Some(active) = self.thread_view(&session_id) {
-                    let text = format!(
-                        "Sub-agent report (session {subagent_session_id}):\n\n{output}"
-                    );
+                    let text =
+                        format!("Sub-agent report (session {subagent_session_id}):\n\n{output}");
                     let content = vec![acp_v1::ContentBlock::Text(acp_v1::TextContent::new(text))];
                     active.update(cx, |active, cx| {
                         active.add_steering_message(content, window, cx);
