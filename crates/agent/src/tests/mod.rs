@@ -10956,6 +10956,7 @@ async fn test_composer_fan_out_prepares_one_spawn_spec_per_queued_plan(cx: &mut 
         budget: None,
         total_budget: Some(2),
         reason: None,
+        model: Some("deepseek/deepseek-flash".into()),
     };
     let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
     let result = task.await.unwrap();
@@ -10971,6 +10972,16 @@ async fn test_composer_fan_out_prepares_one_spawn_spec_per_queued_plan(cx: &mut 
     assert_eq!(driver_plan_ids, vec!["plan-a", "plan-b"]);
     assert_eq!(drivers[0].label, "Driver: plan-a");
     assert_eq!(drivers[1].label, "Driver: plan-b");
+    assert_eq!(
+        drivers[0].model,
+        Some("deepseek/deepseek-flash".to_string()),
+        "fan_out must thread the input model onto the prepared driver"
+    );
+    assert_eq!(
+        drivers[1].model,
+        Some("deepseek/deepseek-flash".to_string()),
+        "fan_out must thread the input model onto every prepared driver"
+    );
 
     for (driver, plan_id) in drivers.iter().zip(["plan-a", "plan-b"]) {
         assert!(driver.message.contains("orchestrating, not doing"));
@@ -11048,6 +11059,7 @@ async fn test_composer_queue_reports_driver_status(cx: &mut TestAppContext) {
         budget: None,
         total_budget: None,
         reason: None,
+        model: None,
     };
     let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
     let result = task.await.unwrap();
@@ -11092,6 +11104,7 @@ async fn test_composer_dispatch_marks_queue_running_with_holder(cx: &mut TestApp
         budget: None,
         total_budget: None,
         reason: None,
+        model: None,
     };
     let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
     let result = task.await.unwrap();
