@@ -55,6 +55,15 @@
 //! are `queue_halted` and `composer_tool::fan_out`, which selects nothing while
 //! `halted` is set.
 //!
+//! ## `scheduler_state`
+//!
+//! A single-row table (`id = 1`) holding the background scheduler's wake
+//! stamps: `last_wake` (the scheduler tick's `now` at its most recent wake) and
+//! `last_tick_at` (when that tick finished, success or failure). The writer is
+//! `PlanStore::record_scheduler_tick`; the reader is `scheduler_state`. The
+//! schedule itself is the wall-clock interval, so a restarted scheduler reads
+//! `last_wake` and fires overdue immediately instead of losing its place.
+//!
 //! ## `phases`
 //!
 //! | Column | Single writer | Readers |
@@ -717,6 +726,15 @@ pub struct QueueEntry {
     pub waiting_on: Vec<String>,
 }
 
+/// The scheduler's persisted wake stamps: when it last woke (the tick's `now`)
+/// and when that tick finished. Both are `None` until the scheduler's first
+/// tick.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SchedulerState {
+    pub last_wake: Option<String>,
+    pub last_tick_at: Option<String>,
+}
+
 /// Queue state of a plan waiting for a driver thread to pick it up.
 pub const QUEUE_STATE_QUEUED: &str = "queued";
 /// Queue state of a plan whose driver thread has been spawned.
@@ -981,6 +999,21 @@ impl PlanStore {
         connection.exec(indoc! {"
             INSERT OR IGNORE INTO composer_state (id, halted, updated_at)
             VALUES (1, 0, datetime('now'))
+        "})?()?;
+        // Single-row scheduler wake stamps (composer Phase 7): `last_wake` is
+        // the tick's `now`, `last_tick_at` the tick's completion; a restarted
+        // scheduler re-reads them from the store rather than an in-memory
+        // timer. Seeded so a later tick can UPDATE without an upsert race.
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS scheduler_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                last_wake TEXT,
+                last_tick_at TEXT
+            )
+        "})?()?;
+        connection.exec(indoc! {"
+            INSERT OR IGNORE INTO scheduler_state (id, last_wake, last_tick_at)
+            VALUES (1, NULL, NULL)
         "})?()?;
         Ok(())
     }
@@ -2260,6 +2293,40 @@ impl PlanStore {
         ))?;
         self.queue_entry(&plan_id)?
             .ok_or_else(|| anyhow::anyhow!("mark_queue_running: `{plan_id}` vanished after update"))
+    }
+
+    /// Record a background scheduler tick: persist the tick's `now` as
+    /// `last_wake` and its completion stamp as `last_tick_at`. The schedule is
+    /// the wall-clock interval between `last_wake` and the next due time, so a
+    /// restarted scheduler re-derives an overdue fire from the store rather
+    /// than from an in-memory timer it lost.
+    pub fn record_scheduler_tick(
+        &self,
+        last_wake: chrono::DateTime<chrono::Utc>,
+        last_tick_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        let mut update = self.connection.exec_bound::<(String, String)>(indoc! {"
+            UPDATE scheduler_state SET last_wake = ?1, last_tick_at = ?2 WHERE id = 1
+        "})?;
+        update((
+            last_wake.to_rfc3339(),
+            last_tick_at.to_rfc3339(),
+        ))
+    }
+
+    /// Read the scheduler's persisted wake stamps. Both are `None` until the
+    /// scheduler's first tick.
+    pub fn scheduler_state(&self) -> Result<SchedulerState> {
+        let mut select = self.connection.select::<(Option<String>, Option<String>)>(indoc! {"
+            SELECT last_wake, last_tick_at FROM scheduler_state WHERE id = 1
+        "})?;
+        let Some((last_wake, last_tick_at)) = select()?.into_iter().next() else {
+            return Ok(SchedulerState::default());
+        };
+        Ok(SchedulerState {
+            last_wake,
+            last_tick_at,
+        })
     }
 
     /// Refuse a queue mutation that names a plan the queue does not hold.
@@ -4472,6 +4539,86 @@ mod tests {
             .expect("PLAN_B entry");
         assert_eq!(entry_b.blocker, None);
         assert!(entry_b.waiting_on.is_empty());
+    }
+
+    #[test]
+    fn scheduler_state_round_trips_wake_stamps() {
+        let store = store();
+        assert_eq!(store.scheduler_state().unwrap(), SchedulerState::default());
+
+        let wake = chrono::DateTime::parse_from_rfc3339("2026-12-31T00:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let tick_at = wake + chrono::Duration::seconds(5);
+        store.record_scheduler_tick(wake, tick_at).unwrap();
+
+        let state = store.scheduler_state().unwrap();
+        assert_eq!(state.last_wake.as_deref(), Some("2026-12-31T00:00:00+00:00"));
+        assert_eq!(state.last_tick_at.as_deref(), Some("2026-12-31T00:00:05+00:00"));
+
+        // A later tick replaces both stamps; the table stays single-row.
+        let later = wake + chrono::Duration::minutes(1);
+        store.record_scheduler_tick(later, later).unwrap();
+        let state = store.scheduler_state().unwrap();
+        assert_eq!(state.last_wake.as_deref(), Some("2026-12-31T00:01:00+00:00"));
+        let mut select = store
+            .connection
+            .select::<i64>("SELECT count(*) FROM scheduler_state")
+            .unwrap();
+        assert_eq!(select().unwrap().into_iter().next().unwrap_or(0), 1);
+    }
+
+    #[test]
+    fn a_reopened_store_resumes_the_persisted_queue_in_rank_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "zed-plan-store-scheduler-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plans.db");
+        {
+            let store = PlanStore::open_at(&path).unwrap();
+            store.enqueue_plan("PLAN_B", 20, 1, None).unwrap();
+            store.enqueue_plan("PLAN_A", 10, 1, None).unwrap();
+            store.enqueue_plan("PLAN_C", 30, 1, None).unwrap();
+            store.mark_queue_running("PLAN_B", "driver-b").unwrap();
+            store
+                .record_scheduler_tick(
+                    chrono::DateTime::parse_from_rfc3339("2026-12-31T00:00:00+00:00")
+                        .unwrap()
+                        .with_timezone(&chrono::Utc),
+                    chrono::DateTime::parse_from_rfc3339("2026-12-31T00:00:01+00:00")
+                        .unwrap()
+                        .with_timezone(&chrono::Utc),
+                )
+                .unwrap();
+        }
+
+        // A fresh store over the same file is the scheduler restarting: the
+        // queue entries, rank order, state and wake stamp all survive.
+        let restarted = PlanStore::open_at(&path).unwrap();
+        let entries = restarted.queue_entries().unwrap();
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.plan_id.as_str()).collect();
+        assert_eq!(ids, ["PLAN_A", "PLAN_B", "PLAN_C"]);
+        assert_eq!(entries[0].state, QUEUE_STATE_QUEUED);
+        assert_eq!(entries[1].state, QUEUE_STATE_RUNNING);
+        assert_eq!(entries[1].holder.as_deref(), Some("driver-b"));
+        assert_eq!(entries[2].state, QUEUE_STATE_QUEUED);
+
+        // The restarted scheduler re-selects the same queued work.
+        let selected: Vec<String> = select_queued_for_fanout(&entries, 1)
+            .into_iter()
+            .map(|entry| entry.plan_id)
+            .collect();
+        assert_eq!(selected, ["PLAN_A"]);
+        assert_eq!(
+            restarted.scheduler_state().unwrap().last_wake.as_deref(),
+            Some("2026-12-31T00:00:00+00:00")
+        );
+
+        drop(restarted);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
