@@ -2547,7 +2547,7 @@ impl Thread {
         // to the model is gated by `CreateThreadToolFeatureFlag` in
         // `Thread::enabled_tools`.
         self.add_tool(CreateThreadTool::new(environment.clone()));
-        self.add_tool(ComposerTool::new());
+        self.add_tool(ComposerTool::new(cx.entity().downgrade()));
         // Stable-channel UI driver. Installing the host and exposing this tool
         // are gated by the same channel predicate, so a dev/nightly/preview
         // build has neither.
@@ -2860,6 +2860,22 @@ impl Thread {
         }
 
         self.cancel_running_turn(cx)
+    }
+
+    /// Cancel every running sub-agent without touching this thread's own turn.
+    /// The composer's global `stop_all` uses this so a halt stops all drivers
+    /// while the composer's own turn (which is issuing the stop) survives.
+    /// Returns the number of sub-agent handles that were still alive.
+    pub fn cancel_running_subagents(&mut self, cx: &mut Context<Self>) -> usize {
+        let subagents = std::mem::take(&mut self.running_subagents);
+        let mut cancelled = 0;
+        for subagent in subagents {
+            if let Some(subagent) = subagent.upgrade() {
+                subagent.update(cx, |thread, cx| thread.cancel(cx)).detach();
+                cancelled += 1;
+            }
+        }
+        cancelled
     }
 
     /// Cancels the current running turn without cancelling any still-running

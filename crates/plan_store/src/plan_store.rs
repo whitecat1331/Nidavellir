@@ -44,9 +44,16 @@
 //! | `queue_state`, `queue_rank`, `queue_budget`, `queue_holder`,
 //!   `queue_updated_at` | the composer queue writer — `PlanStore::enqueue_plan` /
 //!   `dequeue_plan` / `set_queue_order` / `set_queue_budget` /
-//!   `mark_queue_running` (the only writer of these columns;
-//!   `apply_graph_snapshot` and `roadmap.write_plan` leave them untouched) |
-//!   `queue_entries`, `queue_entry`, `queue_state` |
+//!   `mark_queue_running` / `mark_queue_paused` / `halt_queue` (the only writer of
+//!   these columns; `apply_graph_snapshot` and `roadmap.write_plan` leave them
+//!   untouched) | `queue_entries`, `queue_entry`, `queue_state` |
+//!
+//! ## `composer_state`
+//!
+//! A single-row table (`id = 1`) holding the global queue switch. Its only
+//! writer is the composer queue writer (`halt_queue` / `resume_queue`); readers
+//! are `queue_halted` and `composer_tool::fan_out`, which selects nothing while
+//! `halted` is set.
 //!
 //! ## `phases`
 //!
@@ -667,6 +674,10 @@ pub struct QueueEntry {
 pub const QUEUE_STATE_QUEUED: &str = "queued";
 /// Queue state of a plan whose driver thread has been spawned.
 pub const QUEUE_STATE_RUNNING: &str = "running";
+/// Queue state of a plan whose driver paused it (a break predicate fired or
+/// the operator stopped it). A paused plan is skipped by the next fan-out, so
+/// one stuck driver never blocks the rest of the queue.
+pub const QUEUE_STATE_PAUSED: &str = "paused";
 
 /// The composer's default concurrency budget: how many queued plans a fan-out
 /// starts driving at once when neither the caller nor the queue row sets one.
@@ -908,6 +919,21 @@ impl PlanStore {
                 falsifying TEXT,
                 PRIMARY KEY (plan_id, idx)
             )
+        "})?()?;
+        // Single-row global queue switch (composer Phase 3): `halted` stops
+        // every driver at once. The row is seeded here so later writers can
+        // UPDATE it without an upsert race; the composer queue writer is its
+        // only writer (`halt_queue`/`resume_queue`).
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS composer_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                halted INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+        "})?()?;
+        connection.exec(indoc! {"
+            INSERT OR IGNORE INTO composer_state (id, halted, updated_at)
+            VALUES (1, 0, datetime('now'))
         "})?()?;
         Ok(())
     }
@@ -2097,6 +2123,70 @@ impl PlanStore {
             UPDATE plans SET queue_budget = ?1, queue_updated_at = ?2 WHERE id = ?3
         "})?;
         update((budget, now, plan_id))
+    }
+
+    /// Mark a running plan as paused on behalf of its driver. A break predicate
+    /// firing (or the operator stopping that plan) must pause only *that* plan:
+    /// `select_queued_for_fanout` already skips non-`queued` rows, so pausing
+    /// one plan leaves the rest of the queue free to fan out. A plan that is
+    /// not currently running is refused rather than silently re-stated.
+    pub fn mark_queue_paused(&self, plan_id: &str, holder: &str) -> Result<QueueEntry> {
+        let plan_id = normalize_plan_id(plan_id);
+        if self.queue_state(&plan_id)? != QUEUE_STATE_RUNNING {
+            anyhow::bail!("mark_queue_paused: `{plan_id}` is not running");
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut update = self
+            .connection
+            .exec_bound::<(String, String, String, String)>(indoc! {"
+            UPDATE plans SET queue_state = ?1, queue_holder = ?2, queue_updated_at = ?3
+            WHERE id = ?4
+        "})?;
+        update((
+            QUEUE_STATE_PAUSED.to_string(),
+            holder.to_string(),
+            now,
+            plan_id.clone(),
+        ))?;
+        self.queue_entry(&plan_id)?
+            .ok_or_else(|| anyhow::anyhow!("mark_queue_paused: `{plan_id}` vanished after update"))
+    }
+
+    /// Global stop: mark every running or queued plan as paused and set the
+    /// queue's `halted` flag so a subsequent `fan_out` selects nothing. The
+    /// caller must also cancel the running orchestrator sub-agents — this
+    /// method owns only the persisted state.
+    pub fn halt_queue(&self) -> Result<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut pause = self.connection.exec_bound::<(String, String)>(indoc! {"
+            UPDATE plans SET queue_state = ?1, queue_updated_at = ?2
+            WHERE queue_state IN ('running', 'queued')
+        "})?;
+        pause((QUEUE_STATE_PAUSED.to_string(), now.clone()))?;
+        let mut halt = self.connection.exec_bound::<(bool, String)>(indoc! {"
+            UPDATE composer_state SET halted = ?1, updated_at = ?2 WHERE id = 1
+        "})?;
+        halt((true, now))
+    }
+
+    /// Whether the global queue switch is halted. While halted, `fan_out`
+    /// selects nothing and driver dispatch is refused.
+    pub fn queue_halted(&self) -> Result<bool> {
+        let mut select = self
+            .connection
+            .select::<bool>("SELECT halted FROM composer_state WHERE id = 1")?;
+        Ok(select()?.into_iter().next().unwrap_or(false))
+    }
+
+    /// Clear the global halt so the next `fan_out` may resume selecting queued
+    /// plans. Plans paused by `halt_queue` stay `paused` — the operator resumes
+    /// each explicitly, so a global stop never silently restarts a driver.
+    pub fn resume_queue(&self) -> Result<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut resume = self.connection.exec_bound::<(bool, String)>(indoc! {"
+            UPDATE composer_state SET halted = ?1, updated_at = ?2 WHERE id = 1
+        "})?;
+        resume((false, now))
     }
 
     /// Mark a queued plan as running and record the driver thread that owns it.
@@ -3654,6 +3744,79 @@ mod tests {
         let store = store();
         assert_eq!(store.queue_state("NOPE").unwrap(), "none");
         assert!(store.queue_entry("NOPE").unwrap().is_none());
+    }
+
+    #[test]
+    fn mark_queue_paused_pauses_only_that_plan_and_fan_out_skips_it() {
+        let store = store();
+        store.enqueue_plan("PLAN_A", 10, 1, None).unwrap();
+        store.enqueue_plan("PLAN_B", 20, 1, None).unwrap();
+        store.enqueue_plan("PLAN_C", 30, 1, None).unwrap();
+        store.mark_queue_running("PLAN_A", "driver-a").unwrap();
+        store.mark_queue_running("PLAN_B", "driver-b").unwrap();
+
+        // A stuck driver pauses only its own plan.
+        let paused = store.mark_queue_paused("PLAN_A", "driver-a").unwrap();
+        assert_eq!(paused.state, QUEUE_STATE_PAUSED);
+        assert_eq!(store.queue_state("PLAN_A").unwrap(), QUEUE_STATE_PAUSED);
+        assert_eq!(store.queue_state("PLAN_B").unwrap(), QUEUE_STATE_RUNNING);
+        assert_eq!(store.queue_state("PLAN_C").unwrap(), QUEUE_STATE_QUEUED);
+
+        // The paused plan is skipped; the queue still fans out the rest.
+        let entries = store.queue_entries().unwrap();
+        let selected: Vec<String> = select_queued_for_fanout(&entries, 2)
+            .into_iter()
+            .map(|entry| entry.plan_id)
+            .collect();
+        assert_eq!(selected, ["PLAN_C"]);
+
+        // Only a running plan can be paused by its driver.
+        assert!(store.mark_queue_paused("PLAN_B", "driver-b").unwrap().state == QUEUE_STATE_PAUSED);
+        assert!(store.mark_queue_paused("PLAN_C", "driver-c").is_err());
+    }
+
+    #[test]
+    fn halt_queue_pauses_every_running_and_queued_plan_and_blocks_fan_out() {
+        let store = store();
+        store.enqueue_plan("PLAN_A", 10, 1, None).unwrap();
+        store.enqueue_plan("PLAN_B", 20, 1, None).unwrap();
+        store.enqueue_plan("PLAN_C", 30, 1, None).unwrap();
+        store.mark_queue_running("PLAN_A", "driver-a").unwrap();
+        store.mark_queue_running("PLAN_B", "driver-b").unwrap();
+        store.mark_queue_paused("PLAN_B", "driver-b").unwrap();
+
+        store.halt_queue().unwrap();
+        assert!(store.queue_halted().unwrap());
+        for plan_id in ["PLAN_A", "PLAN_B", "PLAN_C"] {
+            assert_eq!(
+                store.queue_state(plan_id).unwrap(),
+                QUEUE_STATE_PAUSED,
+                "halt must pause {plan_id}"
+            );
+        }
+
+        // Every pre-existing plan was paused by the halt, so nothing is
+        // selectable. (`fan_out` also refuses to select while `queue_halted`
+        // is true; that is enforced in composer_tool, not here.)
+        let entries = store.queue_entries().unwrap();
+        assert!(select_queued_for_fanout(&entries, 2).is_empty());
+
+        // A plan queued while halted is still queued, but `fan_out` observes
+        // `queue_halted` and selects nothing until the halt is cleared.
+        store.enqueue_plan("PLAN_D", 40, 1, None).unwrap();
+        assert!(store.queue_halted().unwrap());
+
+        // Clearing the halt lets the next fan-out select queued plans again.
+        store.resume_queue().unwrap();
+        assert!(!store.queue_halted().unwrap());
+        let entries = store.queue_entries().unwrap();
+        let selected: Vec<String> = select_queued_for_fanout(&entries, 2)
+            .into_iter()
+            .map(|entry| entry.plan_id)
+            .collect();
+        assert_eq!(selected, ["PLAN_D"]);
+        // Plans paused by the halt stay paused: the operator resumes them.
+        assert_eq!(store.queue_state("PLAN_A").unwrap(), QUEUE_STATE_PAUSED);
     }
 
     #[test]
