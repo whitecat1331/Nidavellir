@@ -2158,16 +2158,12 @@ impl PlanStore {
     /// method owns only the persisted state.
     pub fn halt_queue(&self) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        let mut pause = self
-            .connection
-            .exec_bound::<(String, String)>(indoc! {"
+        let mut pause = self.connection.exec_bound::<(String, String)>(indoc! {"
             UPDATE plans SET queue_state = ?1, queue_updated_at = ?2
             WHERE queue_state IN ('running', 'queued')
         "})?;
         pause((QUEUE_STATE_PAUSED.to_string(), now.clone()))?;
-        let mut halt = self
-            .connection
-            .exec_bound::<(bool, String)>(indoc! {"
+        let mut halt = self.connection.exec_bound::<(bool, String)>(indoc! {"
             UPDATE composer_state SET halted = ?1, updated_at = ?2 WHERE id = 1
         "})?;
         halt((true, now))
@@ -2176,7 +2172,9 @@ impl PlanStore {
     /// Whether the global queue switch is halted. While halted, `fan_out`
     /// selects nothing and driver dispatch is refused.
     pub fn queue_halted(&self) -> Result<bool> {
-        let mut select = self.connection.select::<bool>("SELECT halted FROM composer_state WHERE id = 1")?;
+        let mut select = self
+            .connection
+            .select::<bool>("SELECT halted FROM composer_state WHERE id = 1")?;
         Ok(select()?.into_iter().next().unwrap_or(false))
     }
 
@@ -2185,9 +2183,7 @@ impl PlanStore {
     /// each explicitly, so a global stop never silently restarts a driver.
     pub fn resume_queue(&self) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        let mut resume = self
-            .connection
-            .exec_bound::<(bool, String)>(indoc! {"
+        let mut resume = self.connection.exec_bound::<(bool, String)>(indoc! {"
             UPDATE composer_state SET halted = ?1, updated_at = ?2 WHERE id = 1
         "})?;
         resume((false, now))
