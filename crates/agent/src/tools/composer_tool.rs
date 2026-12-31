@@ -15,10 +15,11 @@ use crate::{AgentTool, Thread, ToolCallEventStream, ToolInput};
 ///
 /// The composer is the top Serenity thread. `fan_out` reads the persisted
 /// queue from `plan_store`, selects the queued plans up to the budget, and
-/// returns one spawn spec (label, message, tools) per plan *without spawning*
-/// — a single tool call can carry only one `subagent_session_info`, so the
-/// composer then calls `spawn_agent` once per spec (passing label, message, and
-/// tools verbatim, with `non_blocking: true`) and finally calls
+/// returns one spawn spec (label, message, tools, and an optional `model`)
+/// per plan *without spawning* — a single tool call can carry only one
+/// `subagent_session_info`, so the composer then calls `spawn_agent` once per
+/// spec (passing label, message, tools, and model verbatim, with
+/// `non_blocking: true`) and finally calls
 /// `dispatch { plan_id, session_id }` per returned session id — all in one
 /// turn, so the queue holder is recorded at spawn and the composer ends its
 /// turn without waiting on any orchestrator. Each orchestrator's final report
@@ -59,6 +60,15 @@ pub struct ComposerToolInput {
     /// (for `stop_all`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+
+    /// Optional model override for `fan_out`'s spawned orchestrator sub-agents
+    /// (e.g. `deepseek/deepseek-flash` for a vision-capable UI-driving
+    /// orchestrator). The model id is `provider/model-id` — the native Zed
+    /// agent's `models[].id` from `list_agents_and_models` — and is passed
+    /// through to each `spawn_agent` call's `model`. Omit to use the default
+    /// subagent model (`deepseek/deepseek-v4-pro`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -71,8 +81,9 @@ pub enum ComposerOperation {
     /// List the composer queue.
     Queue,
     /// Select queued plans up to the budget and return one spawn spec per plan
-    /// (label, message, tools); the composer spawns each spec non-blocking (with
-    /// `non_blocking: true`) and dispatches it immediately.
+    /// (label, message, tools, and the input's optional `model`); the composer
+    /// spawns each spec by passing label/message/tools/model verbatim to
+    /// `spawn_agent` with `non_blocking: true`, then dispatches it immediately.
     FanOut,
     /// Record the orchestrator session id that owns a queued plan.
     Dispatch,
@@ -112,14 +123,19 @@ pub struct ComposerQueueEntry {
     pub waiting_on: Vec<String>,
 }
 
-/// A spawn spec `fan_out` returns: pass these verbatim to one `spawn_agent`
-/// call so the orchestrator renders as a sub-agent card in the composer thread.
+/// A spawn spec `fan_out` returns: pass `label`, `message`, `tools`, and the
+/// optional `model` verbatim to one `spawn_agent` call so the orchestrator
+/// renders as a sub-agent card in the composer thread.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedDriver {
     pub plan_id: String,
     pub label: String,
     pub message: String,
     pub tools: Vec<String>,
+    /// Optional per-launch model override, forwarded from the `fan_out`
+    /// input's `model` (omitted from the serialized spec when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl From<ComposerToolOutput> for LanguageModelToolResultContent {
@@ -333,6 +349,7 @@ impl AgentTool for ComposerTool {
                             label: format!("Driver: {}", entry.plan_id),
                             message: driver_brief(&entry.plan_id),
                             tools: orchestrator_tools.clone(),
+                            model: input.model.clone(),
                         })
                         .collect();
                     Ok(ComposerToolOutput::Prepared { drivers })
@@ -483,5 +500,78 @@ mod driver_brief_tests {
             brief.contains("merge, release, and complete remain operator-owned human gates"),
             "seed prompt must keep human gates operator-owned"
         );
+    }
+}
+
+#[cfg(test)]
+mod model_override_tests {
+    use super::{ComposerOperation, ComposerToolInput, PreparedDriver};
+    use serde_json::json;
+
+    #[test]
+    fn fan_out_input_deserializes_the_model_override() {
+        let input: ComposerToolInput = serde_json::from_value(json!({
+            "operation": "fan_out",
+            "model": "deepseek/deepseek-flash",
+        }))
+        .expect("fan_out input with a model should deserialize");
+        assert_eq!(input.model, Some("deepseek/deepseek-flash".to_string()));
+    }
+
+    #[test]
+    fn fan_out_input_omits_an_unset_model() {
+        let input: ComposerToolInput = serde_json::from_value(json!({
+            "operation": "fan_out",
+        }))
+        .expect("fan_out input without a model should deserialize");
+        assert_eq!(input.model, None);
+    }
+
+    #[test]
+    fn prepared_driver_round_trips_the_model_override() {
+        let driver = PreparedDriver {
+            plan_id: "my-plan".to_string(),
+            label: "Driver: my-plan".to_string(),
+            message: "drive the plan".to_string(),
+            tools: vec!["read_file".to_string()],
+            model: Some("deepseek/deepseek-flash".to_string()),
+        };
+        let serialized = serde_json::to_value(&driver).expect("driver should serialize");
+        assert_eq!(serialized["model"], json!("deepseek/deepseek-flash"));
+        let round_tripped: PreparedDriver =
+            serde_json::from_value(serialized).expect("driver should deserialize");
+        assert_eq!(
+            round_tripped.model,
+            Some("deepseek/deepseek-flash".to_string())
+        );
+    }
+
+    #[test]
+    fn prepared_driver_omits_an_unset_model() {
+        let driver = PreparedDriver {
+            plan_id: "my-plan".to_string(),
+            label: "Driver: my-plan".to_string(),
+            message: "drive the plan".to_string(),
+            tools: vec!["read_file".to_string()],
+            model: None,
+        };
+        let serialized = serde_json::to_value(&driver).expect("driver should serialize");
+        assert!(
+            serialized.get("model").is_none(),
+            "an unset model must be skipped by skip_serializing_if"
+        );
+        let round_tripped: PreparedDriver =
+            serde_json::from_value(serialized).expect("driver should deserialize");
+        assert_eq!(round_tripped.model, None);
+    }
+
+    #[test]
+    fn fan_out_input_keeps_its_operation_variant() {
+        let input: ComposerToolInput = serde_json::from_value(json!({
+            "operation": "fan_out",
+            "total_budget": 2,
+        }))
+        .expect("fan_out input should deserialize");
+        assert!(matches!(input.operation, ComposerOperation::FanOut));
     }
 }
