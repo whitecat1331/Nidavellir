@@ -363,7 +363,7 @@ impl AgentTool for ComposerTool {
                         .unwrap_or_else(|| "driver".to_string());
                     let reason = input.reason.clone().unwrap_or_default();
                     let plan_id_for_store = plan_id.clone();
-                    let holder_for_store = holder.clone();
+                    let holder_for_store = holder;
                     let result = with_plan_store(|store| {
                         store.mark_queue_paused(&plan_id_for_store, &holder_for_store)
                     });
