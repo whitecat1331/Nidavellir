@@ -562,6 +562,40 @@ fn parse_blocker(raw: &str, reason: String) -> Result<BlockerRow> {
     })
 }
 
+/// Recombine the blocker from its two `plans` columns. `blocker_json` carries
+/// everything except the reason text; when it is absent but `blocked_reason` is
+/// set (a fleet-view-only blocker), surface the reason alone.
+fn blocker_from_columns(
+    blocked_reason: Option<String>,
+    blocker_json: Option<String>,
+) -> Result<Option<BlockerRow>> {
+    match blocker_json {
+        Some(json) => parse_blocker(&json, blocked_reason.unwrap_or_default()).map(Some),
+        None => Ok(blocked_reason.map(|reason| BlockerRow {
+            reason,
+            ..BlockerRow::default()
+        })),
+    }
+}
+
+/// Map every plan to the plans its `Blocked by:` edges name (the `to_plan` of a
+/// `kind = 'blocked_by'` edge), sorted for a stable readout order.
+fn blocked_by_edges(edges: &[EdgeRow]) -> BTreeMap<String, Vec<String>> {
+    let mut waiting_on: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for edge in edges {
+        if edge.kind == "blocked_by" {
+            waiting_on
+                .entry(edge.from_plan.clone())
+                .or_default()
+                .push(edge.to_plan.clone());
+        }
+    }
+    for targets in waiting_on.values_mut() {
+        targets.sort();
+    }
+    waiting_on
+}
+
 fn encode_budget(budget: &CostBudget) -> Result<String> {
     serde_json::to_string(budget).context("Failed to encode budget")
 }
@@ -668,6 +702,19 @@ pub struct QueueEntry {
     pub budget: Option<i64>,
     pub holder: Option<String>,
     pub updated_at: Option<String>,
+    /// Driver status: the plan's current node in the dev-flow route
+    /// (`plans.current_node`).
+    pub node: Option<String>,
+    /// Driver status: the node currently being worked (`plans.active_node`).
+    pub active_node: Option<String>,
+    /// Driver status: the active-window heartbeat timestamp (`plans.heartbeat`).
+    pub heartbeat: Option<String>,
+    /// Driver status: the traversal blocker, from `plans.blocked_reason` plus
+    /// `plans.blocker_json` (edge / node / last failure).
+    pub blocker: Option<BlockerRow>,
+    /// Driver status: the plans this plan's `Blocked by:` edges name
+    /// (`edges.to_plan` where `kind = 'blocked_by'`) — what it is waiting on.
+    pub waiting_on: Vec<String>,
 }
 
 /// Queue state of a plan waiting for a driver thread to pick it up.
@@ -2234,26 +2281,51 @@ impl PlanStore {
             Option<i64>,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
         )>(indoc! {"
             SELECT id, queue_state, queue_rank, queue_budget, queue_holder,
-                   queue_updated_at
+                   queue_updated_at, current_node, active_node, heartbeat,
+                   blocked_reason, blocker_json
             FROM plans
             WHERE queue_state != 'none'
             ORDER BY queue_rank IS NULL, queue_rank, id
         "})?;
-        Ok(select()?
-            .into_iter()
-            .map(
-                |(plan_id, state, rank, budget, holder, updated_at)| QueueEntry {
-                    plan_id,
-                    state,
-                    rank,
-                    budget,
-                    holder,
-                    updated_at,
-                },
-            )
-            .collect())
+        let waiting_on = blocked_by_edges(&self.edges()?);
+        let mut entries = Vec::new();
+        for (
+            plan_id,
+            state,
+            rank,
+            budget,
+            holder,
+            updated_at,
+            node,
+            active_node,
+            heartbeat,
+            blocked_reason,
+            blocker_json,
+        ) in select()?
+        {
+            let waiting_on = waiting_on.get(&plan_id).cloned().unwrap_or_default();
+            entries.push(QueueEntry {
+                plan_id,
+                state,
+                rank,
+                budget,
+                holder,
+                updated_at,
+                node,
+                active_node,
+                heartbeat,
+                blocker: blocker_from_columns(blocked_reason, blocker_json)?,
+                waiting_on,
+            });
+        }
+        Ok(entries)
     }
 
     /// Read one plan's queue entry, or `None` when the plan is absent or not
@@ -2267,26 +2339,52 @@ impl PlanStore {
             Option<i64>,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
         )>(indoc! {"
             SELECT id, queue_state, queue_rank, queue_budget, queue_holder,
-                   queue_updated_at
+                   queue_updated_at, current_node, active_node, heartbeat,
+                   blocked_reason, blocker_json
             FROM plans WHERE id = ?1
         "})?;
-        Ok(select(plan_id)?.into_iter().next().and_then(
-            |(plan_id, state, rank, budget, holder, updated_at)| {
-                if state == "none" {
-                    return None;
-                }
-                Some(QueueEntry {
-                    plan_id,
-                    state,
-                    rank,
-                    budget,
-                    holder,
-                    updated_at,
-                })
-            },
-        ))
+        let Some((
+            id,
+            state,
+            rank,
+            budget,
+            holder,
+            updated_at,
+            node,
+            active_node,
+            heartbeat,
+            blocked_reason,
+            blocker_json,
+        )) = select(plan_id)?.into_iter().next()
+        else {
+            return Ok(None);
+        };
+        if state == "none" {
+            return Ok(None);
+        }
+        let waiting_on = blocked_by_edges(&self.edges()?)
+            .remove(&id)
+            .unwrap_or_default();
+        Ok(Some(QueueEntry {
+            plan_id: id,
+            state,
+            rank,
+            budget,
+            holder,
+            updated_at,
+            node,
+            active_node,
+            heartbeat,
+            blocker: blocker_from_columns(blocked_reason, blocker_json)?,
+            waiting_on,
+        }))
     }
 
     /// Read one plan's queue state (`none` when it is not queued or the row does
@@ -4320,5 +4418,81 @@ mod tests {
         assert_eq!(parents.len(), 1);
         assert_eq!(parents[0].plan_id, "plan-of-action-x");
         assert_eq!(parents[0].parent_id, "parent-plan");
+    }
+
+    #[test]
+    fn queue_entries_report_each_drivers_live_status() {
+        let store = store();
+        set_metadata(&store, "PLAN_A");
+        set_metadata(&store, "PLAN_B");
+        store
+            .enqueue_plan("PLAN_A", 10, 1, Some("driver-a"))
+            .unwrap();
+        store.enqueue_plan("PLAN_B", 20, 1, None).unwrap();
+        store
+            .apply_graph_snapshot(&GraphSnapshot {
+                plan_id: "PLAN_A".to_string(),
+                current_node: Some("verify".to_string()),
+                active_node: Some("verify".to_string()),
+                heartbeat: Some("2026-12-31T00:00:00+00:00".to_string()),
+                blocked_reason: Some("awaiting operator approval".to_string()),
+                blocker: Some(BlockerRow {
+                    edge: "human_gate".to_string(),
+                    reason: "awaiting operator approval".to_string(),
+                    node: Some("merge".to_string()),
+                    ..BlockerRow::default()
+                }),
+                ..GraphSnapshot::default()
+            })
+            .unwrap();
+        store
+            .upsert_edge(&edge("PLAN_A", "PLAN_B", "blocked_by"))
+            .unwrap();
+
+        let entries = store.queue_entries().unwrap();
+        let entry_a = entries
+            .iter()
+            .find(|entry| entry.plan_id == "PLAN_A")
+            .expect("PLAN_A entry");
+        assert_eq!(entry_a.node.as_deref(), Some("verify"));
+        assert_eq!(entry_a.active_node.as_deref(), Some("verify"));
+        assert_eq!(
+            entry_a.heartbeat.as_deref(),
+            Some("2026-12-31T00:00:00+00:00")
+        );
+        let blocker = entry_a.blocker.as_ref().expect("PLAN_A blocker");
+        assert_eq!(blocker.reason, "awaiting operator approval");
+        assert_eq!(blocker.node.as_deref(), Some("merge"));
+        assert_eq!(entry_a.waiting_on, vec!["PLAN_B".to_string()]);
+
+        // The unblocked plan reports no blocker and waits on nothing.
+        let entry_b = entries
+            .iter()
+            .find(|entry| entry.plan_id == "PLAN_B")
+            .expect("PLAN_B entry");
+        assert_eq!(entry_b.blocker, None);
+        assert!(entry_b.waiting_on.is_empty());
+    }
+
+    #[test]
+    fn queue_entry_surfaces_a_flat_blocked_reason_without_blocker_json() {
+        let store = store();
+        set_metadata(&store, "PLAN_A");
+        store.enqueue_plan("PLAN_A", 10, 1, None).unwrap();
+        // A fleet-view-only blocker: `blocked_reason` is set but no blocker JSON
+        // column was written, so the reason alone must still surface.
+        store
+            .apply_graph_snapshot(&GraphSnapshot {
+                plan_id: "PLAN_A".to_string(),
+                blocked_reason: Some("waiting on a human gate".to_string()),
+                ..GraphSnapshot::default()
+            })
+            .unwrap();
+
+        let entry = store.queue_entry("PLAN_A").unwrap().unwrap();
+        let blocker = entry.blocker.as_ref().expect("reason-only blocker");
+        assert_eq!(blocker.reason, "waiting on a human gate");
+        assert_eq!(blocker.edge, "");
+        assert_eq!(blocker.node, None);
     }
 }
