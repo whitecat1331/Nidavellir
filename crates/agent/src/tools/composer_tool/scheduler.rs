@@ -383,6 +383,21 @@ pub fn wake_delay(
     next_wake(config.schedule, now, last_wake) - now
 }
 
+/// Seed the scheduler's first wake stamp when none is persisted. A fresh
+/// scheduler has no `last_wake`, and `wake_once` treats a never-woken scheduler
+/// as "not due" (one interval out) on every cycle — if nothing records that
+/// first stamp the loop sleeps a full interval and skips again forever, never
+/// dispatching. Seeding the start time makes the first tick due one interval
+/// from startup; a restarted scheduler already has an (overdue) stamp and fires
+/// immediately.
+fn prime_scheduler_wake(store: &PlanStore) -> Result<()> {
+    if store.scheduler_state()?.last_wake.is_none() {
+        let now = Utc::now();
+        store.record_scheduler_tick(now, now)?;
+    }
+    Ok(())
+}
+
 /// Spawn the self-waking scheduler on a dedicated OS thread and return its
 /// join handle. The loop wakes on the schedule, runs `wake_once`, and hands
 /// every selected driver to `dispatch`. `dispatch` is the headless driver-spawn
@@ -398,6 +413,10 @@ where
     W: FnMut(&PlanStore, &PreparedDriver) -> Result<()> + Send + 'static,
 {
     std::thread::spawn(move || {
+        if let Err(error) = PlanStore::open_default().and_then(|store| prime_scheduler_wake(&store))
+        {
+            log::error!("[COMPOSER] priming scheduler wake stamp failed: {error:#}");
+        }
         loop {
             let outcome = (|| -> Result<Option<Vec<PreparedDriver>>> {
                 let store = PlanStore::open_default()?;
@@ -450,6 +469,20 @@ mod tests {
             schedule: Schedule::parse("5m").expect("schedule"),
             model: Some("deepseek/deepseek-flash".to_string()),
         }
+    }
+
+    #[test]
+    fn a_fresh_scheduler_is_primed_so_its_first_wake_becomes_due() {
+        let store = store();
+        assert_eq!(last_wake_at(&store).unwrap(), None);
+
+        prime_scheduler_wake(&store).unwrap();
+        assert!(last_wake_at(&store).unwrap().is_some());
+
+        // Priming is idempotent: an existing stamp is not clobbered.
+        let first = last_wake_at(&store).unwrap();
+        prime_scheduler_wake(&store).unwrap();
+        assert_eq!(last_wake_at(&store).unwrap(), first);
     }
 
     #[test]
