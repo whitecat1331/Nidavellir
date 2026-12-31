@@ -239,7 +239,10 @@ fn apply_control_request(store: &PlanStore, request: ControlRequest) -> Result<C
             let message = if reason.is_empty() {
                 format!("Paused plan `{plan_id}` (state: {})", entry.state)
             } else {
-                format!("Paused plan `{plan_id}` (state: {}, reason: {reason})", entry.state)
+                format!(
+                    "Paused plan `{plan_id}` (state: {}, reason: {reason})",
+                    entry.state
+                )
             };
             Ok(ControlResponse::Success { message })
         }
@@ -394,31 +397,36 @@ pub fn spawn_scheduler<W>(config: SchedulerConfig, mut dispatch: W) -> std::thre
 where
     W: FnMut(&PlanStore, &PreparedDriver) -> Result<()> + Send + 'static,
 {
-    std::thread::spawn(move || loop {
-        let outcome = (|| -> Result<Option<Vec<PreparedDriver>>> {
-            let store = PlanStore::open_default()?;
-            let now = Utc::now();
-            wake_once(&store, &config, now, "scheduler", &mut dispatch)
-        })();
-        match outcome {
-            Ok(Some(dispatched)) => {
-                log::info!("[COMPOSER] scheduler tick dispatched {} driver(s)", dispatched.len());
+    std::thread::spawn(move || {
+        loop {
+            let outcome = (|| -> Result<Option<Vec<PreparedDriver>>> {
+                let store = PlanStore::open_default()?;
+                let now = Utc::now();
+                wake_once(&store, &config, now, "scheduler", &mut dispatch)
+            })();
+            match outcome {
+                Ok(Some(dispatched)) => {
+                    log::info!(
+                        "[COMPOSER] scheduler tick dispatched {} driver(s)",
+                        dispatched.len()
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => log::error!("[COMPOSER] scheduler tick failed: {error:#}"),
             }
-            Ok(None) => {}
-            Err(error) => log::error!("[COMPOSER] scheduler tick failed: {error:#}"),
+            let store = match PlanStore::open_default() {
+                Ok(store) => store,
+                Err(error) => {
+                    log::error!("[COMPOSER] opening plan store for next wake: {error:#}");
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    continue;
+                }
+            };
+            let last_wake = last_wake_at(&store).ok().flatten();
+            let delay = wake_delay(&config, Utc::now(), last_wake);
+            let wait = delay.to_std().unwrap_or_else(|_| std::time::Duration::ZERO);
+            std::thread::sleep(wait);
         }
-        let store = match PlanStore::open_default() {
-            Ok(store) => store,
-            Err(error) => {
-                log::error!("[COMPOSER] opening plan store for next wake: {error:#}");
-                std::thread::sleep(std::time::Duration::from_secs(60));
-                continue;
-            }
-        };
-        let last_wake = last_wake_at(&store).ok().flatten();
-        let delay = wake_delay(&config, Utc::now(), last_wake);
-        let wait = delay.to_std().unwrap_or_else(|_| std::time::Duration::ZERO);
-        std::thread::sleep(wait);
     })
 }
 
@@ -432,7 +440,9 @@ mod tests {
     }
 
     fn ts(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(secs, 0).single().expect("valid timestamp")
+        Utc.timestamp_opt(secs, 0)
+            .single()
+            .expect("valid timestamp")
     }
 
     fn config() -> SchedulerConfig {
@@ -542,7 +552,10 @@ mod tests {
         for plan_id in ["plan-a", "plan-b"] {
             let entry = store.queue_entry(plan_id).unwrap().unwrap();
             assert_eq!(entry.state, plan_store::QUEUE_STATE_RUNNING);
-            assert_eq!(entry.holder.as_deref(), Some(&format!("sched:{plan_id}")[..]));
+            assert_eq!(
+                entry.holder.as_deref(),
+                Some(&format!("sched:{plan_id}")[..])
+            );
         }
         // The third plan stays queued for the next tick.
         assert_eq!(
@@ -640,7 +653,10 @@ mod tests {
         );
         assert!(matches!(enqueue, ControlResponse::Success { .. }));
         // The agent-side queue read sees the API-enqueued plan.
-        assert_eq!(store.queue_entry("plan-a").unwrap().unwrap().state, "queued");
+        assert_eq!(
+            store.queue_entry("plan-a").unwrap().unwrap().state,
+            "queued"
+        );
 
         let ControlResponse::Queue { entries, halted } =
             handle_control_request(&store, ControlRequest::Queue)

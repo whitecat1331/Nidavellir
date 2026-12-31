@@ -2308,16 +2308,15 @@ impl PlanStore {
         let mut update = self.connection.exec_bound::<(String, String)>(indoc! {"
             UPDATE scheduler_state SET last_wake = ?1, last_tick_at = ?2 WHERE id = 1
         "})?;
-        update((
-            last_wake.to_rfc3339(),
-            last_tick_at.to_rfc3339(),
-        ))
+        update((last_wake.to_rfc3339(), last_tick_at.to_rfc3339()))
     }
 
     /// Read the scheduler's persisted wake stamps. Both are `None` until the
     /// scheduler's first tick.
     pub fn scheduler_state(&self) -> Result<SchedulerState> {
-        let mut select = self.connection.select::<(Option<String>, Option<String>)>(indoc! {"
+        let mut select = self
+            .connection
+            .select::<(Option<String>, Option<String>)>(indoc! {"
             SELECT last_wake, last_tick_at FROM scheduler_state WHERE id = 1
         "})?;
         let Some((last_wake, last_tick_at)) = select()?.into_iter().next() else {
@@ -4553,14 +4552,23 @@ mod tests {
         store.record_scheduler_tick(wake, tick_at).unwrap();
 
         let state = store.scheduler_state().unwrap();
-        assert_eq!(state.last_wake.as_deref(), Some("2026-12-31T00:00:00+00:00"));
-        assert_eq!(state.last_tick_at.as_deref(), Some("2026-12-31T00:00:05+00:00"));
+        assert_eq!(
+            state.last_wake.as_deref(),
+            Some("2026-12-31T00:00:00+00:00")
+        );
+        assert_eq!(
+            state.last_tick_at.as_deref(),
+            Some("2026-12-31T00:00:05+00:00")
+        );
 
         // A later tick replaces both stamps; the table stays single-row.
         let later = wake + chrono::Duration::minutes(1);
         store.record_scheduler_tick(later, later).unwrap();
         let state = store.scheduler_state().unwrap();
-        assert_eq!(state.last_wake.as_deref(), Some("2026-12-31T00:01:00+00:00"));
+        assert_eq!(
+            state.last_wake.as_deref(),
+            Some("2026-12-31T00:01:00+00:00")
+        );
         let mut select = store
             .connection
             .select::<i64>("SELECT count(*) FROM scheduler_state")
