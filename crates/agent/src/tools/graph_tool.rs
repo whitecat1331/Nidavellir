@@ -3488,4 +3488,148 @@ mod tests {
             .expect("plan still stored after re-run");
         assert_eq!(replayed, stored);
     }
+
+    /// Resume in the middle of a node across a store round-trip: `continue`
+    /// names the exact active node and still carries the recorded failure
+    /// record the continuing attempt needs. A response that re-derives context
+    /// (restarts at `plan` or drops `last_failure`) falsifies this.
+    #[test]
+    fn continue_resumes_at_the_exact_node_with_failure_record() {
+        let _store = test_store_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PLAN.progress.json");
+        let mut state = fresh();
+        for node in ["plan", "promote", "claim", "fork", "implement"] {
+            step(&mut state, node);
+        }
+        advance(
+            &mut state,
+            "verify",
+            "report",
+            false,
+            true,
+            Some(failed_record()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        begin(&mut state, "verify", "thread-resume", at(0)).unwrap();
+        save_state(&path, &state).unwrap();
+
+        let mut loaded = load_state(&path).unwrap();
+        let decision = coordinate(&mut loaded, false, at(0));
+        assert_eq!(decision.action, "continue", "decision: {decision:?}");
+        assert_eq!(
+            decision.node.as_deref(),
+            Some("verify"),
+            "resume must name the active node, not restart at plan: {decision:?}"
+        );
+        let failure = decision
+            .last_failure
+            .as_ref()
+            .expect("continue must carry the recorded failure record");
+        assert_eq!(failure.what_failed, failed_record().what_failed);
+        assert_eq!(failure.why, failed_record().why);
+        assert_eq!(failure.suggestion, failed_record().suggestion);
+    }
+
+    /// A retry `dispatch` computed after a store round-trip still targets the
+    /// failed node (not `plan`, not its successor) and feeds the recorded
+    /// failure record into the retry attempt.
+    #[test]
+    fn retry_dispatch_after_store_round_trip_carries_failure_record() {
+        let _store = test_store_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PLAN.progress.json");
+        let mut state = fresh();
+        for node in ["plan", "promote", "claim", "fork", "implement"] {
+            step(&mut state, node);
+        }
+        advance(
+            &mut state,
+            "verify",
+            "report",
+            false,
+            true,
+            Some(failed_record()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        save_state(&path, &state).unwrap();
+
+        let mut loaded = load_state(&path).unwrap();
+        let decision = coordinate(&mut loaded, false, Utc::now());
+        assert_eq!(decision.action, "dispatch", "decision: {decision:?}");
+        assert_eq!(
+            decision.node.as_deref(),
+            Some("verify"),
+            "retry must target verify, not restart at plan or skip to compile: {decision:?}"
+        );
+        let failure = decision
+            .last_failure
+            .as_ref()
+            .expect("retry dispatch must carry the recorded failure record");
+        assert_eq!(failure.what_failed, failed_record().what_failed);
+        assert_eq!(failure.why, failed_record().why);
+        assert_eq!(failure.suggestion, failed_record().suggestion);
+    }
+
+    /// Each retry surfaces the latest attempt's distinct failure record, so the
+    /// record advances attempt-over-attempt instead of going stale.
+    #[test]
+    fn repeated_retries_surface_each_latest_distinct_failure() {
+        let mut state = fresh();
+        for node in ["plan", "promote", "claim", "fork", "implement"] {
+            step(&mut state, node);
+        }
+        advance(
+            &mut state,
+            "verify",
+            "report",
+            false,
+            true,
+            Some(failed_record()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let first = coordinate(&mut state, false, at(0));
+        assert_eq!(first.action, "dispatch", "decision: {first:?}");
+        assert_eq!(first.node.as_deref(), Some("verify"));
+        let first_failure = first
+            .last_failure
+            .as_ref()
+            .expect("first retry must carry its failure record");
+        assert_eq!(first_failure.what_failed, failed_record().what_failed);
+
+        advance(
+            &mut state,
+            "verify",
+            "report-1",
+            false,
+            true,
+            Some(distinct_failure(1)),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let second = coordinate(&mut state, false, at(1));
+        assert_eq!(second.action, "dispatch", "decision: {second:?}");
+        assert_eq!(second.node.as_deref(), Some("verify"));
+        let second_failure = second
+            .last_failure
+            .as_ref()
+            .expect("second retry must carry the new failure record");
+        assert_eq!(second_failure.what_failed, distinct_failure(1).what_failed);
+        assert_eq!(second_failure.why, distinct_failure(1).why);
+        assert_ne!(
+            second_failure.what_failed, first_failure.what_failed,
+            "the failure record must advance to the latest attempt, not stay stale"
+        );
+    }
 }

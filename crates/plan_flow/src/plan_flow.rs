@@ -866,7 +866,7 @@ pub fn coordinate(state: &mut GraphState, ask: bool, now: DateTime<Utc>) -> Deci
             fresh_executor: false,
             predicate: None,
             spent_tokens: spent_tokens(state),
-            last_failure: None,
+            last_failure: latest_failure(state),
         };
     }
 
