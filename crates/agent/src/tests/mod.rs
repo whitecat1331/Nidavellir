@@ -10944,10 +10944,8 @@ async fn test_composer_fan_out_prepares_one_spawn_spec_per_queued_plan(cx: &mut 
     .unwrap();
 
     let environment = Rc::new(FakeThreadEnvironment::default());
-    let tool = cx.update(|cx| {
-        #[allow(clippy::arc_with_non_send_sync)]
-        Arc::new(ComposerTool::new(cx.entity().downgrade()))
-    });
+    let ThreadTest { thread, .. } = setup(cx, TestModel::Fake).await;
+    let tool = Arc::new(ComposerTool::new(thread.downgrade()));
     let (event_stream, _rx) = ToolCallEventStream::test();
 
     let input = ComposerToolInput {
@@ -11017,10 +11015,8 @@ async fn test_composer_dispatch_marks_queue_running_with_holder(cx: &mut TestApp
     })
     .unwrap();
 
-    let tool = cx.update(|cx| {
-        #[allow(clippy::arc_with_non_send_sync)]
-        Arc::new(ComposerTool::new(cx.entity().downgrade()))
-    });
+    let ThreadTest { thread, .. } = setup(cx, TestModel::Fake).await;
+    let tool = Arc::new(ComposerTool::new(thread.downgrade()));
     let (event_stream, _rx) = ToolCallEventStream::test();
 
     let input = ComposerToolInput {
