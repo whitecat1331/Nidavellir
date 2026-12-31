@@ -105,6 +105,11 @@ pub struct ComposerQueueEntry {
     pub rank: Option<i64>,
     pub budget: Option<i64>,
     pub holder: Option<String>,
+    pub node: Option<String>,
+    pub active_node: Option<String>,
+    pub heartbeat: Option<String>,
+    pub blocker: Option<plan_store::BlockerRow>,
+    pub waiting_on: Vec<String>,
 }
 
 /// A spawn spec `fan_out` returns: pass these verbatim to one `spawn_agent`
@@ -282,6 +287,11 @@ impl AgentTool for ComposerTool {
                                 rank: entry.rank,
                                 budget: entry.budget,
                                 holder: entry.holder,
+                                node: entry.node,
+                                active_node: entry.active_node,
+                                heartbeat: entry.heartbeat,
+                                blocker: entry.blocker,
+                                waiting_on: entry.waiting_on,
                             })
                             .collect(),
                     })

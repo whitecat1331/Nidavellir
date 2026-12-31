@@ -11005,6 +11005,71 @@ async fn test_composer_fan_out_prepares_one_spawn_spec_per_queued_plan(cx: &mut 
 }
 
 #[gpui::test]
+async fn test_composer_queue_reports_driver_status(cx: &mut TestAppContext) {
+    init_test(cx);
+    let _store_guard = crate::isolated_plan_store_for_test();
+
+    crate::with_plan_store(|store| {
+        store.enqueue_plan("plan-a", 10, 1, None)?;
+        store.enqueue_plan("plan-b", 20, 1, None)?;
+        store.apply_graph_snapshot(&plan_store::GraphSnapshot {
+            plan_id: "plan-a".to_string(),
+            current_node: Some("verify".to_string()),
+            active_node: Some("verify".to_string()),
+            heartbeat: Some("2026-12-31T00:00:00Z".to_string()),
+            blocked_reason: Some("awaiting operator approval".to_string()),
+            blocker: Some(plan_store::BlockerRow {
+                edge: "human_gate".to_string(),
+                reason: "awaiting operator approval".to_string(),
+                node: Some("merge".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        store.upsert_edge(&plan_store::EdgeRow {
+            from_plan: "plan-a".to_string(),
+            to_plan: "plan-b".to_string(),
+            kind: "blocked_by".to_string(),
+            order_rank: None,
+        })?;
+        Ok(())
+    })
+    .unwrap();
+
+    let ThreadTest { thread, .. } = setup(cx, TestModel::Fake).await;
+    let tool = Arc::new(ComposerTool::new(thread.downgrade()));
+    let (event_stream, _rx) = ToolCallEventStream::test();
+
+    let input = ComposerToolInput {
+        operation: ComposerOperation::Queue,
+        plan_id: None,
+        session_id: None,
+        rank: None,
+        budget: None,
+        total_budget: None,
+        reason: None,
+    };
+    let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
+    let result = task.await.unwrap();
+
+    let entries = match result {
+        ComposerToolOutput::Queue { entries } => entries,
+        other => panic!("expected Queue, got {other:?}"),
+    };
+    let entry = entries
+        .iter()
+        .find(|entry| entry.plan_id == "plan-a")
+        .expect("plan-a entry");
+    assert_eq!(entry.node.as_deref(), Some("verify"));
+    assert_eq!(entry.active_node.as_deref(), Some("verify"));
+    assert_eq!(entry.heartbeat.as_deref(), Some("2026-12-31T00:00:00Z"));
+    let blocker = entry.blocker.as_ref().expect("plan-a blocker");
+    assert_eq!(blocker.reason, "awaiting operator approval");
+    assert_eq!(blocker.node.as_deref(), Some("merge"));
+    assert_eq!(entry.waiting_on, vec!["plan-b".to_string()]);
+}
+
+#[gpui::test]
 async fn test_composer_dispatch_marks_queue_running_with_holder(cx: &mut TestAppContext) {
     init_test(cx);
     let _store_guard = crate::isolated_plan_store_for_test();
