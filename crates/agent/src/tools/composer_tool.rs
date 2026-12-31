@@ -9,6 +9,9 @@ use std::sync::Arc;
 use super::graph_tool::with_plan_store;
 use crate::{AgentTool, Thread, ToolCallEventStream, ToolInput};
 
+mod scheduler;
+pub use scheduler::*;
+
 /// Drive the composer queue: enqueue plans, dequeue them, read the queue, and
 /// fan out orchestrator sub-agents, one per queued plan (up to the concurrency
 /// budget).
@@ -161,7 +164,7 @@ impl ComposerTool {
 /// The concurrency budget a fan-out uses when the caller does not pass one:
 /// the first positive `queue_budget` in queue order (the composer's persisted
 /// budget), or the composer's default budget (`2`) when no queued row sets one.
-fn fanout_budget(entries: &[plan_store::QueueEntry]) -> i64 {
+pub(super) fn fanout_budget(entries: &[plan_store::QueueEntry]) -> i64 {
     entries
         .iter()
         .filter_map(|entry| entry.budget)
