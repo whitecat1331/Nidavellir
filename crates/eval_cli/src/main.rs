@@ -486,7 +486,7 @@ fn dispatch_driver(
     std::fs::create_dir_all(&driver_output_dir)
         .with_context(|| format!("creating driver output dir {}", driver_output_dir.display()))?;
 
-    let mut command = std::process::Command::new(executable);
+    let mut command = smol::process::Command::new(executable);
     command
         .arg("--workdir")
         .arg(workdir)
@@ -498,8 +498,9 @@ fn dispatch_driver(
         command.arg("--model").arg(model);
     }
 
-    let status = command
-        .status()
+    // `dispatch_driver` runs on the scheduler's dedicated OS thread, so blocking
+    // on smol's future here never stalls the GPUI executor.
+    let status = smol::block_on(command.status())
         .with_context(|| format!("spawning headless driver for {}", driver.plan_id))?;
     if !status.success() {
         anyhow::bail!(
