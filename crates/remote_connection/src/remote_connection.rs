@@ -253,10 +253,22 @@ impl RemoteConnectionModal {
                 (options.distro_name.clone(), None, true, false)
             }
             RemoteConnectionOptions::Docker(options) => (options.name.clone(), None, false, true),
+            // `remote`'s `Mock` variant is `#[cfg(any(test, feature = "test-support"))]`, but
+            // this crate's own `test-support` can be off while feature unification still
+            // hands `remote` its `test-support` (e.g. a crate that enables
+            // `remote/test-support` as a dev-dependency). The fallback arm is compiled
+            // only when the `Mock` arm is absent, so the match stays exhaustive and the
+            // mock's connection string still comes from `host()` (`mock-<id>`).
             #[cfg(feature = "test-support")]
             RemoteConnectionOptions::Mock(options) => {
                 (format!("mock-{}", options.id), None, false, false)
             }
+            // Only reachable (and only compiled) when `remote`'s `Mock` variant exists
+            // but this crate's `test-support` is off, so the compiler cannot prove this
+            // arm covers a variant it sees as already handled — hence the allow.
+            #[cfg(not(feature = "test-support"))]
+            #[allow(unreachable_patterns)]
+            _ => (connection_options.host(), None, false, false),
         };
         Self {
             prompt: cx.new(|cx| {
