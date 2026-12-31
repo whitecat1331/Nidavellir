@@ -109,6 +109,25 @@ struct Args {
     /// Print the agent's final response text to stdout on completion.
     #[arg(long)]
     print_response: bool,
+
+    /// Run as the long-lived composer scheduler daemon instead of a one-shot
+    /// agent run: wake on a schedule, dispatch queued plans by re-invoking this
+    /// binary headlessly, and serve the composer control API.
+    #[arg(long)]
+    daemon: bool,
+
+    /// Address the control API binds to in `--daemon` mode.
+    #[arg(long, default_value = agent::DEFAULT_CONTROL_ADDR)]
+    control_addr: String,
+
+    /// How often the daemon wakes to look for queued plans (`<n>s/m/h/d` or
+    /// `@hourly`/`@daily`/`@weekly`).
+    #[arg(long, default_value = agent::DEFAULT_SCHEDULE)]
+    schedule: String,
+
+    /// Working directory each dispatched driver runs in. Defaults to `--workdir`.
+    #[arg(long)]
+    daemon_workdir: Option<PathBuf>,
 }
 
 enum AgentOutcome {
@@ -179,6 +198,14 @@ fn main() {
         TERMINATED.store(true, Ordering::SeqCst);
     })
     .expect("failed to set signal handler");
+
+    if args.daemon {
+        if let Err(error) = run_daemon(&args) {
+            eprintln!("Composer daemon error: {error:#}");
+            process::exit(EXIT_ERROR);
+        }
+        return;
+    }
 
     let instruction = read_instruction(&args).unwrap_or_else(|e| {
         eprintln!("Error reading instruction: {e}");
@@ -396,6 +423,90 @@ fn apply_anthropic_available_models(models_json: &str, cx: &mut gpui::App) -> Re
         store.set_user_settings(&settings, cx).result()
     })
     .context("applying anthropic available_models settings")?;
+    Ok(())
+}
+
+/// Run the long-lived composer scheduler daemon: bind the control API, spawn
+/// the self-waking scheduler loop, and dispatch each selected queued plan by
+/// re-invoking this binary headlessly (a separate process, so it keeps running
+/// after Zed closes).
+fn run_daemon(args: &Args) -> Result<()> {
+    let schedule = agent::automations::Schedule::parse(&args.schedule)
+        .with_context(|| format!("parsing --schedule {:?}", args.schedule))?;
+    let config = agent::SchedulerConfig {
+        schedule,
+        model: None,
+    };
+
+    let listener = std::net::TcpListener::bind(&args.control_addr)
+        .with_context(|| format!("binding control API on {}", args.control_addr))?;
+    let control_addr = args.control_addr.clone();
+    let control_addr_for_log = control_addr.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = agent::serve_control(listener) {
+            eprintln!("[COMPOSER] control API on {control_addr} stopped: {error:#}");
+        }
+    });
+    eprintln!(
+        "[COMPOSER] scheduler daemon listening on {control_addr_for_log} (schedule: {})",
+        args.schedule
+    );
+
+    let daemon_workdir = args
+        .daemon_workdir
+        .clone()
+        .unwrap_or_else(|| args.workdir.clone());
+    let daemon_output_dir = args.output_dir.clone();
+    let executable = std::env::current_exe().context("resolving the current executable")?;
+
+    let scheduler = agent::spawn_scheduler(config, move |_store, driver| {
+        dispatch_driver(&executable, &daemon_workdir, &daemon_output_dir, driver)
+    });
+
+    // The scheduler thread owns its own loop; keep the daemon alive until
+    // SIGINT/SIGTERM flips `TERMINATED`.
+    while !TERMINATED.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    drop(scheduler);
+    Ok(())
+}
+
+/// Spawn one headless driver for a selected plan by re-invoking this binary's
+/// one-shot path with the driver's brief and model override. The child creates
+/// its own `AcpThread` session and runs the orchestrator prompt through the
+/// `plan_flow` graph, writing progress back to `plan_store`.
+fn dispatch_driver(
+    executable: &std::path::Path,
+    workdir: &std::path::Path,
+    output_dir: &std::path::Path,
+    driver: &agent::PreparedDriver,
+) -> Result<()> {
+    let driver_output_dir = output_dir.join("drivers").join(&driver.plan_id);
+    std::fs::create_dir_all(&driver_output_dir)
+        .with_context(|| format!("creating driver output dir {}", driver_output_dir.display()))?;
+
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg("--workdir")
+        .arg(workdir)
+        .arg("--output-dir")
+        .arg(&driver_output_dir)
+        .arg("--instruction")
+        .arg(&driver.message);
+    if let Some(model) = &driver.model {
+        command.arg("--model").arg(model);
+    }
+
+    let status = command
+        .status()
+        .with_context(|| format!("spawning headless driver for {}", driver.plan_id))?;
+    if !status.success() {
+        anyhow::bail!(
+            "headless driver for {} exited with {status}",
+            driver.plan_id
+        );
+    }
     Ok(())
 }
 
@@ -755,6 +866,10 @@ async fn run_agent(
                 "spawn_agent",
                 "terminal",
                 "search_web",
+                // The headless composer daemon dispatches orchestrators that
+                // manage the shared queue with the `composer` tool (`pause`,
+                // `queue`, `dequeue`), so the headless profile must expose it.
+                "composer",
             ];
             let tools = WRITE_TOOLS
                 .iter()
