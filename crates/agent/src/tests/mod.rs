@@ -10944,8 +10944,10 @@ async fn test_composer_fan_out_prepares_one_spawn_spec_per_queued_plan(cx: &mut 
     .unwrap();
 
     let environment = Rc::new(FakeThreadEnvironment::default());
-    #[allow(clippy::arc_with_non_send_sync)]
-    let tool = Arc::new(ComposerTool::new());
+    let tool = cx.update(|cx| {
+        #[allow(clippy::arc_with_non_send_sync)]
+        Arc::new(ComposerTool::new(cx.entity().downgrade()))
+    });
     let (event_stream, _rx) = ToolCallEventStream::test();
 
     let input = ComposerToolInput {
@@ -10955,6 +10957,7 @@ async fn test_composer_fan_out_prepares_one_spawn_spec_per_queued_plan(cx: &mut 
         rank: None,
         budget: None,
         total_budget: Some(2),
+        reason: None,
     };
     let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
     let result = task.await.unwrap();
@@ -10975,7 +10978,7 @@ async fn test_composer_fan_out_prepares_one_spawn_spec_per_queued_plan(cx: &mut 
         assert!(driver.message.contains("orchestrating, not doing"));
         assert!(driver.message.contains(plan_id));
         assert!(driver.message.contains("dev-flow"));
-        for required in ["spawn_agent", "skill", "edit_file"] {
+        for required in ["spawn_agent", "skill", "edit_file", "composer"] {
             assert!(
                 driver.tools.iter().any(|tool| tool == required),
                 "orchestrator allowlist should include `{required}`"
@@ -11014,8 +11017,10 @@ async fn test_composer_dispatch_marks_queue_running_with_holder(cx: &mut TestApp
     })
     .unwrap();
 
-    #[allow(clippy::arc_with_non_send_sync)]
-    let tool = Arc::new(ComposerTool::new());
+    let tool = cx.update(|cx| {
+        #[allow(clippy::arc_with_non_send_sync)]
+        Arc::new(ComposerTool::new(cx.entity().downgrade()))
+    });
     let (event_stream, _rx) = ToolCallEventStream::test();
 
     let input = ComposerToolInput {
@@ -11025,6 +11030,7 @@ async fn test_composer_dispatch_marks_queue_running_with_holder(cx: &mut TestApp
         rank: None,
         budget: None,
         total_budget: None,
+        reason: None,
     };
     let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
     let result = task.await.unwrap();

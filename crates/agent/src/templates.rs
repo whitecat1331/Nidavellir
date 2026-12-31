@@ -223,6 +223,7 @@ pub fn role_tool_allowlist(role: &str) -> &'static [&'static str] {
             "write_file",
             "edit_file",
             "spawn_agent",
+            "composer",
         ],
         "thread-coordinator" => &[
             "read_file",
@@ -541,10 +542,15 @@ mod tests {
         assert!(orchestrator.contains(&"edit_file"));
         assert!(orchestrator.contains(&"spawn_agent"));
 
+        // A nested orchestrator pauses its own plan on a break predicate, so it
+        // needs `composer` (the `pause` operation).
+        assert!(orchestrator.contains(&"composer"));
+
         // Only the orchestrator gained these; thread-coordinator is unchanged.
         let coordinator = role_tool_allowlist("thread-coordinator");
         assert!(!coordinator.contains(&"skill"));
         assert!(!coordinator.contains(&"edit_file"));
+        assert!(!coordinator.contains(&"composer"));
     }
 
     #[test]

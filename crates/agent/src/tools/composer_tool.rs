@@ -1,13 +1,13 @@
 use agent_client_protocol::schema::v1 as acp;
 use anyhow::Result;
-use gpui::{App, SharedString, Task};
+use gpui::{App, SharedString, Task, WeakEntity};
 use language_model::LanguageModelToolResultContent;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use super::graph_tool::with_plan_store;
-use crate::{AgentTool, ToolCallEventStream, ToolInput};
+use crate::{AgentTool, Thread, ToolCallEventStream, ToolInput};
 
 /// Drive the composer queue: enqueue plans, dequeue them, read the queue, and
 /// fan out orchestrator sub-agents, one per queued plan (up to the concurrency
@@ -32,8 +32,8 @@ pub struct ComposerToolInput {
     /// Which composer operation to run.
     pub operation: ComposerOperation,
 
-    /// The plan to enqueue, dequeue, or dispatch (required for `enqueue` /
-    /// `dequeue` / `dispatch`).
+    /// The plan to enqueue, dequeue, dispatch, or pause (required for
+    /// `enqueue` / `dequeue` / `dispatch` / `pause`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
 
@@ -54,6 +54,11 @@ pub struct ComposerToolInput {
     /// `queue_budget` in queue order, or the composer's default budget (2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_budget: Option<i64>,
+
+    /// Why this plan was paused (for `pause`), or why the queue was halted
+    /// (for `stop_all`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -71,6 +76,16 @@ pub enum ComposerOperation {
     FanOut,
     /// Record the orchestrator session id that owns a queued plan.
     Dispatch,
+    /// Pause one running plan (its driver hit a break predicate or the
+    /// operator stopped it). Only that plan pauses — the rest of the queue
+    /// keeps fanning out.
+    Pause,
+    /// Global stop: pause every running/queued plan and cancel every running
+    /// orchestrator sub-agent so no driver keeps running.
+    StopAll,
+    /// Clear the global halt so the next `fan_out` selects queued plans again.
+    /// Plans paused by `stop_all` stay paused.
+    ResumeQueue,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,11 +125,15 @@ impl From<ComposerToolOutput> for LanguageModelToolResultContent {
     }
 }
 
-pub struct ComposerTool;
+pub struct ComposerTool {
+    /// The owning composer thread, so `stop_all` can cancel its running
+    /// orchestrator sub-agents without cancelling its own turn.
+    thread: WeakEntity<Thread>,
+}
 
 impl ComposerTool {
-    pub fn new() -> Self {
-        Self
+    pub fn new(thread: WeakEntity<Thread>) -> Self {
+        Self { thread }
     }
 }
 
@@ -149,11 +168,17 @@ pub(crate) fn driver_brief(plan_id: &str) -> String {
          `merge`, run `zed-tools/workstreams/claim.py merge-check <id> --plan <plan-id>`; a \
          `hard: actual file collision`, `hard: same branch`, or `hard: same file(s)` result is a \
          claim collision — pause that plan's driver and surface it to the operator, never \
-         silently merge on top of it. `merge`, `release`, and `complete` are human gates — stop \
-         and ask, never advance past them. If the plan itself is wrong (a missing step, a wrong \
-         acceptance criterion, a bad re-slice), propose the amendment as an edit-file diff the \
-         operator accepts — never rewrite or complete the plan unilaterally. When you stop, \
-         report the plan's current node and spend."
+         silently merge on top of it. When `graph coordinate` returns `stop` (a break predicate \
+         fired: attempt budget, same error, no semantic progress, gate-failure streak, output \
+         decline, cross-node cycle, or stall) or `pause`, call `composer pause \
+         {plan_id} <reason>` and report back — that pauses only *your* plan; the rest of the \
+         queue keeps running. A `pause` from the coordinator is not a human gate: merge, \
+         release, and complete remain operator-owned human gates — stop and ask, never advance \
+         past them. A global `composer stop_all` halts every driver, including yours: if your \
+         turn is cancelled by it, stop and do not continue. If the plan itself is wrong (a \
+         missing step, a wrong acceptance criterion, a bad re-slice), propose the amendment as an \
+         edit-file diff the operator accepts — never rewrite or complete the plan unilaterally. \
+         When you stop, report the plan's current node and spend."
     )
 }
 
@@ -179,6 +204,9 @@ impl AgentTool for ComposerTool {
                 ComposerOperation::Queue => "Reading composer queue".into(),
                 ComposerOperation::FanOut => "Fanning out orchestrator sub-agents".into(),
                 ComposerOperation::Dispatch => "Dispatching plan orchestrator".into(),
+                ComposerOperation::Pause => "Pausing plan driver".into(),
+                ComposerOperation::StopAll => "Stopping all composer drivers".into(),
+                ComposerOperation::ResumeQueue => "Resuming the composer queue".into(),
             },
             Err(_) => "Composer".into(),
         }
@@ -190,7 +218,7 @@ impl AgentTool for ComposerTool {
         _event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
-        cx.spawn(async move |_cx| {
+        cx.spawn(async move |cx| {
             let input = input.recv().await.map_err(|e| ComposerToolOutput::Error {
                 error: format!("Failed to receive composer tool input: {e}"),
             })?;
@@ -259,6 +287,19 @@ impl AgentTool for ComposerTool {
                     })
                 }
                 ComposerOperation::FanOut => {
+                    let halted = match with_plan_store(|store| store.queue_halted()) {
+                        Ok(halted) => halted,
+                        Err(error) => {
+                            return Err(ComposerToolOutput::Error {
+                                error: format!("failed to read composer queue state: {error:#}"),
+                            });
+                        }
+                    };
+                    if halted {
+                        return Ok(ComposerToolOutput::Prepared {
+                            drivers: Vec::new(),
+                        });
+                    }
                     let entries = match with_plan_store(|store| store.queue_entries()) {
                         Ok(entries) => entries,
                         Err(error) => {
@@ -310,6 +351,76 @@ impl AgentTool for ComposerTool {
                         }),
                     }
                 }
+                ComposerOperation::Pause => {
+                    let Some(plan_id) = input.plan_id.clone() else {
+                        return Err(ComposerToolOutput::Error {
+                            error: "`pause` requires `plan_id`".to_string(),
+                        });
+                    };
+                    let holder = input
+                        .session_id
+                        .clone()
+                        .unwrap_or_else(|| "driver".to_string());
+                    let reason = input.reason.clone().unwrap_or_default();
+                    let plan_id_for_store = plan_id.clone();
+                    let holder_for_store = holder.clone();
+                    let result = with_plan_store(|store| {
+                        store.mark_queue_paused(&plan_id_for_store, &holder_for_store)
+                    });
+                    match result {
+                        Ok(entry) => Ok(ComposerToolOutput::Success {
+                            message: if reason.is_empty() {
+                                format!("Paused plan `{plan_id}` (state: {})", entry.state)
+                            } else {
+                                format!(
+                                    "Paused plan `{plan_id}` (state: {}, reason: {reason})",
+                                    entry.state
+                                )
+                            },
+                        }),
+                        Err(error) => Err(ComposerToolOutput::Error {
+                            error: format!("failed to pause plan `{plan_id}`: {error:#}"),
+                        }),
+                    }
+                }
+                ComposerOperation::StopAll => {
+                    if let Err(error) = with_plan_store(|store| store.halt_queue()) {
+                        return Err(ComposerToolOutput::Error {
+                            error: format!("failed to halt composer queue: {error:#}"),
+                        });
+                    }
+                    // Cancel every running orchestrator sub-agent so a global
+                    // stop cannot leave a driver running. This is turn-only:
+                    // it must not cancel the composer's own turn, which is
+                    // issuing the stop.
+                    let cancelled = self
+                        .thread
+                        .update(cx, |thread, cx| thread.cancel_running_subagents(cx))
+                        .map_err(|_| ComposerToolOutput::Error {
+                            error: "the composer thread is no longer available".to_string(),
+                        })?;
+                    let reason = input.reason.clone().unwrap_or_default();
+                    Ok(ComposerToolOutput::Success {
+                        message: if reason.is_empty() {
+                            format!("Halted composer queue; cancelled {cancelled} running sub-agent(s)")
+                        } else {
+                            format!(
+                                "Halted composer queue; cancelled {cancelled} running sub-agent(s) (reason: {reason})"
+                            )
+                        },
+                    })
+                }
+                ComposerOperation::ResumeQueue => {
+                    match with_plan_store(|store| store.resume_queue()) {
+                        Ok(()) => Ok(ComposerToolOutput::Success {
+                            message: "Cleared composer queue halt; paused plans stay paused"
+                                .to_string(),
+                        }),
+                        Err(error) => Err(ComposerToolOutput::Error {
+                            error: format!("failed to resume composer queue: {error:#}"),
+                        }),
+                    }
+                }
             }
         })
     }
@@ -340,6 +451,27 @@ mod driver_brief_tests {
         assert!(
             brief.contains("pause that plan's driver and surface it to the operator"),
             "seed prompt must pause on a claim collision instead of merging over it"
+        );
+    }
+
+    #[test]
+    fn names_the_break_predicate_pause_and_global_stop() {
+        let brief = driver_brief("my-plan");
+        assert!(
+            brief.contains("composer pause"),
+            "seed prompt must tell the orchestrator to pause its own plan on a break predicate"
+        );
+        assert!(
+            brief.contains("graph coordinate") && brief.contains("`stop`"),
+            "seed prompt must name the coordinator's stop decision"
+        );
+        assert!(
+            brief.contains("composer stop_all") && brief.contains("halts every driver"),
+            "seed prompt must tell the orchestrator a global stop halts it too"
+        );
+        assert!(
+            brief.contains("merge, release, and complete remain operator-owned human gates"),
+            "seed prompt must keep human gates operator-owned"
         );
     }
 }
